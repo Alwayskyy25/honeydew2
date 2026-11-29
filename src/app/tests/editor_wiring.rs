@@ -1569,7 +1569,9 @@ fn while_playing_the_playlists_and_the_rolls_play_boxes_fade_out_and_only_their_
 /// line (`text`, narrower than U) runs down the track area.
 fn playlist_playhead(rig: &Rig) -> (Option<(f32, u8)>, bool) {
     let text = rig.app.theme.colors.text.to_color32();
-    let tracks = egui::Rangef::new(RULER, PANEL_TOP);
+    // The line runs only over the rows there are (this rig's song: master + one channel, 2 U a row),
+    // not down the whole track area.
+    let tracks = egui::Rangef::new(RULER, RULER + 4.0 * U);
     let line = (rig.rects(text).iter()).any(|r| r.width() < U && r.y_range() == tracks);
     (rig.play_box_in(0.0..RULER), line)
 }
