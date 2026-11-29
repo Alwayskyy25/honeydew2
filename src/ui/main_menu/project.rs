@@ -9,7 +9,8 @@
 //! The section headers end in a colon (`Project info:`, `Metadata:`, `Performance:`), and a divider (1 px `text`
 //! α 0.18) sits in the gap above `Metadata:` and `Performance:`.
 //!
-//! Everything is 2 U in from each side of the page (0.5 U on a page under 20 U wide), as SETTINGS' column (#78). The page
+//! Everything is 2 U in from each side of the page (1.25 U on a page under 20 U wide, FL Studio Mobile's
+//! phone-panel measure), as SETTINGS' column (#78). The page
 //! is the menu panel; the tabs' content is inset 0.5 U from it. The Performance section: the header row, then one block
 //! (status line, load bar, graph, footer; [`crate::ui::performance`]) across the column, 5 U tall. A request to show the
 //! block ([`ProjectTab::show_performance`], the CPU / RAM labels' tap) scrolls it into view with a 1.5 U margin
@@ -57,7 +58,7 @@ const TOGGLE_H: f32 = 1.5;
 /// scrolled into view with.
 const COLUMN_INSET: f32 = 2.0;
 const WIDE_PAGE: f32 = 20.0;
-const NARROW_INSET: f32 = 0.5;
+const NARROW_INSET: f32 = 1.25;
 const PERFORMANCE_HEADER_H: f32 = 1.3;
 const BLOCK_H: f32 = 5.0;
 const BUTTON_D: f32 = 1.4;

@@ -89,9 +89,12 @@ const ROW_PITCH: f32 = 2.0;
 /// A control row's height, centred in its pitch.
 const ROW_H: f32 = 1.5;
 /// The column is this far in from each side of the page; on a page under [`WIDE_PAGE`], [`NARROW_INSET`].
+/// The narrow inset matches FL Studio Mobile's panel on a phone: its pages keep about 65 of 945 px
+/// clear on both sides at a 65 % scale (Rizky's FLM screenshots, 2026-11-29) — the old 0.5 U left the
+/// column almost touching the panel's edges.
 const COLUMN_INSET: f32 = 2.0;
 const WIDE_PAGE: f32 = 20.0;
-const NARROW_INSET: f32 = 0.5;
+const NARROW_INSET: f32 = 1.25;
 /// A header's divider: centred in this strip at the top of its row, `text` at this alpha.
 const DIVIDER_STRIP: f32 = 0.5;
 const DIVIDER_ALPHA: f32 = 0.18;
@@ -2532,8 +2535,8 @@ mod tests {
             "the toggle is as short with `Calibrate` hidden"
         );
         assert_eq!(calibrate.width(), 2.5 * 32.0);
-        // The rig's page is under 20 U wide: the column is 0.5 U in.
-        assert_eq!(calibrate.right(), rig.width - 0.5 * 32.0);
+        // The rig's page is under 20 U wide: the column is 1.25 U in (FL Studio Mobile's measure).
+        assert_eq!(calibrate.right(), rig.width - 1.25 * 32.0);
         assert_eq!(calibrate.left(), toggle.right());
         assert_eq!(calibrate.center().y, toggle.center().y);
         assert_eq!(calibrate.height(), 32.0);

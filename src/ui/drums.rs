@@ -691,18 +691,19 @@ pub fn show_strips(
             }
         }
         // The meter under the Level slider: it moves with the slot's sound, as FL Studio Mobile's does.
-        if let Some(slider) = level_slider {
+        if level_slider.is_some() {
             let peaks = levels.get(row).copied().unwrap_or([0.0; 2]);
-            strip_meter(ui.painter(), strip, slider, peaks, channel);
+            strip_meter(ui.painter(), strip, peaks, channel);
         }
     }
     actions
 }
 
-/// The Mix page's level meter under a strip's Level slider: two bars (L over R) in the strip's bottom
-/// eighth, spanning the slider, filled from the left to the slot's peaks on the meter scale — FL Studio
-/// Mobile's drum mixer draws the same live bar under each strip's volume (Rizky, 2026-11-28).
-fn strip_meter(painter: &Painter, strip: Rect, slider: Rect, peaks: [f32; 2], ink: Color32) {
+/// The Mix page's level meter: two bars (L over R) in the strip's bottom eighth, spanning the strip's
+/// whole width, filled from the left to the slot's peaks on the meter scale — the same size and place
+/// as a channel strip's meter on the main screen (Rizky, 2026-11-29; before, it spanned only the Level
+/// slider). FL Studio Mobile's drum mixer draws the same live bar under each strip's volume.
+fn strip_meter(painter: &Painter, strip: Rect, peaks: [f32; 2], ink: Color32) {
     let eighth = strip.height() / 8.0;
     let bar = 2.0 * eighth / 5.0;
     for (i, peak) in peaks.iter().enumerate() {
@@ -711,8 +712,8 @@ fn strip_meter(painter: &Painter, strip: Rect, slider: Rect, peaks: [f32; 2], in
         } else {
             (strip.bottom() - bar)..=strip.bottom()
         };
-        let right = slider.left() + meter_level(*peak) * slider.width();
-        let r = Rect::from_x_y_ranges(slider.left()..=right, y);
+        let right = strip.left() + meter_level(*peak) * strip.width();
+        let r = Rect::from_x_y_ranges(strip.left()..=right, y);
         if r.is_positive() {
             painter.rect_filled(r, 0.0, ink);
         }

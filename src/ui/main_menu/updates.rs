@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use eframe::egui::{Align2, Id, Rect, Ui, pos2, vec2};
 
-use super::{MainMenuAction, light_button, scroll};
+use super::{MainMenuAction, PAD, light_button, scroll};
 use crate::content::install::{self, SHIPPED_RELEASE};
 use crate::metrics::FontSize;
 use crate::settings::Settings;
@@ -32,6 +32,12 @@ const TOGGLE_H: f32 = 1.5;
 const GAP: f32 = 0.25;
 /// The dividers' alpha (`text`), as PROJECT's.
 const DIVIDER_ALPHA: f32 = 0.18;
+/// How far the column is in from the page's sides, as PROJECT's and SETTINGS' columns: 2 U, or
+/// [`NARROW_INSET`] on a page under [`WIDE_PAGE`] — a phone's panel, where FL Studio Mobile's pages
+/// keep the same clear space on both sides (Rizky's FLM screenshots, 2026-11-29).
+const COLUMN_INSET: f32 = 2.0;
+const WIDE_PAGE: f32 = 20.0;
+const NARROW_INSET: f32 = 1.25;
 
 /// The tab's state: how far it is scrolled.
 #[derive(Default)]
@@ -145,10 +151,19 @@ impl UpdatesTab {
         );
         let outer_clip = ui.clip_rect();
         ui.set_clip_rect(outer_clip.intersect(area));
+        // The page is the panel: the content, 0.5 U in from it. The column sits further in, as
+        // PROJECT's does.
+        let page_w = area.width() + m.u(2.0 * PAD);
+        let inset = if page_w < m.u(WIDE_PAGE) {
+            NARROW_INSET
+        } else {
+            COLUMN_INSET
+        };
+        let column = area.shrink2(vec2(m.u(inset - PAD), 0.0));
         let top = area.top() - offset;
         let mut y = top;
         let mut band = |h: f32| {
-            let r = Rect::from_x_y_ranges(area.x_range(), y..=y + h);
+            let r = Rect::from_x_y_ranges(column.x_range(), y..=y + h);
             y += h;
             r
         };
@@ -177,7 +192,7 @@ impl UpdatesTab {
                 *on = v >= 0.5;
             }
         };
-        let button_w = m.u(BUTTON_W).min((area.width() - m.u(GAP)) / 2.0);
+        let button_w = m.u(BUTTON_W).min((column.width() - m.u(GAP)) / 2.0);
 
         // This version and `Check now`.
         let row = band(m.u(HEADER_H));
@@ -266,7 +281,7 @@ impl UpdatesTab {
             let header = format!("What's new in {}:", latest.version());
             line(ui, band(m.u(HEADER_H)), &header, FontSize::Pt12);
             let font = m.font_id(FontSize::Pt10);
-            let galley = (ui.painter()).layout(notes(&latest.body), font, text, area.width());
+            let galley = (ui.painter()).layout(notes(&latest.body), font, text, column.width());
             let at = band(galley.size().y);
             ui.painter().galley(pos2(at.left(), at.top()), galley, text);
             band(m.u(GAP * 2.0));

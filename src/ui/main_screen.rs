@@ -764,7 +764,10 @@ impl MainScreen {
         // Over the clips and under their selection chrome (the slot they left), painted from the column's right edge:
         // the column covers only what lies left of it, so at beat 0 the line's left half shows in the t gap.
         let line_painter = ui.painter_at(track_area.with_min_x(column.right()));
-        let line = timeline::playhead_line_shapes(grid, x, &cx);
+        // The line runs only over the rows there are, as FL Studio Mobile's does: it stops under the
+        // last row instead of running on down the empty track area below it (Rizky, 2026-11-29).
+        let rows_bottom = top_of(content.rows as f32).clamp(grid.top(), grid.bottom());
+        let line = timeline::playhead_line_shapes(grid.with_max_y(rows_bottom), x, &cx);
         match self.clips.line_slot.take() {
             Some(slot) => line_painter.set(slot, line),
             None => line_painter.extend(line),
@@ -6709,7 +6712,8 @@ mod tests {
                 }
             }
         }
-        let tracks = f.area.y_range();
+        // The line spans only the rows there are: master + 2 channels at 2 U each, from the area's top.
+        let tracks = Rangef::new(TOP, TOP + 192.0);
         let on_x =
             |r: Rect| r.y_range() == tracks && r.left() >= 48.0 && r.x_range().contains(GRID_X);
         let line = (shapes.iter()).position(|&(r, fill)| fill == c.text.to_color32() && on_x(r));
@@ -6751,7 +6755,7 @@ mod tests {
             }
         }
         let x = GRID_X + 5.0 * BEAT_PT;
-        let line = (order.iter()).position(|s| matches!(s, egui::Shape::Rect(r) if r.fill == text && r.rect.y_range() == f.area.y_range() && (r.rect.center().x - x).abs() < 1.0));
+        let line = (order.iter()).position(|s| matches!(s, egui::Shape::Rect(r) if r.fill == text && r.rect.y_range() == Rangef::new(TOP, TOP + 192.0) && (r.rect.center().x - x).abs() < 1.0));
         // The selection's chrome is its pulsing box (beats 4 … 8 of row 2) and its handles; the light outline is the
         // current clip's, drawn with it.
         let sbox = Rect::from_min_max(
@@ -6770,11 +6774,12 @@ mod tests {
         assert!(clip < line && line < frame, "{clip} {line} {frame}");
     }
 
-    /// The playlist's playhead line: the x of its `text` rect down the track area, if drawn.
+    /// The playlist's playhead line: the x of its `text` rect over the rows, if drawn. The line spans
+    /// only the rows there are (master + 2 channels at 2 U each in `song_with_a_clip`).
     fn line_x(f: &Frame) -> Option<f32> {
         let text = theme_colors().text.to_color32();
         (rects(f).into_iter())
-            .find(|&(r, fill)| fill == text && r.y_range() == f.area.y_range())
+            .find(|&(r, fill)| fill == text && r.y_range() == Rangef::new(TOP, TOP + 192.0))
             .map(|(r, _)| crate::ui::timeline::testing::line_x(r, 1.0))
     }
 

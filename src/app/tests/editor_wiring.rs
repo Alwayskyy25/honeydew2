@@ -3910,8 +3910,9 @@ fn a_mini_mixer_edit_reaches_the_audio_as_set_param_and_saves_no_undo_step() {
 #[test]
 fn the_drum_strips_meters_show_each_slots_peak_from_the_engine() {
     use honeydew_audio::device::{ModuleKey, ModuleMeter};
-    // The mixer is out (`drum_rig`): each strip's meter is a pair of bars under its Level slider, in the
-    // strip's bottom eighth (the slider sits 9 U in: the 3 U header cell, then Mute, Solo and Pan).
+    // The mixer is out (`drum_rig`): each strip's meter is a pair of bars in the strip's bottom eighth,
+    // spanning the strip's whole width like a channel strip's meter — so they start at the strip's left
+    // edge (the editor's left, 0 in the rig), not at the Level slider (9 U in).
     let mut rig = drum_rig();
     let ink = channel_color(rig.app.song.channels[1].hue, &rig.app.theme).to_color32();
     let bars = |rig: &Rig| {
@@ -3924,7 +3925,7 @@ fn the_drum_strips_meters_show_each_slots_peak_from_the_engine() {
             .expect("the step view drew");
         (rig.rects(ink).into_iter())
             .filter(|r| {
-                r.left() == 9.0 * U
+                r.left() == 0.0
                     && r.height() <= 4.0
                     && r.top() >= row.bottom() - 0.3 * U
                     && r.top() < row.bottom()
