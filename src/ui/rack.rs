@@ -93,6 +93,8 @@ const CARD_CORNER: f32 = 0.4;
 /// rack's left edge, clear of the edge line.
 const COLLAPSE: Vec2 = vec2(1.5, 2.4);
 const COLLAPSE_RING_PX: f32 = 2.0;
+/// A full-window rack's close X: the radius of the hover disc under it, as a share of the button's square.
+const CLOSE_DISC: f32 = 0.375;
 /// The collapse tab's icon size factor: the icon's edge comes to the tab's full height (the factor × 4/3 U),
 /// so the `›` glyph — which spans some 44 % of its icon square — fills the tab's middle instead of floating
 /// small in an empty pill (Rizky, 2026-11-29: the small chevron in the enlarged pill looked untidy).
@@ -356,11 +358,14 @@ pub fn rack_rect(area: Rect, open: f32, portrait: bool, m: &Metrics) -> Rect {
     // Both are whole pixels: rounding the width first keeps float noise from truncating a pixel away.
     let full = (area.width() * ppp).round();
     let w = if portrait {
-        // FL Studio Mobile's portrait rack follows the UI scale: the whole width at 100 %, the scale's
-        // share of it below (Rizky, 2026-11-29: "sesuai scale — kalau 100% ya 100%, dan seterusnya"; the
-        // fixed 75 % of 2026-11-28 and a fixed 60 % were both wrong).
+        // FL Studio Mobile's portrait rack follows the UI scale, widened: the scale's share plus
+        // 30 % of what is left, so at a 60 % scale it takes ~72 % of the width, as FLM's does on
+        // Rizky's phone (2026-11-29). The plain scale share put its edge line and collapse pill
+        // too far right, into the modules; at 100 % it is the whole width either way. (The fixed
+        // 75 % of 2026-11-28 and a fixed 60 % were both wrong.)
         let u100 = (m.dpi() / 6.0).round();
-        (full * (m.u_px() / u100).min(1.0)).round()
+        let f = (m.u_px() / u100).min(1.0);
+        (full * (f + (1.0 - f) * 0.3)).round()
     } else {
         (RACK_W * m.u_px()).min(full)
     } / ppp;
@@ -399,8 +404,9 @@ pub struct Chrome {
     pub header_bottom: f32,
     /// The ≡ at the bar's left end, a square of its height.
     pub menu: Rect,
-    /// Full screen: the square at the bar's right end the name leaves room for. The close X that sat
-    /// here is gone (Rizky, 2026-11-28): the collapse tab closes every rack, as in FL Studio Mobile.
+    /// Full screen: the square at the bar's right end the name leaves room for. The close X sits here
+    /// when the rack covers the whole window; a partial rack leaves the square empty and closes by
+    /// its collapse tab instead (Rizky, 2026-11-29, from FL Studio Mobile at both scales).
     pub close: Option<Rect>,
     /// The channel name's room: between the buttons with equal insets (full screen), else right of the ≡.
     pub name: Rect,
@@ -2630,9 +2636,10 @@ impl RackPanel {
     }
 
     /// The fixed chrome over the content ([`Chrome`]): the header bar with the rack ≡ and the channel
-    /// name; the shadow, edge line and collapse tab on the rack's left edge — every rack closes by its
-    /// tab, as FL Studio Mobile's does, never by a header X (Rizky, 2026-11-28). `rack` is in device
-    /// pixels. Returns whether the collapse tab or the left margin was tapped: the rack closes.
+    /// name; the shadow, edge line and collapse tab on the rack's left edge. A rack covering the whole
+    /// window has no edge to hang a tab on: it closes by the header's X instead, as FL Studio Mobile's
+    /// does at scale 100 % (Rizky, 2026-11-29). `rack` is in device pixels. Returns whether the X, the
+    /// collapse tab or the left margin was tapped: the rack closes.
     fn chrome(
         &mut self,
         ui: &mut Ui,
@@ -2682,9 +2689,21 @@ impl RackPanel {
             self.rack_menu = Some(px(c.menu).center());
         }
         let mut close = false;
-        // The shadow over the view on the rack's left, a t-wide channel-colour line at its edge, and the
-        // collapse tab: every rack's way out, full racks (portrait) included.
-        {
+        // A rack covering the whole window has no edge for a tab: the close X at the bar's right end,
+        // on a disc of the bar's colour that lights under the mouse, as in FL Studio Mobile at
+        // scale 100 % (Rizky, 2026-11-29).
+        let covers = rack.width() >= ui.ctx().content_rect().width() * ppp - 1.0;
+        if covers {
+            if let Some(x) = c.close.map(px) {
+                let response = ui.interact(x, ui.id().with("rack close"), Sense::click());
+                if widgets::hovered(ui, &response) {
+                    let lit = crate::ui::buttons::hover_lit(ink);
+                    painter.circle_filled(x.center(), CLOSE_DISC * x.width().min(x.height()), lit);
+                }
+                draw_icon(&painter, x, IconId::Close, contrast, HEADER_BUTTON_ICON, m);
+                close |= response.clicked();
+            }
+        } else {
             let tab = px(collapse_tab(rack, u, self.tab_y * ppp));
             let (left, t) = (rack.left() / ppp, m.t());
             let line = Rect::from_x_y_ranges(left - t..=left, rect_y(rack, ppp));

@@ -219,10 +219,11 @@ pub struct ShellLayout {
 /// Lays the menu out on `screen`.
 pub fn shell_layout(screen: Rect, m: &Metrics) -> ShellLayout {
     let w = if crate::metrics::is_portrait(screen) {
-        // The rack's law (see [`ShellLayout::panel`]): the whole screen at 100 %, the UI scale's
-        // share of it below that.
+        // The rack's law (see [`ShellLayout::panel`]): the whole screen at 100 %, below that the
+        // UI scale's share plus 30 % of what is left.
         let u100 = (m.dpi() / 6.0).round().max(1.0);
-        screen.width() * (m.u_px() / u100).min(1.0)
+        let f = (m.u_px() / u100).min(1.0);
+        screen.width() * (f + (1.0 - f) * 0.3)
     } else {
         m.u(PANEL_W).min(screen.width())
     };

@@ -9,12 +9,12 @@ Honeydew 0.5.6 fixes Citrus volume envelopes silencing operators, adds built-in 
 - DW Sampler. A sampler whose sample is missing now stays silent, like FL Studio Mobile, instead of playing the bundled grand piano.
 - Drums. Notes in an .flm song now play the same samples as in FL Studio Mobile — hits follow the kit's records, not just pad order.
 - Drum mixer. Each strip now shows a clear stereo level meter under its controls, like FL Studio Mobile.
-- Rack. On a portrait screen the rack now follows the UI scale — the whole width at 100 %, the scale's share below it — instead of always covering the whole screen, like FL Studio Mobile.
+- Rack. On a portrait screen the rack now follows the UI scale, widened — the whole width at 100 %, and below it the scale's share plus part of what is left (about 72 % at a 60 % scale) — instead of always covering the whole screen, like FL Studio Mobile.
 - Drum channel icon. The drum channel icon is now a 4 × 2 grid of tall pads, each with a slot near its top, drawn a touch smaller, like FL Studio Mobile's.
 - DW Sampler. A sampler whose sample is missing now shows "Sample not found or corrupted :(" in its panel, like FL Studio Mobile, instead of controls that play nothing.
 - Loading. Opening a song now shows a "Loading..." screen until the song is ready, like FL Studio Mobile.
 - Menu. The main menu's panel now follows the UI scale in portrait too — narrower below 100 %, leaving part of the playlist visible, like FL Studio Mobile.
-- Rack. The collapse tab — a larger filled pill sitting just inside the rack, clear of its edge line — now closes every rack, portrait included, and the header's close X is gone, like FL Studio Mobile.
+- Rack. A rack covering the whole screen closes with the X at the header's right end; any other rack closes with the collapse tab — a larger filled pill sitting just inside the rack, clear of its edge line — like FL Studio Mobile.
 - Rack. A module's preset name now fits its button whole — a name like "Default" no longer truncates.
 - Drum editor. Each pad strip now shows a level meter under its Level slider that moves while the drum sounds, like FL Studio Mobile.
 - Playback. A channel that has been silent for two seconds now sleeps — its instruments and effects stop running until it sounds again — so large projects use far less CPU.
