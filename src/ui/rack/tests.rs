@@ -1421,15 +1421,15 @@ fn the_header_row_follows_section_3_3() {
     // U = 100 px, a 17 U card at (150, 80), a 2 U preset button.
     let card = Rect::from_min_size(pos2(150.0, 80.0), vec2(1700.0, 850.0));
     let r = |x0, y0, x1, y1| Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
-    // Toggle, icon, preset and ≡: 8 px top and bottom; the name 4 px and 0.25 U left; the name takes what is left.
+    // Toggle, icon, preset and ≡: 0.25 U top and bottom; the name 0.125 U and 0.25 U left; the name takes what is left.
     assert_eq!(
         header_row(card, 100.0, 2.0, false, false)[..5],
         [
-            r(150.0, 88.0, 300.0, 222.0),
-            r(300.0, 88.0, 450.0, 222.0),
-            r(475.0, 84.0, 1500.0, 226.0),
-            r(1500.0, 88.0, 1700.0, 222.0),
-            r(1700.0, 88.0, 1850.0, 222.0),
+            r(150.0, 105.0, 300.0, 205.0),
+            r(300.0, 105.0, 450.0, 205.0),
+            r(475.0, 92.0, 1500.0, 217.0),
+            r(1500.0, 105.0, 1700.0, 205.0),
+            r(1700.0, 105.0, 1850.0, 205.0),
         ]
     );
     // #98: a 1 U ◀ and ▶ either side of the preset button, out of the name's room.
@@ -1437,21 +1437,21 @@ fn the_header_row_follows_section_3_3() {
     assert_eq!(
         header_row(card, 100.0, 2.0, true, false)[2..5],
         [
-            r(475.0, 84.0, 1300.0, 226.0),
-            r(1400.0, 88.0, 1600.0, 222.0),
-            r(1700.0, 88.0, 1850.0, 222.0),
+            r(475.0, 92.0, 1300.0, 217.0),
+            r(1400.0, 105.0, 1600.0, 205.0),
+            r(1700.0, 105.0, 1850.0, 205.0),
         ]
     );
     assert_eq!(
         [previous, next],
         [
-            r(1300.0, 88.0, 1400.0, 222.0),
-            r(1600.0, 88.0, 1700.0, 222.0)
+            r(1300.0, 105.0, 1400.0, 205.0),
+            r(1600.0, 105.0, 1700.0, 205.0)
         ]
     );
-    // The preset button is the name's width + the header row's two 8 px cell margins + 0.4 U, at most 4.5 U.
-    assert_eq!(preset_width(150.0, 100.0), 2.06);
-    assert_eq!(preset_width(360.0, 100.0), 4.16);
+    // The preset button is the name's width + the header row's two 0.25 U cell margins + 0.4 U, at most 4.5 U.
+    assert_eq!(preset_width(150.0, 100.0), 2.4);
+    assert_eq!(preset_width(360.0, 100.0), 4.5);
     assert_eq!(preset_width(900.0, 100.0), 4.5);
     // The ▶ (0.175 U wide, 0.35 U tall), 0.175 U past the button's edge: ▶ in its cell, ◀ mirrored.
     assert_eq!(
@@ -3685,13 +3685,13 @@ fn a_portrait_window_gets_a_scale_wide_rack_and_full_width_menu_and_pickers() {
         .rack;
     // FL Studio Mobile's portrait rack follows the UI scale: the whole width at 100 % (Rizky, 2026-11-29).
     assert_eq!(rack.x_range(), 0.0..=900.0);
-    // At 60 % it takes the scale's share plus 30 % of the rest: U is 19 of its 32 px at 100 %, so
-    // 0.594 + 0.3 × 0.406 ≈ 0.716 of the width — 644 of the 900 px, as FL Studio Mobile's does.
+    // At 60 % it takes exactly the scale's share: U is 19 of its 32 px at 100 %, so 534 of the
+    // 900 px (Rizky, 2026-11-29: the share at every scale, no widening).
     let m60 = Metrics::from_pixels_per_point(1.0, 60);
     let rack60 = crate::ui::main_screen::Regions::new(screen, &m60)
         .with_rack(1.0, &m60)
         .rack;
-    assert_eq!(rack60.x_range(), 256.0..=900.0);
+    assert_eq!(rack60.x_range(), 366.0..=900.0);
     let c = Chrome::new(rack, m.u_px());
     assert!(c.full && c.close.is_some());
     assert_eq!(crate::ui::main_menu::shell_layout(screen, &m).panel, screen);

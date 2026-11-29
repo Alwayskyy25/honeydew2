@@ -89,10 +89,10 @@ const CARD_GAP: f32 = 0.35;
 const CARD_HEADER: f32 = 1.5;
 /// A card's corners.
 const CARD_CORNER: f32 = 0.4;
-/// The side rack's collapse tab: its size and its outline ring in device px. The tab sits just inside the
-/// rack's left edge, clear of the edge line.
+/// The side rack's collapse tab: 1.5 × 2.4 U, its outline ring a sixteenth of U thick (2 px at
+/// 100 %), so every part of it follows the UI scale (Rizky, 2026-11-29). The tab sits just inside
+/// the rack's left edge, clear of the edge line.
 const COLLAPSE: Vec2 = vec2(1.5, 2.4);
-const COLLAPSE_RING_PX: f32 = 2.0;
 /// A full-window rack's close X: the radius of the hover disc under it, as a share of the button's square.
 const CLOSE_DISC: f32 = 0.375;
 /// The collapse tab's icon size factor: the icon's edge comes to the tab's full height (the factor × 4/3 U),
@@ -358,14 +358,12 @@ pub fn rack_rect(area: Rect, open: f32, portrait: bool, m: &Metrics) -> Rect {
     // Both are whole pixels: rounding the width first keeps float noise from truncating a pixel away.
     let full = (area.width() * ppp).round();
     let w = if portrait {
-        // FL Studio Mobile's portrait rack follows the UI scale, widened: the scale's share plus
-        // 30 % of what is left, so at a 60 % scale it takes ~72 % of the width, as FLM's does on
-        // Rizky's phone (2026-11-29). The plain scale share put its edge line and collapse pill
-        // too far right, into the modules; at 100 % it is the whole width either way. (The fixed
-        // 75 % of 2026-11-28 and a fixed 60 % were both wrong.)
+        // The portrait rack takes exactly the UI scale's share at every scale — 60 % of the
+        // width at a 60 % scale, the whole width at 100 % (Rizky, 2026-11-29: "kalau 60 ya
+        // kebukanya 60 dan seterusnya"). A widened share (+30 % of the leftover, tried the same
+        // day) and the fixed 75 % of 2026-11-28 were both wrong.
         let u100 = (m.dpi() / 6.0).round();
-        let f = (m.u_px() / u100).min(1.0);
-        (full * (f + (1.0 - f) * 0.3)).round()
+        (full * (m.u_px() / u100).min(1.0)).round()
     } else {
         (RACK_W * m.u_px()).min(full)
     } / ppp;
@@ -2654,7 +2652,8 @@ impl RackPanel {
         let c = Chrome::new(rack, u);
         let px = |r: Rect| r / ppp;
         let painter = ui.painter().clone();
-        // The bar in the channel colour, its bottom corners rounded, inside a 2 px border of the panel's colour.
+        // The bar in the channel colour, its bottom corners rounded, inside a border of the panel's
+        // colour a sixteenth of U thick, so it follows the UI scale like the rest of the panel.
         let r = (HEADER_CORNER * u / ppp) as u8;
         let rounded = CornerRadius {
             nw: 0,
@@ -2662,7 +2661,10 @@ impl RackPanel {
             sw: r,
             se: r,
         };
-        let border = c.bar.expand2(vec2(2.0, 0.0)).with_max_y(c.header_bottom);
+        let border = c
+            .bar
+            .expand2(vec2(u / 16.0, 0.0))
+            .with_max_y(c.header_bottom);
         painter.rect_filled(px(border), rounded, contrast);
         painter.rect_filled(px(c.bar), rounded, ink);
         let font = m.font_id(FontSize::Pt12);
@@ -2755,7 +2757,7 @@ impl RackPanel {
             over.rect_stroke(
                 pill,
                 pill.width() / 2.0,
-                Stroke::new(COLLAPSE_RING_PX / ppp, ink),
+                Stroke::new(u / 16.0 / ppp, ink),
                 StrokeKind::Inside,
             );
             // Icon 10, the small `›`.
@@ -2939,14 +2941,16 @@ impl RackPanel {
 /// `popout` the pop-out button left of the ≡, and with `steps` the ◀ and ▶ cells either side of the preset button
 /// (#98), [`STEP_W`] wide (else [`Rect::NOTHING`]). `preset_w` is the preset button's width in U.
 fn header_row(card: Rect, u: f32, preset_w: f32, steps: bool, popout: bool) -> [Rect; 8] {
-    let (px8, px4) = (8.0 / u, 4.0 / u);
-    let fixed = |id, w| Node::leaf(id).w(Size::U(w)).margins(px8, 0.0, px8, 0.0);
+    // The cells' side margins in U (0.25 U is 8 px at 100 %), so they follow the UI scale like
+    // the rest of the card (Rizky, 2026-11-29); they were a fixed 8 and 4 device px.
+    let (m_out, m_in) = (0.25, 0.125);
+    let fixed = |id, w| Node::leaf(id).w(Size::U(w)).margins(m_out, 0.0, m_out, 0.0);
     let step = |id| steps.then(|| fixed(id, STEP_W));
     let row = Node::hstack(
         [
             fixed(0, 1.5),
             fixed(1, 1.5),
-            Node::leaf(2).margins(px4, 0.0, px4, 0.25),
+            Node::leaf(2).margins(m_in, 0.0, m_in, 0.25),
         ]
         .into_iter()
         .chain(step(6))
@@ -2962,12 +2966,12 @@ fn header_row(card: Rect, u: f32, preset_w: f32, steps: bool, popout: bool) -> [
 /// The ◀ and ▶ cells' width beside the preset button, in U (#98).
 const STEP_W: f32 = 1.0;
 
-/// The preset button's width in U for a name `text` wide: the text, the header row's two 8 px cell margins
-/// and 0.4 U of the button's own insets, at most 4.5, leaving the ▶ to its own cell (#98). `text` and `u` in
-/// the same unit (device px). The margins count: without them a name the button was sized for still
-/// truncated — `Default` showed as `Defa…` on every card (Rizky, 2026-11-29).
+/// The preset button's width in U for a name `text` wide: the text, the header row's two 0.25 U cell
+/// margins and 0.4 U of the button's own insets, at most 4.5, leaving the ▶ to its own cell (#98).
+/// `text` and `u` in the same unit (device px). The margins count: without them a name the button was
+/// sized for still truncated — `Default` showed as `Defa…` on every card (Rizky, 2026-11-29).
 fn preset_width(text: f32, u: f32) -> f32 {
-    ((text + 16.0) / u + 0.4).min(4.5)
+    (text / u + 0.5 + 0.4).min(4.5)
 }
 
 /// The ▶ (`next`) or ◀ in its cell beside the preset button, pointing away from it: 0.175 U wide
