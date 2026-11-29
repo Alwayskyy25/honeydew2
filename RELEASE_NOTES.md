@@ -14,7 +14,7 @@ Honeydew 0.5.6 fixes Citrus volume envelopes silencing operators, adds built-in 
 - DW Sampler. A sampler whose sample is missing now shows "Sample not found or corrupted :(" in its panel, like FL Studio Mobile, instead of controls that play nothing.
 - Loading. Opening a song now shows a "Loading..." screen until the song is ready, like FL Studio Mobile.
 - Menu. The main menu's panel now follows the UI scale in portrait too — narrower below 100 %, leaving part of the playlist visible, like FL Studio Mobile.
-- Rack. A rack covering the whole screen closes with the X at the header's right end; any other rack closes with the collapse tab — a larger filled pill sitting just inside the rack, clear of its edge line. The pill, its outline, the header's border and the module cards' margins all follow the UI scale, like the panel itself.
+- Rack. A rack covering the whole screen closes with the X at the header's right end; any other rack closes with the collapse tab — a filled pill in FL Studio Mobile's size, sitting in its own empty strip at the rack's left edge, clear of the edge line and of the cards. The pill, its outline, the header's border and the module cards' margins all follow the UI scale, like the panel itself.
 - Rack. A module's preset name now fits its button whole — a name like "Default" no longer truncates.
 - Drum editor. Each pad strip now shows a level meter under its Level slider that moves while the drum sounds, like FL Studio Mobile.
 - Playback. A channel that has been silent for two seconds now sleeps — its instruments and effects stop running until it sounds again — so large projects use far less CPU.

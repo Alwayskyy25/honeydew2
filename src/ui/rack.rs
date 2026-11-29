@@ -89,16 +89,23 @@ const CARD_GAP: f32 = 0.35;
 const CARD_HEADER: f32 = 1.5;
 /// A card's corners.
 const CARD_CORNER: f32 = 0.4;
-/// The side rack's collapse tab: 1.5 × 2.4 U, its outline ring a sixteenth of U thick (2 px at
+/// The side rack's collapse tab: 1.125 × 1.75 U (sized from FL Studio Mobile's pill beside its ~38 px U), its outline ring a sixteenth of U thick (2 px at
 /// 100 %), so every part of it follows the UI scale (Rizky, 2026-11-29). The tab sits just inside
 /// the rack's left edge, clear of the edge line.
-const COLLAPSE: Vec2 = vec2(1.5, 2.4);
+const COLLAPSE: Vec2 = vec2(1.125, 1.75);
+/// The empty strip's gap on each side of the collapse tab, in U: between the edge line and the pill, and between
+/// the pill and the cards. As in FL Studio Mobile, the pill sits alone in a strip left of the cards instead of
+/// floating over them (Rizky, 2026-11-29: it collided with the modules).
+const PILL_GAP: f32 = 0.25;
+/// The margin of a rack that has a collapse tab: the tab and a gap on each side of it (1.625 U), so the header and the
+/// card column start right of the pill and every part of it follows the UI scale.
+const PILL_MARGIN: f32 = COLLAPSE.x + 2.0 * PILL_GAP;
 /// A full-window rack's close X: the radius of the hover disc under it, as a share of the button's square.
 const CLOSE_DISC: f32 = 0.375;
 /// The collapse tab's icon size factor: the icon's edge comes to the tab's full height (the factor × 4/3 U),
 /// so the `›` glyph — which spans some 44 % of its icon square — fills the tab's middle instead of floating
 /// small in an empty pill (Rizky, 2026-11-29: the small chevron in the enlarged pill looked untidy).
-const COLLAPSE_ICON: f32 = 1.8;
+const COLLAPSE_ICON: f32 = 1.3;
 /// The side rack's shadow over the view on its left, and its alpha at the rack's edge.
 const SHADOW: f32 = 0.75;
 const SHADOW_ALPHA: f32 = 0.28;
@@ -418,6 +425,14 @@ impl Chrome {
         let full = (rack.width() - RACK_W * u).abs() > 0.5;
         let margin = (MARGIN_MAX * u - (RACK_W * u - rack.width()) / 2.0)
             .clamp(MARGIN_MIN * u, MARGIN_MAX * u);
+        // A rack that leaves part of the window to its left has the collapse tab, and the tab needs its own
+        // strip beside the line: the cards start right of it, not under it. A rack at the window's left edge
+        // covers the whole window (the close X instead) and keeps the plain margin.
+        let margin = if rack.left() > 0.5 {
+            margin.max(PILL_MARGIN * u)
+        } else {
+            margin
+        };
         let header = if full { HEADER_FULL } else { HEADER_SIDE } * u;
         let header_bottom = (rack.top() + header).floor();
         let bar = Rect::from_x_y_ranges(
@@ -444,14 +459,13 @@ impl Chrome {
     }
 }
 
-/// The rack's collapse tab on `rack` at `u` per U (device px): 1.5 × 2.4 U (enlarged from 1 × 1.6 U —
-/// Rizky, 2026-11-29: the smaller pill was too small to hit), its centre three quarters of its
-/// width right of the rack's left edge — the whole pill inside the panel, clear of its edge line rather than
-/// hanging on it (Rizky, 2026-11-29: further right, not on the line) —
-/// at the rack tab's height `tab_y` ([`crate::ui::main_screen::rack_tab_pill`]).
+/// The rack's collapse tab on `rack` at `u` per U (device px): 1.125 × 1.75 U, its left edge [`PILL_GAP`] (0.25 U)
+/// right of the rack's left edge — the whole pill inside the panel, clear of its edge line and in the strip
+/// before the cards ([`Chrome::margin`] is [`PILL_MARGIN`], 1.625 U, there) — at the rack tab's height `tab_y`
+/// ([`crate::ui::main_screen::rack_tab_pill`]).
 pub fn collapse_tab(rack: Rect, u: f32, tab_y: f32) -> Rect {
     let size = COLLAPSE * u;
-    Rect::from_center_size(pos2(rack.left() + size.x * 0.75, tab_y), size)
+    Rect::from_center_size(pos2(rack.left() + PILL_GAP * u + size.x / 2.0, tab_y), size)
 }
 
 /// The y range of `rack` (px) in points.
