@@ -804,13 +804,7 @@ impl MainScreen {
         self.ruler_corner(ui, app, ruler_area, column, expanded);
 
         // The `+` sits below the last row and scrolls with the rows, so it is clipped to the track area.
-        let add_center = add_button_center(
-            app.regions.screen,
-            track_area,
-            tracks.len(),
-            top_of(content.rows as f32),
-            m,
-        );
+        let add_center = add_button_center(app.regions.screen, top_of(content.rows as f32), m);
         let outer_clip = ui.clip_rect();
         ui.set_clip_rect(outer_clip.intersect(track_area));
         let add = filled_circle_button(
@@ -2344,22 +2338,14 @@ fn row_top(area: Rect, offset: f32, index: usize, row_h: f32) -> f32 {
 }
 
 /// Centre of the add-channel `+` below `rows` track rows ending at `rows_bottom`: on the centre of the whole `screen`,
-/// not of the playlist, so the open rack never moves it. [`ADD_GAP`] below the last row, scrolling with the rows; in an
-/// empty song (the master row alone) midway between that row and the bottom of `track_area`, in the middle of the
-/// playlist.
-fn add_button_center(
-    screen: Rect,
-    track_area: Rect,
-    rows: usize,
-    rows_bottom: f32,
-    m: &Metrics,
-) -> Pos2 {
-    let gap = if rows > 1 {
-        m.u(ADD_GAP)
-    } else {
-        (track_area.bottom() - rows_bottom - m.u(ADD_D)).max(m.u(2.0 * ADD_GAP)) / 2.0
-    };
-    pos2(screen.center().x, rows_bottom + gap + m.u(ADD_D) / 2.0)
+/// not of the playlist, so the open rack never moves it. [`ADD_GAP`] below the last row, scrolling with the rows — in an
+/// empty song too (the master row alone): FL Studio Mobile keeps its `+` right under the top rows when the song has
+/// no channels, not in the middle of the screen (Rizky's FLM screenshot, 2026-11-29).
+fn add_button_center(screen: Rect, rows_bottom: f32, m: &Metrics) -> Pos2 {
+    pos2(
+        screen.center().x,
+        rows_bottom + m.u(ADD_GAP) + m.u(ADD_D) / 2.0,
+    )
 }
 
 /// The bars of the add-channel plus centred on `center`: horizontal, then vertical. A plain plus with no ring,
@@ -2606,13 +2592,12 @@ mod tests {
     #[test]
     fn the_add_button_sits_below_the_last_row_on_the_screen_centre() {
         let m = Metrics::from_pixels_per_point(1.0, 100); // U = 32
-        // A playlist narrower than the screen (as with the rack open): the screen's centre counts.
+        // The centre is the screen's, not the playlist's, so an open rack never moves it.
         let screen = Rect::from_x_y_ranges(0.0..=1170.0, 0.0..=540.0);
-        let tracks = Regions::new(screen, &m).area.with_min_y(48.0);
-        let area = tracks.with_max_x(585.0);
-        let at = |rows, bottom| add_button_center(screen, area, rows, bottom, &m);
-        // Empty song: midway between the master row (bottom 112) and the area's bottom.
-        assert_eq!(at(1, 112.0), pos2(585.0, (112.0 + area.bottom()) / 2.0));
+        let at = |_rows, bottom| add_button_center(screen, bottom, &m);
+        // Empty song too: 0.75 U below the master row, like FL Studio Mobile — not midway
+        // down the screen.
+        assert_eq!(at(1, 112.0), pos2(585.0, 168.0));
         // Otherwise 0.75 U below the last row: its centre 1.75 U down.
         assert_eq!(at(2, 176.0), pos2(585.0, 232.0));
         assert_eq!(at(3, 240.0), pos2(585.0, 296.0));
@@ -2910,7 +2895,7 @@ mod tests {
             "{last_row:?} not inside {area:?}"
         );
         // The `+` is 0.75 U below it, and 0.75 U above the area's bottom.
-        let plus = add_button_center(area, area, song.channels.len(), last_row.bottom(), &m);
+        let plus = add_button_center(area, last_row.bottom(), &m);
         assert_eq!(plus.y - m.u(ADD_D) / 2.0, last_row.bottom() + m.u(0.75));
         assert_eq!(plus.y + m.u(ADD_D) / 2.0, area.bottom() - m.u(0.75));
 
@@ -2991,7 +2976,7 @@ mod tests {
         let (m, area) = run_frame(&ctx, &mut screen, &mut song, &mut time, vec![]);
         let end = screen.scroll_y;
         let rows_bottom = row_top(area, end, song.channels.len(), m.u(ROW_H));
-        let plus = add_button_center(area, area, song.channels.len(), rows_bottom, &m);
+        let plus = add_button_center(area, rows_bottom, &m);
         let to = plus + vec2(0.0, 40.0);
         run_frame(
             &ctx,
@@ -3221,7 +3206,7 @@ mod tests {
             run_frame_at(&ctx, &mut screen, &mut song, &mut time, scale, vec![]);
         }
         let (m, area) = run_frame_at(&ctx, &mut screen, &mut song, &mut time, scale, vec![]);
-        let plus = add_button_center(area, area, 1, row_top(area, 0.0, 1, m.u(ROW_H)), &m);
+        let plus = add_button_center(area, row_top(area, 0.0, 1, m.u(ROW_H)), &m);
         click(&ctx, &mut screen, &mut song, &mut time, scale, plus);
         assert!(screen.add_channel_open, "the + did not open the popup");
         // The click that opened it does not close it.
@@ -3250,7 +3235,7 @@ mod tests {
             run_frame(&ctx, &mut screen, &mut song, &mut time, vec![]);
         }
         let (m, area) = run_frame(&ctx, &mut screen, &mut song, &mut time, vec![]);
-        let plus = add_button_center(area, area, 1, row_top(area, 0.0, 1, m.u(ROW_H)), &m);
+        let plus = add_button_center(area, row_top(area, 0.0, 1, m.u(ROW_H)), &m);
         let r = m.u(ADD_D) / 2.0;
         // Inside the bounding square, outside the disc.
         click(
