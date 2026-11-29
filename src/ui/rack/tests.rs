@@ -3685,13 +3685,14 @@ fn a_portrait_window_gets_a_scale_wide_rack_and_full_width_menu_and_pickers() {
         .rack;
     // FL Studio Mobile's portrait rack follows the UI scale: the whole width at 100 % (Rizky, 2026-11-29).
     assert_eq!(rack.x_range(), 0.0..=900.0);
-    // At 60 % it takes exactly the scale's share: U is 19 of its 32 px at 100 %, so 534 of the
-    // 900 px (Rizky, 2026-11-29: the share at every scale, no widening).
+    // At 60 % it takes the scale's share plus 30 % of the rest, as FL Studio Mobile's panel
+    // measures on Rizky's phone: U is 19 of its 32 px at 100 %, so 0.594 + 0.3 × 0.406 ≈ 0.716
+    // of the width — 644 of the 900 px.
     let m60 = Metrics::from_pixels_per_point(1.0, 60);
     let rack60 = crate::ui::main_screen::Regions::new(screen, &m60)
         .with_rack(1.0, &m60)
         .rack;
-    assert_eq!(rack60.x_range(), 366.0..=900.0);
+    assert_eq!(rack60.x_range(), 256.0..=900.0);
     let c = Chrome::new(rack, m.u_px());
     assert!(c.full && c.close.is_some());
     assert_eq!(crate::ui::main_menu::shell_layout(screen, &m).panel, screen);

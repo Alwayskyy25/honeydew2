@@ -365,12 +365,15 @@ pub fn rack_rect(area: Rect, open: f32, portrait: bool, m: &Metrics) -> Rect {
     // Both are whole pixels: rounding the width first keeps float noise from truncating a pixel away.
     let full = (area.width() * ppp).round();
     let w = if portrait {
-        // The portrait rack takes exactly the UI scale's share at every scale — 60 % of the
-        // width at a 60 % scale, the whole width at 100 % (Rizky, 2026-11-29: "kalau 60 ya
-        // kebukanya 60 dan seterusnya"). A widened share (+30 % of the leftover, tried the same
-        // day) and the fixed 75 % of 2026-11-28 were both wrong.
+        // FL Studio Mobile's portrait rack, measured off Rizky's FLM screenshots (2026-11-29):
+        // at a 60 % UI scale its edge line sits at 72.5 % of the width, and at 100 % it covers
+        // the whole width. The law that fits both: the scale's share plus 30 % of what is left,
+        // applied at every scale (Rizky: match FLM's panel; the scales between are ours to
+        // derive). A plain scale share (60 % at 60 %) and the fixed 75 % of 2026-11-28 were
+        // both tried and rejected.
         let u100 = (m.dpi() / 6.0).round();
-        (full * (m.u_px() / u100).min(1.0)).round()
+        let f = (m.u_px() / u100).min(1.0);
+        (full * (f + (1.0 - f) * 0.3)).round()
     } else {
         (RACK_W * m.u_px()).min(full)
     } / ppp;
