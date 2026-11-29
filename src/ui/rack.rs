@@ -89,12 +89,14 @@ const CARD_GAP: f32 = 0.35;
 const CARD_HEADER: f32 = 1.5;
 /// A card's corners.
 const CARD_CORNER: f32 = 0.4;
-/// The side rack's collapse tab: its size and its outline ring in device px. The tab straddles the rack's left
-/// edge, centred on the edge line, as FL Studio Mobile's does.
-const COLLAPSE: Vec2 = vec2(1.0, 1.6);
+/// The side rack's collapse tab: its size and its outline ring in device px. The tab sits just inside the
+/// rack's left edge, clear of the edge line.
+const COLLAPSE: Vec2 = vec2(1.5, 2.4);
 const COLLAPSE_RING_PX: f32 = 2.0;
-/// The collapse tab's icon size factor.
-const COLLAPSE_ICON: f32 = 0.6;
+/// The collapse tab's icon size factor: the icon's edge comes to the tab's full height (the factor × 4/3 U),
+/// so the `›` glyph — which spans some 44 % of its icon square — fills the tab's middle instead of floating
+/// small in an empty pill (Rizky, 2026-11-29: the small chevron in the enlarged pill looked untidy).
+const COLLAPSE_ICON: f32 = 1.8;
 /// The side rack's shadow over the view on its left, and its alpha at the rack's edge.
 const SHADOW: f32 = 0.75;
 const SHADOW_ALPHA: f32 = 0.28;
@@ -354,9 +356,11 @@ pub fn rack_rect(area: Rect, open: f32, portrait: bool, m: &Metrics) -> Rect {
     // Both are whole pixels: rounding the width first keeps float noise from truncating a pixel away.
     let full = (area.width() * ppp).round();
     let w = if portrait {
-        // FL Studio Mobile's portrait rack: three quarters of the screen, whatever the UI scale
-        // (Rizky, 2026-11-28: the scale-following width was wrong; landscape's 20 U was already right).
-        (full * 0.75).round()
+        // FL Studio Mobile's portrait rack follows the UI scale: the whole width at 100 %, the scale's
+        // share of it below (Rizky, 2026-11-29: "sesuai scale — kalau 100% ya 100%, dan seterusnya"; the
+        // fixed 75 % of 2026-11-28 and a fixed 60 % were both wrong).
+        let u100 = (m.dpi() / 6.0).round();
+        (full * (m.u_px() / u100).min(1.0)).round()
     } else {
         (RACK_W * m.u_px()).min(full)
     } / ppp;
@@ -436,13 +440,14 @@ impl Chrome {
     }
 }
 
-/// The rack's collapse tab on `rack` at `u` per U (device px): 1 × 1.6 U, its centre a quarter of its
-/// width right of the rack's left edge — mostly inside the panel, hanging on its edge line rather than
-/// sitting dead on it, as FL Studio Mobile's does (Rizky, 2026-11-28: centred on the line was wrong) —
+/// The rack's collapse tab on `rack` at `u` per U (device px): 1.5 × 2.4 U (enlarged from 1 × 1.6 U —
+/// Rizky, 2026-11-29: the smaller pill was too small to hit), its centre three quarters of its
+/// width right of the rack's left edge — the whole pill inside the panel, clear of its edge line rather than
+/// hanging on it (Rizky, 2026-11-29: further right, not on the line) —
 /// at the rack tab's height `tab_y` ([`crate::ui::main_screen::rack_tab_pill`]).
 pub fn collapse_tab(rack: Rect, u: f32, tab_y: f32) -> Rect {
     let size = COLLAPSE * u;
-    Rect::from_center_size(pos2(rack.left() + size.x * 0.25, tab_y), size)
+    Rect::from_center_size(pos2(rack.left() + size.x * 0.75, tab_y), size)
 }
 
 /// The y range of `rack` (px) in points.
@@ -2309,7 +2314,7 @@ impl RackPanel {
         let full = lemon.is_some() && crate::plugins::lemon_open(self.channel_id, id).is_some();
         let has_popout = window.is_some() || full;
         let preset = module.file.preset_name.clone();
-        let preset_w = preset_width(text_width(ui, &preset, m.font_id(FontSize::Pt10)), m.u(1.0));
+        let preset_w = preset_width(text_width(ui, &preset, m.font_id(FontSize::Pt10)) * ppp, u);
         let [
             toggle,
             icon,
@@ -2709,10 +2714,25 @@ impl RackPanel {
                 1.0
             };
             let pill = Rect::from_center_size(tab.center(), tab.size() * grown);
-            // FL Studio Mobile's tab: a hollow pill, only its channel-colour outline over what is
-            // beneath, the `›` in the same colour. It straddles the edge, so it paints past the
-            // rack's clip, as the shadow does.
+            // Only the paint snaps to whole device pixels: at a fractional position the outline ring
+            // rasterises thicker on one side than the other, which reads as lopsided at small UI scales
+            // (Rizky, 2026-11-29). The tab's own rect keeps its exact centre, so opening and closing the
+            // rack never moves the pill.
+            let pill = Rect::from_min_max(
+                pos2(m.round_px(pill.min.x), m.round_px(pill.min.y)),
+                pos2(m.round_px(pill.max.x), m.round_px(pill.max.y)),
+            );
+            // FL Studio Mobile's tab: a pill in the panel's background colour with a channel-colour
+            // outline and the `›` in the same colour. Filled, not hollow: it sits inside the panel
+            // over the cards, and a see-through ring over a card reads as a hole punched in it
+            // (Rizky, 2026-11-29, with the rack full of modules). It paints past the rack's clip,
+            // as the shadow does.
             let over = painter.with_clip_rect(ui.ctx().content_rect());
+            over.rect_filled(
+                pill,
+                pill.width() / 2.0,
+                cx.theme.colors.background.to_color32(),
+            );
             over.rect_stroke(
                 pill,
                 pill.width() / 2.0,
@@ -2923,10 +2943,12 @@ fn header_row(card: Rect, u: f32, preset_w: f32, steps: bool, popout: bool) -> [
 /// The ◀ and ▶ cells' width beside the preset button, in U (#98).
 const STEP_W: f32 = 1.0;
 
-/// The preset button's width in U for a name `text` wide: the text width / U + 0.4, at most 4.5, leaving the ▶ to
-/// its own cell (#98). `text` and `u` in the same unit.
+/// The preset button's width in U for a name `text` wide: the text, the header row's two 8 px cell margins
+/// and 0.4 U of the button's own insets, at most 4.5, leaving the ▶ to its own cell (#98). `text` and `u` in
+/// the same unit (device px). The margins count: without them a name the button was sized for still
+/// truncated — `Default` showed as `Defa…` on every card (Rizky, 2026-11-29).
 fn preset_width(text: f32, u: f32) -> f32 {
-    (text / u + 0.4).min(4.5)
+    ((text + 16.0) / u + 0.4).min(4.5)
 }
 
 /// The ▶ (`next`) or ◀ in its cell beside the preset button, pointing away from it: 0.175 U wide

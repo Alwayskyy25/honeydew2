@@ -1449,9 +1449,9 @@ fn the_header_row_follows_section_3_3() {
             r(1600.0, 88.0, 1700.0, 222.0)
         ]
     );
-    // The preset button is the name's 10 pt width + 0.4 U, at most 4.5 U.
-    assert_eq!(preset_width(150.0, 100.0), 1.9);
-    assert_eq!(preset_width(400.0, 100.0), 4.4);
+    // The preset button is the name's width + the header row's two 8 px cell margins + 0.4 U, at most 4.5 U.
+    assert_eq!(preset_width(150.0, 100.0), 2.06);
+    assert_eq!(preset_width(360.0, 100.0), 4.16);
     assert_eq!(preset_width(900.0, 100.0), 4.5);
     // The ▶ (0.175 U wide, 0.35 U tall), 0.175 U past the button's edge: ▶ in its cell, ◀ mirrored.
     assert_eq!(
@@ -1661,15 +1661,13 @@ fn a_new_synth_channel_shows_its_instrument_card() {
         (name.left() - (card.left() + 3.25 * U)).abs() <= 1.0,
         "{name:?}"
     );
-    // The preset button left of the ▶ cell (#98) and the ≡: `Default` 10 pt, 0.2 U in; the ▶ 0.175 U past it.
+    // The preset button left of the ▶ cell (#98) and the ≡: `Default` 10 pt at the width `preset_width`
+    // gives it (name + cell margins + 0.4 U), 0.2 U in; the ▶ 0.175 U past it.
     let preset = rig.text("Default");
     assert_eq!(rig.font_size("Default"), m.font_id(FontSize::Pt10).size);
     let right = card.right() - 2.5 * U;
-    let left = right - (preset.width() + 0.4 * U);
-    assert!(
-        (preset.left() - (left + 0.2 * U)).abs() <= 1.0,
-        "{preset:?}"
-    );
+    let left = card.right() - (1.5 + 1.0 + preset_width(preset.width(), U)) * U + 0.2 * U;
+    assert!((preset.left() - left).abs() <= 1.0, "{preset:?}");
     let cy = card.top() + 0.75 * U;
     assert!(rig.triangle_drawn([
         pos2(right + 0.175 * U, cy - 0.175 * U),
@@ -2543,8 +2541,8 @@ fn the_preset_button_shows_the_modules_preset_name_and_is_as_wide_as_it() {
     channel.rack.modules[1].file.preset_name = long.into();
     let rig = Rig::with(channel);
     let cards = rig.cards();
-    // The name and its 0.4 U of room, left of the ▶ cell and the ≡; the name starts 0.2 U in. The layout snaps to
-    // pixels.
+    // The name, its 0.4 U of room and the preset cell's two 8 px margins, left of the ▶ cell and the ≡; the
+    // name starts 0.2 U in. The layout snaps to pixels.
     let crunch = rig.text("Crunch");
     let width = preset_width(crunch.width(), U);
     let left = cards[0].right() - (1.5 + 1.0 + width) * U + 0.2 * U;
@@ -3678,15 +3676,21 @@ fn the_rack_is_20_u_wide_capped_at_the_area_width_right_aligned_and_full_height(
 }
 
 #[test]
-fn a_portrait_window_gets_a_three_quarter_rack_and_full_width_menu_and_pickers() {
+fn a_portrait_window_gets_a_scale_wide_rack_and_full_width_menu_and_pickers() {
     // 900 × 1400 px at U = 32 is 28 U wide, but taller than wide.
     let m = Metrics::from_pixels_per_point(1.0, DEFAULT_UI_SCALE);
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 1400.0));
     let rack = crate::ui::main_screen::Regions::new(screen, &m)
         .with_rack(1.0, &m)
         .rack;
-    // FL Studio Mobile's portrait rack: three quarters of the screen (Rizky, 2026-11-28).
-    assert_eq!(rack.x_range(), 225.0..=900.0);
+    // FL Studio Mobile's portrait rack follows the UI scale: the whole width at 100 % (Rizky, 2026-11-29).
+    assert_eq!(rack.x_range(), 0.0..=900.0);
+    // At 60 % it takes the scale's share: U is 19 of its 32 px at 100 %, so 534 of the 900 px.
+    let m60 = Metrics::from_pixels_per_point(1.0, 60);
+    let rack60 = crate::ui::main_screen::Regions::new(screen, &m60)
+        .with_rack(1.0, &m60)
+        .rack;
+    assert_eq!(rack60.x_range(), 366.0..=900.0);
     let c = Chrome::new(rack, m.u_px());
     assert!(c.full && c.close.is_some());
     assert_eq!(crate::ui::main_menu::shell_layout(screen, &m).panel, screen);
@@ -3736,9 +3740,9 @@ fn the_chrome_is_full_screen_below_20_u_with_margins_from_1_5_down_to_0_5_u() {
     let tab = collapse_tab(rack, u, 270.0);
     assert_eq!(
         (tab.left(), tab.width(), tab.center().y),
-        (522.0, 32.0, 270.0)
+        (542.0, 48.0, 270.0)
     );
-    assert!((tab.height() - 1.6 * u).abs() < 1e-3);
+    assert!((tab.height() - 2.4 * u).abs() < 1e-3);
     // 19 U: full screen already (narrower than 20 U), with 1 U margins.
     let narrower = Chrome::new(Rect::from_min_size(Pos2::ZERO, vec2(608.0, 540.0)), u);
     assert_eq!((narrower.full, narrower.margin), (true, 32.0));
