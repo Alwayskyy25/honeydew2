@@ -110,7 +110,9 @@ use crate::ui::{anim, focus, gesture};
 
 // Sizes in U.
 /// The left column (outline circles) and the right column (big light circles): width, diameter and step.
-const SIDE_COL_W: f32 = 2.0;
+/// The circles sit at the column's left edge and the text starts just right of them, both hugging the
+/// panel's edge like FL Studio Mobile's browser (Rizky, 2026-11-29).
+const SIDE_COL_W: f32 = 1.75;
 const SIDE_D: f32 = 1.5;
 const SIDE_STEP: f32 = 1.75;
 const BIG_COL_W: f32 = 2.5;
@@ -512,8 +514,8 @@ impl SongsTab {
         // The browser: everything left of the big circles' column.
         let browser = area.with_max_x(area.right() - m.u(BIG_COL_W));
         focus::open(ui, browser_id, browser);
-        // Left column.
-        let x = area.left() + m.u(SIDE_COL_W) / 2.0;
+        // Left column: the circles hug the area's left edge, not the column's centre.
+        let x = area.left() + m.u(SIDE_D) / 2.0;
         let side = |i: usize| pos2(x, area.top() + m.u(SIDE_STEP) * (i as f32 + 0.5));
         let toggles = [
             (

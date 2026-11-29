@@ -9,6 +9,7 @@ use super::HoneydewApp;
 use crate::audio_link::Handover;
 use crate::content::web;
 use crate::sample_cache::{self, SampleCache, SampleKey};
+use crate::song::LaneKind;
 use crate::ui::views::{Nav, Overlay};
 
 /// The loading screen's title while a part is tried again.
@@ -47,7 +48,26 @@ impl HoneydewApp {
     }
 
     /// A new song's audio: a fresh engine, and whether audio files are missing (once per load).
+    ///
+    /// The song loads whole first, behind its loading screen, as FL Studio Mobile loads a project
+    /// (Rizky, 2026-11-30: opening one showed no loading, the samples still arriving after it):
+    /// every sample decoded and every `STR1` stretch rendered here, not streamed in behind the
+    /// project, and each audio clip's waveform summary made, so the screen lifts only once the
+    /// project is ready to play and to draw. The rebuild's own live load then finds it all in.
     pub(super) fn song_audio(&mut self) {
+        let read = sample_cache::reader(&self.files);
+        self.audio.samples.load(&self.song, &read);
+        // The audio clips' waveform summaries, made now instead of at their first drawing.
+        for channel in &self.song.channels {
+            let lanes = channel.lanes.iter().filter(|l| l.kind == LaneKind::Audio);
+            for slot in lanes
+                .flat_map(|l| &l.clips)
+                .filter_map(|c| c.file.sample.as_deref())
+            {
+                self.audio.samples.waveform(slot, &read);
+            }
+        }
+        drop(read);
         self.rebuild(0);
         // Looked up here too when no engine was built (no audio yet).
         let read = sample_cache::reader(&self.files);

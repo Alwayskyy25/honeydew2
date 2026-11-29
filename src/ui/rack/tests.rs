@@ -115,7 +115,7 @@ fn cards_stack_a_card_gap_apart_from_half_a_gap_under_the_header() {
         Some((s.header, s.rows, s.add, s.disconnected))
     };
     // x = rack x + 1.5 U, width = rack width − 3 U.
-    let col = |y0: f32, y1: f32| Rect::from_min_max(pos2(152.0, y0), pos2(688.0, y1));
+    let col = |y0: f32, y1: f32| Rect::from_min_max(pos2(148.0, y0), pos2(692.0, y1));
     // The header ends at floor(50 + 1.3 U) = 91; the gap is trunc(0.35 U) = 11 px, the first top 91 + 5 = 96; then
     // + height + 11 px each. Edges floor to whole pixels.
     assert_eq!(
@@ -1662,11 +1662,12 @@ fn a_new_synth_channel_shows_its_instrument_card() {
         "{name:?}"
     );
     // The preset button left of the ▶ cell (#98) and the ≡: `Default` 10 pt at the width `preset_width`
-    // gives it (name + cell margins + 0.4 U), 0.2 U in; the ▶ 0.175 U past it.
+    // gives it (name + cell margins + 0.4 U), centred in the button; the ▶ 0.175 U past it.
     let preset = rig.text("Default");
     assert_eq!(rig.font_size("Default"), m.font_id(FontSize::Pt10).size);
     let right = card.right() - 2.5 * U;
-    let left = card.right() - (1.5 + 1.0 + preset_width(preset.width(), U)) * U + 0.2 * U;
+    let width = preset_width(preset.width(), U);
+    let left = card.right() - (1.5 + 1.0 + width) * U + (width * U - preset.width()) / 2.0;
     assert!((preset.left() - left).abs() <= 1.0, "{preset:?}");
     let cy = card.top() + 0.75 * U;
     assert!(rig.triangle_drawn([
@@ -1723,11 +1724,11 @@ fn the_level_popup_of_a_low_card_moves_up_onto_the_screen_bottom() {
     // Two 10 U Equalizers push the MiniSynth card down: its icon centre is at y = 708 + 0.75 U = 732.
     let mut rig = Rig::new(&[3, 3, 0]);
     let icon = rig.header(2, 2.25);
-    assert_eq!(icon, pos2(764.0, 732.0));
+    assert_eq!(icon, pos2(760.0, 732.0));
     rig.secondary_click(icon);
     rig.frame(vec![]);
     let menu_fill = theme_by_id(0).colors.menu_fill.to_color32();
-    let popup = Rect::from_min_size(pos2(764.0, 800.0 - 8.0 * U), vec2(10.0 * U, 8.0 * U));
+    let popup = Rect::from_min_size(pos2(760.0, 800.0 - 8.0 * U), vec2(10.0 * U, 8.0 * U));
     assert!(rig.rect_drawn(popup, menu_fill));
     assert!(rig.text("Post Gain").bottom() < SCREEN.bottom());
 }
@@ -1812,7 +1813,7 @@ fn a_fractional_card_height_stacks_on_floored_edges() {
     assert_eq!(card_height(&ModuleInstance::new(42, 2)), 8.4);
     let rack = Rect::from_min_size(pos2(100.0, 50.0), vec2(640.0, 900.0));
     let f = flow(rack, 0.0, U, false, &[8.4, 5.5], false);
-    let col = |y0: f32, y1: f32| Rect::from_min_max(pos2(152.0, y0), pos2(688.0, y1));
+    let col = |y0: f32, y1: f32| Rect::from_min_max(pos2(148.0, y0), pos2(692.0, y1));
     // 96 → 364.8, + 11 px → 375.8 → 551.8, + 11 px → Add Module 562.8 → 618.8; each edge floored on its own.
     assert_eq!(f.cards, [col(96.0, 364.0), col(375.0, 551.0)]);
     assert_eq!(f.add_module, col(562.0, 618.0));
@@ -1824,7 +1825,7 @@ fn a_fractional_card_height_stacks_on_floored_edges() {
 #[test]
 fn an_audio_record_rack_has_a_4_u_input_row_above_the_first_card() {
     let rack = Rect::from_min_size(pos2(100.0, 50.0), vec2(640.0, 900.0));
-    let col = |y0: f32, y1: f32| Rect::from_min_max(pos2(152.0, y0), pos2(688.0, y1));
+    let col = |y0: f32, y1: f32| Rect::from_min_max(pos2(148.0, y0), pos2(692.0, y1));
     // 96 → 224; the first card follows directly, Add Module a card gap after it.
     let f = flow(rack, 0.0, U, true, &[5.5], false);
     assert_eq!(f.input, Some(col(96.0, 224.0)));
@@ -2285,9 +2286,12 @@ fn the_preset_name_is_truncated_with_an_end_ellipsis() {
     let (head, tail) = ellipsis(&shown, full);
     assert!(head.len() > 3 && tail.is_empty(), "{shown}");
     assert_eq!(size, 20.0);
-    // Left-aligned in the button inset 0.2 U, and ending 0.2 U in (its ▶ is the ▶ cell's, #98).
+    // Centred in the button between its 0.2 U insets (its ▶ is the ▶ cell's, #98): the slack either
+    // side of the cut name is equal.
+    let slack_l = rect.left() - (button.left() + 0.2 * U);
+    let slack_r = (button.right() - 0.2 * U) - rect.right();
     assert!(
-        (rect.left() - (button.left() + 0.2 * U)).abs() < 1e-3,
+        slack_l >= 0.0 && (slack_l - slack_r).abs() < 1.0,
         "{rect:?}"
     );
     assert!(rect.right() <= button.right() - 0.2 * U, "{rect:?}");
@@ -2542,10 +2546,10 @@ fn the_preset_button_shows_the_modules_preset_name_and_is_as_wide_as_it() {
     let rig = Rig::with(channel);
     let cards = rig.cards();
     // The name, its 0.4 U of room and the preset cell's two 8 px margins, left of the ▶ cell and the ≡; the
-    // name starts 0.2 U in. The layout snaps to pixels.
+    // name is centred in the button. The layout snaps to pixels.
     let crunch = rig.text("Crunch");
     let width = preset_width(crunch.width(), U);
-    let left = cards[0].right() - (1.5 + 1.0 + width) * U + 0.2 * U;
+    let left = cards[0].right() - (1.5 + 1.0 + width) * U + (width * U - crunch.width()) / 2.0;
     assert!((crunch.left() - left).abs() < 1.0, "{crunch:?} {left}");
     // At most 4.5 U, the name cut short.
     let (shown, rect) = (rig.shapes.iter())
@@ -2558,7 +2562,10 @@ fn the_preset_button_shows_the_modules_preset_name_and_is_as_wide_as_it() {
         })
         .expect("drawn");
     ellipsis(&shown, long);
-    let left = cards[1].right() - (1.5 + 1.0 + 4.5) * U + 0.2 * U;
+    // The cut name is centred in the capped button: 0.2 U in, plus half the slack the truncation left.
+    let left = cards[1].right() - (1.5 + 1.0 + 4.5) * U
+        + 0.2 * U
+        + ((4.5 * U - 0.4 * U) - rect.width()) / 2.0;
     assert!((rect.left() - left).abs() < 1.0, "{rect:?} {left}");
 }
 
@@ -3732,22 +3739,22 @@ fn the_rack_slides_halfway_each_frame_and_snaps_within_a_pixel() {
 #[test]
 fn the_chrome_is_full_screen_below_20_u_with_margins_from_1_5_down_to_0_5_u() {
     let u = 32.0;
-    // A 20 U side rack: 1.625 U margins (the pill's strip), a 1.3 U header (its bar 2 px less), the collapse tab (at the rack tab's height)
+    // A 20 U side rack: 1.5 U margins (the pill's 1.375 U strip fits inside them), a 1.3 U header (its bar 2 px less), the collapse tab (at the rack tab's height)
     // and no X.
     let rack = Rect::from_min_size(pos2(530.0, 0.0), vec2(640.0, 540.0));
     let side = Chrome::new(rack, u);
     assert!(!side.full && side.close.is_none());
-    // The side rack has the collapse tab, so its margin is the tab's strip: 1.625 U.
-    assert_eq!((side.margin, side.header_bottom), (52.0, 41.0));
-    assert_eq!(side.bar, Rect::from_x_y_ranges(582.0..=1118.0, 0.0..=39.0));
+    // The side rack's margin is the plain 1.5 U: wider than the collapse tab's 1.375 U strip.
+    assert_eq!((side.margin, side.header_bottom), (48.0, 41.0));
+    assert_eq!(side.bar, Rect::from_x_y_ranges(578.0..=1122.0, 0.0..=39.0));
     let tab = collapse_tab(rack, u, 270.0);
     assert_eq!(
         (tab.left(), tab.width(), tab.center().y),
-        (538.0, 36.0, 270.0)
+        (536.0, 32.0, 270.0)
     );
-    // The tab ends 0.25 U before the cards start: it never overlaps the column.
-    assert_eq!(side.bar.left() - tab.right(), 0.25 * u);
-    assert!((tab.height() - 1.75 * u).abs() < 1e-3);
+    // The tab ends 0.3125 U before the cards start: it never overlaps the column.
+    assert_eq!(side.bar.left() - tab.right(), 0.3125 * u);
+    assert!((tab.height() - 1.55 * u).abs() < 1e-3);
     // 19 U: full screen already (narrower than 20 U), with 1 U margins.
     let narrower = Chrome::new(Rect::from_min_size(Pos2::ZERO, vec2(608.0, 540.0)), u);
     assert_eq!((narrower.full, narrower.margin), (true, 32.0));

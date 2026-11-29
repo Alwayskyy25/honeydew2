@@ -89,15 +89,16 @@ const CARD_GAP: f32 = 0.35;
 const CARD_HEADER: f32 = 1.5;
 /// A card's corners.
 const CARD_CORNER: f32 = 0.4;
-/// The side rack's collapse tab: 1.125 × 1.75 U (sized from FL Studio Mobile's pill beside its ~38 px U), its outline ring a sixteenth of U thick (2 px at
-/// 100 %), so every part of it follows the UI scale (Rizky, 2026-11-29). The tab sits just inside
-/// the rack's left edge, clear of the edge line.
-const COLLAPSE: Vec2 = vec2(1.125, 1.75);
+/// The side rack's collapse tab: 1.0 × 1.55 U (sized from FL Studio Mobile's pill beside its ~38 px U, then
+/// shrunk a little so the modules get a little wider, Rizky, 2026-11-29), its outline ring a sixteenth of U
+/// thick (2 px at 100 %), so every part of it follows the UI scale (Rizky, 2026-11-29). The tab sits just
+/// inside the rack's left edge, clear of the edge line.
+const COLLAPSE: Vec2 = vec2(1.0, 1.55);
 /// The empty strip's gap on each side of the collapse tab, in U: between the edge line and the pill, and between
 /// the pill and the cards. As in FL Studio Mobile, the pill sits alone in a strip left of the cards instead of
 /// floating over them (Rizky, 2026-11-29: it collided with the modules).
-const PILL_GAP: f32 = 0.25;
-/// The margin of a rack that has a collapse tab: the tab and a gap on each side of it (1.625 U), so the header and the
+const PILL_GAP: f32 = 0.1875;
+/// The margin of a rack that has a collapse tab: the tab and a gap on each side of it (1.375 U), so the header and the
 /// card column start right of the pill and every part of it follows the UI scale.
 const PILL_MARGIN: f32 = COLLAPSE.x + 2.0 * PILL_GAP;
 /// A full-window rack's close X: the radius of the hover disc under it, as a share of the button's square.
@@ -105,7 +106,7 @@ const CLOSE_DISC: f32 = 0.375;
 /// The collapse tab's icon size factor: the icon's edge comes to the tab's full height (the factor × 4/3 U),
 /// so the `›` glyph — which spans some 44 % of its icon square — fills the tab's middle instead of floating
 /// small in an empty pill (Rizky, 2026-11-29: the small chevron in the enlarged pill looked untidy).
-const COLLAPSE_ICON: f32 = 1.3;
+const COLLAPSE_ICON: f32 = 1.16;
 /// The side rack's shadow over the view on its left, and its alpha at the rack's edge.
 const SHADOW: f32 = 0.75;
 const SHADOW_ALPHA: f32 = 0.28;
@@ -462,9 +463,9 @@ impl Chrome {
     }
 }
 
-/// The rack's collapse tab on `rack` at `u` per U (device px): 1.125 × 1.75 U, its left edge [`PILL_GAP`] (0.25 U)
+/// The rack's collapse tab on `rack` at `u` per U (device px): 1.0 × 1.55 U, its left edge [`PILL_GAP`] (0.1875 U)
 /// right of the rack's left edge — the whole pill inside the panel, clear of its edge line and in the strip
-/// before the cards ([`Chrome::margin`] is [`PILL_MARGIN`], 1.625 U, there) — at the rack tab's height `tab_y`
+/// before the cards ([`Chrome::margin`] is [`PILL_MARGIN`], 1.375 U, there) — at the rack tab's height `tab_y`
 /// ([`crate::ui::main_screen::rack_tab_pill`]).
 pub fn collapse_tab(rack: Rect, u: f32, tab_y: f32) -> Rect {
     let size = COLLAPSE * u;
@@ -3017,8 +3018,9 @@ fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
         .x
 }
 
-/// The preset button: the name left-aligned 0.2 U in, 10 pt, truncated with an end ellipsis, ending 0.2 U in (its ▶ is
-/// the ▶ cell's, [`step_triangle`]).
+/// The preset button: the name centred between the ◀ and ▶ either side of it (Rizky, 2026-11-29: left-aligned
+/// it sat visibly left of centre between the arrows), 10 pt, truncated with an end ellipsis, 0.2 U in at
+/// both ends (its ▶ is the ▶ cell's, [`step_triangle`]).
 fn preset_button(ui: &Ui, cx: &UiCtx, rect: Rect, name: &str, color: Color32) {
     let m = cx.m;
     let text = Rect::from_x_y_ranges(
@@ -3029,7 +3031,7 @@ fn preset_button(ui: &Ui, cx: &UiCtx, rect: Rect, name: &str, color: Color32) {
     widgets::truncated(
         ui.painter(),
         text,
-        Align2::LEFT_CENTER,
+        Align2::CENTER_CENTER,
         name,
         font,
         color,
