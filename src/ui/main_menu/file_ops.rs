@@ -1,7 +1,7 @@
 //! The file actions of SONGS and the preset pickers (the ≡ options menu; [`FileActions`]) on a [`SongLibrary`]: make a
 //! folder, delete into [`RECENTLY_DELETED`] (a copy at the same place below the user folder), restore from it, delete
-//! for good, paste what was copied or cut, rename, export, show in the system's file manager, and convert one WAV to
-//! FLAC beside it.
+//! for good, paste what was copied or cut, rename, export, show in the system's file manager, send (a phone's share
+//! sheet), and convert one WAV to FLAC beside it.
 //!
 //! Nothing is ever replaced. A paste, a delete, a restore and an export take a free `Name (n)` where the name is
 //! taken (as `New Song (1)`); a name the user typed that is taken is refused with a message. Links are
@@ -19,14 +19,18 @@ use crate::project_files::PRESETS_FOLDER;
 use crate::project_files::content::{FOLD_CASE, inside as fold_inside};
 use crate::ui::popup::PopupItem;
 
-/// The ≡ menu's items that apply to SONGS and the preset pickers: `Send to playlist` and `Insert at playhead` never do.
-/// `Unzip` only does in SONGS, the one that lists archives; `Convert to FLAC` only in the pickers that list audio files.
+/// The ≡ menu's items that apply to SONGS and the preset pickers: `Insert at playhead` never does. `Unzip` only does in
+/// SONGS, the one that lists archives, and so does `Send to playlist` (#106); `Convert to FLAC` only in the pickers that
+/// list audio files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Opt {
     SelectAll,
     Restore,
     DeletePermanently,
     CreateFolder,
+    /// SONGS only (#106): the selected audio files, each on a new audio track at the playhead. [`FileActions`] leaves it
+    /// to the tab, as `Unzip`.
+    SendToPlaylist,
     Delete,
     /// SONGS only: [`FileActions`] leaves it to the tab, which needs the app's files to extract with.
     Unzip,
@@ -37,6 +41,8 @@ pub(crate) enum Opt {
     Export,
     Rename,
     Reveal,
+    /// `Send` (#72): the selected files to the phone's share sheet ([`crate::project_files::share`]).
+    Send,
 }
 
 /// What the ≡ menu depends on.
@@ -48,6 +54,8 @@ pub(crate) struct MenuState {
     pub archive: bool,
     /// The selection is exactly one `.wav` file.
     pub wav: bool,
+    /// The selection holds audio files, which `Send to playlist` takes (SONGS only, #106).
+    pub audio: bool,
     /// The open folder is `Recently Deleted`, or one inside it.
     pub in_trash: bool,
     /// The clipboard holds something.
@@ -60,6 +68,8 @@ pub(crate) struct MenuState {
     pub locked_folder: bool,
     /// A selected row is read-only (imported content): it is not moved, renamed or deleted.
     pub locked_picked: bool,
+    /// `Send` (SONGS on a phone): whether the selection is files only, which it needs; `None` leaves it out.
+    pub send: Option<bool>,
 }
 
 /// The ≡ menu, one column: `Select all`, then the file actions in their order. An item that is not present in this
@@ -71,7 +81,7 @@ pub(crate) fn options_menu(s: MenuState) -> Vec<PopupItem<Opt>> {
     let reveal: Option<Cow<'static, str>> =
         s.reveal.map(|name| format!("Show in {name}...").into());
     // (item, label, present, enabled)
-    let items: [(Opt, Cow<'static, str>, bool, bool); 13] = [
+    let items: [(Opt, Cow<'static, str>, bool, bool); 15] = [
         (SelectAll, "Select all".into(), true, true),
         (Restore, "Restore".into(), s.in_trash, any),
         (
@@ -86,6 +96,7 @@ pub(crate) fn options_menu(s: MenuState) -> Vec<PopupItem<Opt>> {
             !s.in_trash,
             !s.locked_folder,
         ),
+        (SendToPlaylist, "Send to playlist".into(), s.audio, true),
         (
             Delete,
             "Delete".into(),
@@ -115,6 +126,12 @@ pub(crate) fn options_menu(s: MenuState) -> Vec<PopupItem<Opt>> {
             reveal.clone().unwrap_or_default(),
             any && reveal.is_some(),
             true,
+        ),
+        (
+            Send,
+            "Send".into(),
+            any && s.send.is_some(),
+            s.send == Some(true),
         ),
     ];
     items
@@ -214,7 +231,7 @@ impl FileActions {
                 self.purge = Some(picked);
                 return Step::Confirm(question);
             }
-            Opt::Unzip => return Step::Nothing,
+            Opt::Unzip | Opt::SendToPlaylist => return Step::Nothing,
             Opt::ConvertFlac => {
                 if let [entry] = &picked[..] {
                     self.convert = Some(Convert::Shown(entry.path.clone()));
@@ -243,6 +260,16 @@ impl FileActions {
                 if let Some(entry) = picked.first() {
                     return Step::Kept(reveal(&entry.path));
                 }
+                return Step::Kept(Ok(()));
+            }
+            Opt::Send => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let files: Vec<PathBuf> = picked.into_iter().map(|e| e.path).collect();
+                    let mime = crate::project_files::mime(&files);
+                    return Step::Kept(crate::project_files::share(&files, mime));
+                }
+                #[cfg(target_arch = "wasm32")]
                 return Step::Kept(Ok(()));
             }
         })
@@ -1692,7 +1719,7 @@ mod tests {
         std::fs::create_dir_all(unzipped.join("Pack/My Samples")).unwrap();
         std::fs::write(unzipped.join("Pack/Beat.flm"), b"b").unwrap();
         let mut lib = NativeLibrary::at(user.join(SONGS_FOLDER));
-        assert_eq!(lib.places(), [trash(&lib), unzipped.clone()]);
+        assert!(lib.places().contains(&trash(&lib)) && lib.places().contains(&unzipped));
         // The folder itself: a root of SONGS, which cannot be deleted whole.
         let root_entry = entry(&lib, None, "Unzipped songs");
         assert_eq!(root_entry.path, unzipped);

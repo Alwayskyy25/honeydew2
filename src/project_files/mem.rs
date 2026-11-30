@@ -26,6 +26,8 @@ pub(crate) struct MemState {
     pub accepts: Vec<&'static [&'static str]>,
     /// Keeps and reports a save under its file name only, as the web's download does.
     pub names_only: bool,
+    /// Every share request (Send), as (files, media type).
+    pub shares: Vec<(Vec<PathBuf>, String)>,
     events: VecDeque<FileEvent>,
 }
 
@@ -60,7 +62,11 @@ impl FileProvider for MemFiles {
         let mut s = self.0.borrow_mut();
         s.saves.push((path.to_owned(), ask));
         let target = if ask {
-            let Some(dir) = &s.save_dir else { return };
+            let Some(dir) = &s.save_dir else {
+                s.events
+                    .push_back(FileEvent::SaveCancelled(path.to_owned()));
+                return;
+            };
             dir.join(path.file_name().unwrap_or_default())
         } else {
             path.to_owned()
@@ -94,5 +100,11 @@ impl FileProvider for MemFiles {
 
     fn folders(&self) -> bool {
         !self.0.borrow().names_only
+    }
+
+    fn share(&mut self, files: &[PathBuf], mime: &str) -> Result<(), String> {
+        let share = (files.to_vec(), mime.to_owned());
+        self.0.borrow_mut().shares.push(share);
+        Ok(())
     }
 }

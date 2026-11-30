@@ -18,12 +18,16 @@
 //! **Archive import.** The user's own `.obb` or `.apk`, dropped into the folder, unpacks there once at its
 //! entries' relative paths, and everything here picks them up: [`super::import`].
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 use super::ProjectFiles;
 use crate::flm::chunk::{ContentPath, ContentRoot};
 use crate::song::ModuleInstance;
+use crate::ui::main_menu::library::library_root_of;
 
 /// The folder's name, in the user folder.
 pub const CONTENT_FOLDER: &str = "Original Content";
@@ -247,7 +251,7 @@ impl ProjectFiles {
             (ContentRoot::App, self.content_dir()),
             (ContentRoot::User, self.user.clone()),
         ];
-        roots.into_iter().find_map(|(root, dir)| {
+        let found = roots.into_iter().find_map(|(root, dir)| {
             let dir = dir?;
             let relative = path.strip_prefix(&dir).ok()?;
             let parts: Vec<_> = relative.iter().map(|p| p.to_string_lossy()).collect();
@@ -256,8 +260,25 @@ impl ProjectFiles {
                 relative: parts.join("/"),
             };
             (!parts.is_empty()).then_some((shorthand, dir))
+        });
+        // Honeydew change (#144): a file in a library folder by its own path, named from the folder's name down.
+        found.or_else(|| {
+            let root = library_root_of(path).filter(|root| root != path)?;
+            let text = path.to_string_lossy().replace('\\', "/");
+            Some((ContentPath::Plain(text), root.parent()?.to_owned()))
         })
     }
+}
+
+/// A file a song names by its own path (`ContentPath::Plain`): only one in a library folder (Honeydew change, #144,
+/// [`library_root_of`]), absolute and with no `..` on the way.
+fn library_file(path: &ContentPath) -> Option<PathBuf> {
+    let ContentPath::Plain(text) = path else {
+        return None;
+    };
+    let path = PathBuf::from(text);
+    let clean = path.is_absolute() && !path.components().any(|c| c == Component::ParentDir);
+    (clean && library_root_of(&path).is_some()).then_some(path)
 }
 
 /// [`ProjectFiles::resolve`] for the roots `user` and `content` (the content folder; none on the web): all it needs of
@@ -268,7 +289,7 @@ pub(crate) fn resolve_in(
     path: &ContentPath,
 ) -> Option<PathBuf> {
     let ContentPath::Shorthand { root, relative } = path else {
-        return None;
+        return library_file(path);
     };
     if built_in(path).is_some() {
         return None;
@@ -306,6 +327,165 @@ pub(crate) fn resolve_in(
     // ponytail: checked, then read (a link swapped in between is followed); open the canonical path if that matters.
     let real = path.canonicalize().ok()?;
     inside(&real, &content.canonicalize().ok()?, FOLD_CASE).then_some(path)
+}
+
+/// [`resolve_in`] for a sample a song loads, with FL Studio Mobile's by-name fallback on top
+/// (Rizky, 2026-11-30): where the file the path names is not there, the library's own file of the
+/// same name stands in for it, as FLM puts in the sample it finds by name in its data. Only ever a
+/// file inside the same roots — a song still reads nothing outside its library.
+pub(crate) fn resolve_sample_in(
+    user: Option<&Path>,
+    content: Option<&Path>,
+    path: &ContentPath,
+    by_name: &ByName,
+) -> Option<PathBuf> {
+    let exact = resolve_in(user, content, path);
+    if exact.as_ref().is_some_and(|path| path.is_file()) {
+        return exact;
+    }
+    // Only a well-formed shorthand that merely misses its file earns a stand-in: a path
+    // `resolve_in` rejects (an escape, an absolute, a built-in) stays rejected, name or not.
+    let ContentPath::Shorthand { relative, .. } = path else {
+        return exact;
+    };
+    if built_in(path).is_some() || !ProjectFiles::stays_inside(Path::new(relative)) {
+        return exact;
+    }
+    by_name.find(user, content, path).or(exact)
+}
+
+/// The library's files by name, for [`resolve_sample_in`]'s fallback: every regular file under the
+/// user and content roots, keyed by lower-cased file name. Built on the first miss and rebuilt
+/// when a root's top level changes (a folder copied in, a download landed), so a reader keeps its
+/// own for its lifetime. Links are never followed: every file in it is physically inside a root.
+pub(crate) struct ByName(Mutex<Option<ByNameIndex>>);
+
+/// One root's top level as [`stamp_of`] records it: the entries' names and change times.
+type TopLevel = Vec<(String, Option<SystemTime>)>;
+/// Every root's top level, with the root it belongs to: [`ByNameIndex`]'s freshness stamp.
+type RootsStamp = Vec<(PathBuf, TopLevel)>;
+
+struct ByNameIndex {
+    stamp: RootsStamp,
+    files: HashMap<String, Vec<PathBuf>>,
+}
+
+impl ByName {
+    pub(crate) fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    /// The library's file of the name `path` carries, where there is one: a candidate in a folder
+    /// of the same name as the folder the path names first, else the first found (the user root
+    /// before the content root, each walked in name order).
+    fn find(
+        &self,
+        user: Option<&Path>,
+        content: Option<&Path>,
+        path: &ContentPath,
+    ) -> Option<PathBuf> {
+        let text = match path {
+            ContentPath::Shorthand { relative, .. } => relative,
+            ContentPath::Plain(text) => text,
+        };
+        let named = Path::new(text);
+        let name = named.file_name()?.to_str()?.to_lowercase();
+        let parent = named
+            .parent()
+            .and_then(|folder| folder.file_name())
+            .and_then(|folder| folder.to_str());
+        let stamp = stamp_of(user, content);
+        let mut guard = self.0.lock().ok()?;
+        let index = match guard.as_mut() {
+            Some(index) if index.stamp == stamp => index,
+            _ => guard.insert(ByNameIndex::build(user, content, stamp)),
+        };
+        let candidates = index.files.get(&name)?;
+        let same_folder = |candidate: &Path| {
+            parent.is_some_and(|folder| {
+                candidate
+                    .parent()
+                    .and_then(|dir| dir.file_name())
+                    .is_some_and(|dir| dir.eq_ignore_ascii_case(folder))
+            })
+        };
+        let picked = candidates
+            .iter()
+            .find(|candidate| same_folder(candidate))
+            .or_else(|| candidates.first())?;
+        picked.is_file().then(|| picked.clone())
+    }
+}
+
+/// What a root's top level looks like now: its path, and its entries' names and change times,
+/// sorted by name. A folder copied into the root, or a file landed in one of its top folders,
+/// changes it; a change deeper down is picked up on the next reader instead.
+fn stamp_of(user: Option<&Path>, content: Option<&Path>) -> RootsStamp {
+    [user, content]
+        .into_iter()
+        .flatten()
+        .map(|root| {
+            let mut entries: Vec<(String, Option<SystemTime>)> = std::fs::read_dir(root)
+                .map(|read| {
+                    read.flatten()
+                        .map(|entry| {
+                            let changed = entry.metadata().and_then(|m| m.modified()).ok();
+                            (entry.file_name().to_string_lossy().into_owned(), changed)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            entries.sort();
+            (root.to_path_buf(), entries)
+        })
+        .collect()
+}
+
+impl ByNameIndex {
+    /// Walks both roots (the user's files before the content's), in name order, without following
+    /// links. At most [`MAX_INDEXED`] files are held; past that the rest simply have no stand-in.
+    fn build(user: Option<&Path>, content: Option<&Path>, stamp: RootsStamp) -> Self {
+        const MAX_INDEXED: usize = 100_000;
+        let mut files: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut held = 0;
+        for root in [user, content].into_iter().flatten() {
+            let mut dirs = vec![root.to_path_buf()];
+            while let Some(dir) = dirs.pop() {
+                let Ok(read) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                let mut entries: Vec<PathBuf> = read.flatten().map(|entry| entry.path()).collect();
+                entries.sort();
+                // The kind of each entry without following links: a linked folder is never
+                // walked into, a linked file never indexed.
+                let kinds: Vec<Option<std::fs::FileType>> = entries
+                    .iter()
+                    .map(|entry| {
+                        std::fs::symlink_metadata(entry)
+                            .map(|meta| meta.file_type())
+                            .ok()
+                    })
+                    .collect();
+                // Sub-folders onto the stack reversed, so they are walked in name order too.
+                for (entry, kind) in entries.iter().zip(&kinds).rev() {
+                    if kind.is_some_and(|kind| kind.is_dir()) {
+                        dirs.push(entry.clone());
+                    }
+                }
+                for (entry, kind) in entries.into_iter().zip(kinds) {
+                    let Some(kind) = kind else { continue };
+                    if kind.is_file() && held < MAX_INDEXED && seen.insert(entry.clone()) {
+                        held += 1;
+                        if let Some(name) = entry.file_name().and_then(|name| name.to_str()) {
+                            files.entry(name.to_lowercase()).or_default().push(entry);
+                        }
+                    }
+                }
+            }
+        }
+        Self { stamp, files }
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -495,6 +675,66 @@ pub(crate) mod tests {
             assert_eq!(files.resolve(&user(escape)), None, "@L@ {escape:?}");
         }
         assert_eq!(files.resolve(&ContentPath::Plain(absolute.clone())), None);
+    }
+
+    #[test]
+    fn a_sample_missing_where_the_song_says_is_found_by_name_in_the_library() {
+        // FL Studio Mobile's rule (Rizky, 2026-11-30): a sample whose folder in the song is not
+        // where it sits in the data is still put in, by name.
+        let tmp = Temp::new("byname");
+        let content = tmp.0.join(CONTENT_FOLDER);
+        put(&tmp.0.join("My Drumsets/Deep/Kick.wav"), b"user");
+        put(&content.join("Drum Samples/Kick/Kick.wav"), b"content");
+        put(&tmp.0.join("My Samples/hat.wav"), b"exact");
+        let by_name = ByName::new();
+        let find =
+            |path: &ContentPath| resolve_sample_in(Some(&tmp.0), Some(&content), path, &by_name);
+        // The exact file wins over a same-named one elsewhere.
+        assert_eq!(
+            find(&user("My Samples/hat.wav")),
+            Some(tmp.0.join("My Samples/hat.wav"))
+        );
+        // Missing where the song says, found by name, and case does not matter. (No folder of
+        // either candidate is called Elsewhere, so the first found — the user's — stands in.)
+        assert_eq!(
+            find(&user("Elsewhere/KICK.WAV")),
+            Some(tmp.0.join("My Drumsets/Deep/Kick.wav"))
+        );
+        // A candidate in a folder of the same name as the song's folder beats one found earlier:
+        // the content's own Kick folder here, the user's moved kit below.
+        assert_eq!(
+            find(&user("Drum Samples/Kick/Kick.wav")),
+            Some(content.join("Drum Samples/Kick/Kick.wav"))
+        );
+        put(&tmp.0.join("Aardvark/Kick.wav"), b"first");
+        put(&tmp.0.join("Zoo/Kick.wav"), b"same folder");
+        let by_name = ByName::new();
+        assert_eq!(
+            resolve_sample_in(
+                Some(&tmp.0),
+                Some(&content),
+                &user("My Kits/Zoo/Kick.wav"),
+                &by_name
+            ),
+            Some(tmp.0.join("Zoo/Kick.wav"))
+        );
+        // A name the library does not hold stays missing (the path as written, no file there),
+        // a rejected path earns no stand-in, and nothing outside the roots is read.
+        assert_eq!(
+            find(&user("My Samples/Gone.wav")),
+            Some(tmp.0.join("My Samples/Gone.wav"))
+        );
+        assert_eq!(find(&user("../Kick.wav")), None);
+        assert_eq!(find(&user("My Samples/../../Kick.wav")), None);
+        let outside_name = format!("honeydew-byo-outside-{}.wav", std::process::id());
+        let outside = std::env::temp_dir().join(&outside_name);
+        put(&outside, b"out");
+        assert!(
+            !find(&user(&format!("My Samples/{outside_name}")))
+                .is_some_and(|found| found.is_file()),
+            "a same-named file outside the roots is never stood in"
+        );
+        let _ = std::fs::remove_file(&outside);
     }
 
     #[cfg(unix)]
@@ -895,6 +1135,45 @@ pub(crate) mod tests {
         let mine = tmp.0.join("My Samples/Gen Kick.wav");
         files.write_user_file(&mine, b"RIFF".to_vec()).unwrap();
         assert_eq!(std::fs::read(&mine).unwrap(), b"RIFF");
+    }
+
+    /// Honeydew change (#144, #155, #165): a file in a library folder is named by its own path, which a song reads
+    /// while the folder is added and keeps when saved, and a pad takes it named from the folder down; no other path
+    /// outside the roots reads, nor one with `..`.
+    #[test]
+    fn a_file_in_a_library_folder_is_named_and_read_by_its_own_path() {
+        use crate::ui::main_menu::library::set_library_folders;
+        use crate::ui::views::sample_picker::load_sample;
+        let tmp = Temp::new("library-file");
+        let user = tmp.0.join("user");
+        let files = ProjectFiles::on_disk(&user);
+        let kick = tmp.0.join("Phone/Samples/Kick.wav");
+        put(&kick, b"RIFF");
+        let plain = |p: &Path| ContentPath::Plain(p.to_string_lossy().replace('\\', "/"));
+        assert_eq!(files.shorthand(&kick), None);
+        assert_eq!(files.resolve(&plain(&kick)), None);
+        let added = [tmp.0.join("Phone/Samples").to_string_lossy().into_owned()];
+        set_library_folders(Some(&user), &added);
+        assert_eq!(files.shorthand(&kick), Some(plain(&kick)));
+        assert_eq!(files.resolve(&plain(&kick)), Some(kick.clone()));
+        let mut kit = crate::song::DrumKit::default();
+        assert_eq!(load_sample(&mut kit, None, &kick, &files), Some(0));
+        let slot = &kit.slots[0];
+        assert_eq!((&*slot.name, &*slot.folder), ("Kick", "Samples"));
+        let mut song = crate::song::Song::default();
+        song.add_channel(crate::song::ChannelKind::AudioClip);
+        let clip = song.channels[1].lanes[0].add_clip(0, 4.0);
+        clip.file.sample = Some(Box::new(slot.clone()));
+        let saved = crate::flm::read(&crate::flm::write(&song).unwrap()).unwrap();
+        let clip = &saved.channels[1].lanes[0].clips[0];
+        let path = clip.file.sample.as_ref().and_then(|s| s.file.path.clone());
+        assert_eq!(path, Some(plain(&kick)));
+        let escape = tmp.0.join("Phone/Samples/../Secret.wav");
+        put(&tmp.0.join("Phone/Secret.wav"), b"RIFF");
+        assert_eq!(files.resolve(&plain(&escape)), None);
+        assert_eq!(files.resolve(&ContentPath::Plain("Kick.wav".into())), None);
+        set_library_folders(Some(&user), &[]);
+        assert_eq!(files.resolve(&plain(&kick)), None);
     }
 
     #[test]

@@ -400,8 +400,10 @@ mod tests {
         );
         // A shortcut file's name below the top folder is no shortcut file.
         put(&content.join("Songs/Keyboard Shortcuts/windows.json"), b"{");
-        // A program whose zone sample is not there (its zone names `Gen Guitar\Gen Zone.wav`, which it looks for in
-        // `Gen Lost/`), and a demo song playing it and, in another DW Sampler, a plain audio file.
+        // A program whose zone sample is not beside it (its zone names `Gen Guitar\Gen Zone.wav`, which it looks
+        // for in `Gen Lost/`): the library holds that sample by name, so the by-name fallback stands it in and
+        // the program loads, as FL Studio Mobile's would. And a demo song playing it and, in another DW
+        // Sampler, a plain audio file.
         let guitar =
             std::fs::read(content.join("DirectWave Samples/Guitar/Gen Guitar.dwp")).unwrap();
         put(
@@ -428,12 +430,13 @@ mod tests {
         let row = |folder: &str| report.folders.get(folder).copied();
         assert_eq!(row("Drum Samples"), Some([2, 1, 0]), "{shown}");
         assert_eq!(row("Drum Templates"), Some([1, 0, 0]), "{shown}");
-        // A program and its zone sample; a program embedding its zone.
-        assert_eq!(row("DirectWave Samples"), Some([2, 1, 0]), "{shown}");
+        // A program and its zone sample, its copy stood in for by name, and a program embedding
+        // its zone (in EXP).
+        assert_eq!(row("DirectWave Samples"), Some([3, 0, 0]), "{shown}");
         assert_eq!(row("DirectWave Samples EXP"), Some([1, 0, 0]), "{shown}");
         assert_eq!(row("Synth Presets2"), Some([5, 2, 0]), "{shown}");
         assert_eq!(row("New Song Templates"), Some([2, 0, 0]), "{shown}");
-        assert_eq!(row("Songs"), Some([1, 1, 1]), "{shown}");
+        assert_eq!(row("Songs"), Some([2, 0, 1]), "{shown}");
         assert_eq!(row("GMSynthWaveshapes"), Some([1, 0, 0]), "{shown}");
         for folder in [
             "SoundFonts",
@@ -448,28 +451,23 @@ mod tests {
         assert_eq!(row("Keyboard Shortcuts"), Some([1, 2, 0]), "{shown}");
         // The README.
         assert_eq!(row("(top)"), Some([0, 0, 1]), "{shown}");
-        assert_eq!(report.failures.len(), 8, "{shown}");
+        assert_eq!(report.failures.len(), 6, "{shown}");
         let failed = |i: usize, start: &str| {
             assert!(report.failures[i].starts_with(start), "{i}: {shown}");
         };
         failed(0, "Chord Sets/Short.chords: A chord set needs 8 chords");
+        failed(1, "Drum Samples/Kick/Broken.wav: ");
         failed(
-            1,
-            "DirectWave Samples/Guitar/Gen Lost.dwp: 1 zone samples missing",
-        );
-        failed(2, "Drum Samples/Kick/Broken.wav: ");
-        failed(
-            3,
+            2,
             "Keyboard Shortcuts/mac.json: `cmd+nokey`: unknown key token",
         );
         failed(
-            4,
+            3,
             "Keyboard Shortcuts/windows.json: `ctrl+nokey`: unknown key token",
         );
-        failed(5, "Songs/Demo Songs/Gen Lost.flm: 1 samples missing");
-        failed(6, "Synth Presets2/3xOsc/Lead/Cut.fst: ");
+        failed(4, "Synth Presets2/3xOsc/Lead/Cut.fst: ");
         assert!(
-            report.failures[7].contains("3xOsc Shapes/Gone.wav"),
+            report.failures[5].contains("3xOsc Shapes/Gone.wav"),
             "{shown}"
         );
         // Each song and template played, with the samples it references and how many resolved, failing or not.
@@ -479,8 +477,9 @@ mod tests {
                 "New Song Templates/Gen Ambient.songtmpl: 2 referenced, 2 resolved",
                 "New Song Templates/Gen Beat.songtmpl: 2 referenced, 2 resolved",
                 "Songs/Demo Songs/Gen Demo.flm: 2 referenced, 2 resolved",
-                // The program and its missing zone; the audio file, a sample and a program of one zone, once.
-                "Songs/Demo Songs/Gen Lost.flm: 3 referenced, 2 resolved",
+                // The program and its zone, stood in for by name; the audio file, a sample and a
+                // program of one zone, once.
+                "Songs/Demo Songs/Gen Lost.flm: 3 referenced, 3 resolved",
             ],
             "{shown}"
         );

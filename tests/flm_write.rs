@@ -413,9 +413,7 @@ fn folders_categories_and_sample_paths_are_written_as_the_app_writes_them() {
     let drums = &mut song.channels[1];
     let kit = drums.drum_kit.as_mut().unwrap();
     kit.slots[0].folder = "Drum Samples\\Kick".into();
-    kit.slots[1].file.path = Some(honeydew::flm::chunk::ContentPath::Plain(
-        "/tmp/x.wav".into(),
-    ));
+    kit.slots[1].file.path = Some(honeydew::flm::chunk::ContentPath::Plain("x.wav".into()));
     kit.slots[2].file.path = Some(honeydew::flm::chunk::ContentPath::Shorthand {
         root: honeydew::flm::chunk::ContentRoot::Temp,
         relative: "x.wav".into(),
@@ -425,7 +423,8 @@ fn folders_categories_and_sample_paths_are_written_as_the_app_writes_them() {
     let bytes = write(&song).unwrap();
     assert!(bytes.windows(17).any(|w| w == b"Drum Samples/Kick"));
     assert!(bytes.windows(15).any(|w| w == b"Effects/Filters"));
-    // Only a shorthand into the content or user root is a sample path: the others write no PTH1.
+    // Only a shorthand into the content or user root, or an absolute path (a library folder's file, Honeydew change
+    // #144), is a sample path: the others write no PTH1.
     assert!(!bytes.windows(4).any(|w| w == b"PTH1"));
 }
 
@@ -927,6 +926,8 @@ fn a_drumset_reads_legacy_smpl_slots_beside_smpl_ones() {
     bytes.extend(&legacy);
     let kit = read_drumset(&bytes).unwrap();
     assert_eq!(kit.file.pads, pads);
+    // Pad order, as FL Studio Mobile lists a kit: the legacy Kick (pad 3) is listed before the Snare
+    // (pad 4), though the file stores the Snare first.
     let names: Vec<_> = kit.slots.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(
         names,
@@ -946,7 +947,8 @@ fn a_drumset_reads_legacy_smpl_slots_beside_smpl_ones() {
         std::array::from_fn::<f32, 10, _>(|i| i as f32 / 10.0)
     );
     assert_eq!(kick.params[10], SamplerSlot::default().params[10]);
-    // The ids: the file's where it has one, else a fresh one past them all.
+    // The ids: the file's where it has one, else a fresh one past them all (the legacy Kick, listed
+    // fourth in pad order, holds the fresh 6; the Snare keeps its 5).
     let ids: Vec<u32> = kit.slots.iter().map(|s| s.file.id).collect();
     assert_eq!(ids, [1, 2, 3, 6, 5]);
     assert_eq!(kit.file.last_slot_id, 6);
@@ -1198,4 +1200,20 @@ fn a_slots_main_flags_and_beat_offset_round_trip() {
         ),
         (true, 0.375, 0.7, 3, false)
     );
+}
+
+/// PR #87: a project sample rate goes into an `HDSR` and back; a song that follows the output (0) writes none, as
+/// before.
+#[test]
+fn a_project_sample_rate_round_trips_and_the_outputs_own_writes_nothing() {
+    for rate in honeydew::song::SAMPLE_RATES {
+        let song = honeydew::song::Song {
+            sample_rate: rate,
+            ..Default::default()
+        };
+        assert_eq!(read(&write(&song).unwrap()).unwrap().sample_rate, rate);
+    }
+    let bytes = write(&honeydew::song::Song::default()).unwrap();
+    assert!(!bytes.windows(4).any(|w| w == b"HDSR"));
+    assert_eq!(read(&bytes).unwrap().sample_rate, 0);
 }

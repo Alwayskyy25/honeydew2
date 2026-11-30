@@ -33,7 +33,8 @@ fn wav(samples: &[f32]) -> Vec<u8> {
     bytes
 }
 
-/// The test samples by name: `ramp` (x[i] = i/2^20) and `dc` (0.5), 4 beats long, and a beat of 441 Hz `sine`.
+/// The test samples by name: `ramp` (x[i] = i/2^20) and `dc` (0.5), 4 beats long, a beat of 441 Hz `sine`, and
+/// `long`, the ramp 16 beats long.
 fn read(path: &ContentPath) -> Option<Vec<u8>> {
     let ContentPath::Plain(name) = path else {
         return None;
@@ -41,6 +42,7 @@ fn read(path: &ContentPath) -> Option<Vec<u8>> {
     let samples: Vec<f32> = match name.as_str() {
         "ramp" => (0..4 * BEAT).map(|i| i as f32 / SCALE).collect(),
         "dc" => vec![0.5; 4 * BEAT],
+        "long" => (0..16 * BEAT).map(|i| i as f32 / SCALE).collect(),
         "sine" => (0..BEAT)
             .map(|i| 0.5 * (std::f32::consts::TAU * 441.0 * i as f32 / RATE).sin())
             .collect(),
@@ -163,10 +165,17 @@ fn an_offset_clip_starts_offset_beats_into_its_sample_at_the_song_tempo() {
     assert_at(&out, BEAT, 11_025.0);
     assert_at(&out, BEAT + 100, 11_125.0);
 
-    // Speed +12 steps twice as fast but does not scale the offset (a quirk); Sample Start adds to it.
+    // Speed +12 steps twice as fast and scales the offset, as the playlist draws it (Honeydew change, PR #173: the
+    // original leaves Speed out of it): 0.5 beats are 0.5 s of source. A seek relaunches the same way: 0.5 beats
+    // into the clip is content beat 1, 1 s. Sample Start adds to it.
     slot(&mut song.channels[1].lanes[0].clips[0]).params[2] = 0.75;
     let out = play(&song, 2 * BEAT);
-    assert_at(&out, BEAT + 100, 11_225.0);
+    assert_at(&out, BEAT + 100, 22_250.0);
+    let mut engine = engine(&song);
+    engine.play();
+    render(&mut engine, 100);
+    engine.seek(128 + 64);
+    assert_at(&render(&mut engine, 100), 50, 2.0 * BEAT as f32 + 100.0);
     let slot = slot(&mut song.channels[1].lanes[0].clips[0]);
     slot.params[2] = 0.5;
     // v = 0.6: u = 0.2, s = +0.02 s = 882 frames.
@@ -216,7 +225,8 @@ fn each_loop_repetition_fades_the_voice_and_relaunches_from_source_time_0() {
     // With an offset of 0.25 beats the repetitions fall at start − 0.25 + n beats: 0.75, 1.75 …
     song.channels[1].lanes[0].clips[0].offset_beats = 0.25;
     let out = play(&song, 3 * BEAT);
-    let quarter = BEAT as f32 / 4.0;
+    // A whole source frame (#68).
+    let quarter = (BEAT as f32 / 4.0).round();
     assert_at(&out, 1000, quarter + 1000.0);
     let repeat = 3 * BEAT / 4 + 1;
     assert_at(&out, repeat + 1500, 1500.0);
@@ -262,9 +272,10 @@ fn a_seek_while_playing_cuts_and_relaunches_mid_sample() {
     render(&mut engine, 5000);
     engine.seek(320);
     let out = render(&mut engine, 1000);
-    // Cut instantly: no fading voice adds to the first frame.
-    assert_at(&out, 0, 0.75 * BEAT as f32);
-    assert_at(&out, 999, 0.75 * BEAT as f32 + 999.0);
+    // Cut instantly: no fading voice adds to the first frame. A relaunch starts on a whole source frame (#68: no
+    // low-pass from reading between frames), so the half frame at 0.75 beats rounds.
+    assert_at(&out, 0, (0.75 * BEAT as f32).round());
+    assert_at(&out, 999, (0.75 * BEAT as f32).round() + 999.0);
     // 0.75 into the clip, c = 1.0 − L = 0.
     engine.seek(128 + 96);
     assert_at(&render(&mut engine, 100), 50, 50.0);
@@ -273,13 +284,17 @@ fn a_seek_while_playing_cuts_and_relaunches_mid_sample() {
     assert_at(
         &render(&mut engine, 100),
         0,
-        40_827.0 - BEAT as f32 - 0.75 * BEAT as f32,
+        (40_827.0 - BEAT as f32 - 0.75 * BEAT as f32).round(),
     );
     // A seek outside the clip leaves it silent; one onto its start starts it through its start hit.
     engine.seek(64);
     assert!(render(&mut engine, 100).iter().all(|&s| s == 0.0));
     engine.seek(128);
-    assert_at(&render(&mut engine, 100), 50, 0.25 * BEAT as f32 + 50.0);
+    assert_at(
+        &render(&mut engine, 100),
+        50,
+        (0.25 * BEAT as f32).round() + 50.0,
+    );
 }
 
 #[test]
@@ -324,18 +339,20 @@ fn a_count_in_holds_the_clips_until_the_song_rolls() {
 
 #[test]
 fn a_song_loop_wrap_relaunches_the_clip_at_the_loop_start() {
-    // Loop [0.5, 1.5) beats over a 4-beat clip: after the wrap it plays from 0.5 beats in again.
+    // Loop [0.5, 1.5) beats over a 4-beat clip: Play before it goes to its start at once (PR #87), and after the wrap,
+    // a beat on, it plays from 0.5 beats in again.
     let mut song = song();
     song.play_loop = Some((64, 192));
     clip(&mut song, 0, 4.0, "ramp");
     let mut engine = engine(&song);
     engine.play();
-    let out = render(&mut engine, BEAT * 3 / 2 + 1000);
-    let end = BEAT * 3 / 2;
-    assert_at(&out, end - 1, (end - 1) as f32);
+    let out = render(&mut engine, BEAT + 1000);
+    let start = BEAT as f32 / 2.0;
+    assert_at(&out, 0, start);
+    assert_at(&out, BEAT - 1, start + (BEAT - 1) as f32);
     // The channel's first lane is audio: the old voice is cut, not faded.
-    assert_at(&out, end, BEAT as f32 / 2.0);
-    assert_at(&out, end + 999, BEAT as f32 / 2.0 + 999.0);
+    assert_at(&out, BEAT, start);
+    assert_at(&out, BEAT + 999, start + 999.0);
 }
 
 #[test]
@@ -635,5 +652,86 @@ fn a_pitch_bend_lane_bends_the_clips_along_its_curve() {
         let rate = (at(out[frame + 64]) - at(out[frame])) / 64.0;
         let want = ((frame + 32) as f32 / BEAT as f32 / 2.0).exp2();
         assert!(close(rate / want, 1.0, 0.005), "{k}: {rate}, not {want}");
+    }
+}
+
+/// The tempo [`slowing`]'s lane plays from beat 4: 60 BPM in its value's 1/65535 steps.
+fn slowed_bpm() -> f64 {
+    use honeydew::song::{automated_tempo, points, tempo_value};
+    automated_tempo(points::unit(points::raw(tempo_value(60.0))))
+}
+
+/// 120 BPM, and from beat 4 the master's tempo lane says 60, over a 16-beat clip of the `long` ramp from the start,
+/// SYNC on or off.
+fn slowing(sync: bool) -> Song {
+    use honeydew::song::{TEMPO_TARGET, tempo_value};
+    let mut song = song();
+    let lane = song.channels[0].add_automation_lane(TEMPO_TARGET);
+    lane.add_clip(0, 16.0).events.push(Event::Automation {
+        pos: 4 * 128,
+        value: tempo_value(60.0),
+        control: true,
+    });
+    slot(clip(&mut song, 0, 16.0, "long")).file.stretch_mode = u8::from(sync);
+    song
+}
+
+/// Honeydew change (#126): a SYNC clip follows the tempo automation by resampling, its pitch moving with
+/// the tempo. From beat 4, at 60 BPM, the ramp plays at half speed, and at bar 3 (beat 8, about 12 beats of 120 BPM
+/// frames in) it reads beat 8 of its sample. A SYNC-off clip plays on at its native speed.
+#[test]
+fn a_sync_clip_follows_the_tempo_automation_and_a_sync_off_one_keeps_its_speed() {
+    let reads = |output: &[f32], frame: usize, position: f64| {
+        let got = at(output[frame]);
+        assert!(
+            close(got, position as f32, 0.5),
+            "frame {frame}: at {got}, not {position}"
+        );
+    };
+    let half = slowed_bpm() / 120.0;
+    let bar_3 = 4 * BEAT + (4.0 * 60.0 * f64::from(RATE) / slowed_bpm()).round() as usize;
+    let out = play(&slowing(true), bar_3 + 1001);
+    reads(&out, 4 * BEAT - 1000, (4 * BEAT - 1000) as f64);
+    reads(&out, 4 * BEAT + 2000, (4 * BEAT) as f64 + 2000.0 * half);
+    reads(&out, bar_3, (8 * BEAT) as f64);
+    reads(&out, bar_3 + 1000, (8 * BEAT) as f64 + 1000.0 * half);
+    let out = play(&slowing(false), bar_3 + 1);
+    reads(&out, 4 * BEAT + 2000, (4 * BEAT + 2000) as f64);
+    reads(&out, bar_3, bar_3 as f64);
+}
+
+/// Honeydew change (#126): an export renders what playback plays at the tempo automation's tempos, the whole song
+/// (4 beats at 120 BPM, then 12 at 60) sample for sample.
+#[test]
+fn a_render_plays_the_tempo_automation_as_playback_does() {
+    use honeydew::render::{Remainder, Render, RenderRange, RenderSpec};
+    let song = slowing(true);
+    let mut cache = SampleCache::default();
+    cache.load(&song, &read);
+    let spec = RenderSpec {
+        range: RenderRange::Full,
+        remainder: Remainder::Cut,
+        normalize: false,
+        high_quality: true,
+        rate: RATE as u32,
+        solo: None,
+        master_effects: true,
+    };
+    let mut stream = Render::new(&song, &cache, spec).unwrap().finish().unwrap();
+    let mut rendered = Vec::new();
+    while !stream.done() {
+        if let Some([left, _]) = stream.step() {
+            rendered.extend_from_slice(left);
+        }
+    }
+    let range = 4 * BEAT + (12.0 * 60.0 * f64::from(RATE) / slowed_bpm()).round() as usize;
+    assert!(
+        rendered.len().abs_diff(range) <= 1,
+        "{} frames, not {range}",
+        rendered.len()
+    );
+    let played = play(&song, rendered.len());
+    for (frame, (r, p)) in rendered.iter().zip(&played).enumerate() {
+        assert!(close(*r, *p, 1e-6), "frame {frame}: {r} vs {p}");
     }
 }

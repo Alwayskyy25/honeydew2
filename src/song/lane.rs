@@ -97,6 +97,9 @@ pub struct Lane {
     /// `Show hidden tracks` is off. It plays all the same.
     pub hidden: bool,
     pub file: LaneFileState,
+    /// `Collapse` (Honeydew's own, #83, an `HDCo` in the file): a thin playlist row whose clips show their names only,
+    /// no notes, hits, curves or waveforms. It plays all the same.
+    pub collapsed: bool,
 }
 
 impl Lane {
@@ -112,6 +115,7 @@ impl Lane {
             grid: DrumGrid::Steps,
             hidden: false,
             file: LaneFileState::default(),
+            collapsed: false,
         }
     }
 
@@ -329,7 +333,7 @@ pub enum Event {
         pan: u8,
         slide: bool,
     },
-    /// Drum-pattern lane. `pad` is the slot pad index; `value` is the per-hit Pitch, bipolar, 0x7FFF = centre, and
+    /// Drum-pattern lane. `pad` is the slot's position in its kit; `value` is the per-hit Pitch, bipolar, 0x7FFF = centre, and
     /// `repeat` the per-hit Repeat count (`EVN2` @18), 0..=8, 0 = a single hit. The drum editor's graph lane
     /// edits both; playback ignores them for now.
     Drum {

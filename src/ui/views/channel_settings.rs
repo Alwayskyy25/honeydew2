@@ -139,6 +139,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut AppCtx, channel: usize, name: &mut Stri
             if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 close = true;
             } else if crate::android_text::REFOCUS && ui.memory(|mem| mem.focused().is_none()) {
+                // On Android a focused field opens the system text editor over the dialog, on iOS the keyboard:
+                // there a tap on the field renames (#68).
                 response.request_focus();
             }
 

@@ -997,6 +997,8 @@ fn drum_slots_sit_on_their_pad_and_get_unique_ids() {
     });
     let song = read(&bytes).unwrap();
     let kit = song.channels[1].drum_kit.as_ref().unwrap();
+    // The ids are made unique in file order: the first (pad 2) keeps 4, the duplicate and the 0 are
+    // given fresh ones. The kit then lists the slots in pad order, as FL Studio Mobile does.
     let names: Vec<&str> = kit.slots.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["Pad 0", "Pad 1", "Pad 2"]);
     let ids: Vec<u32> = kit.slots.iter().map(|s| s.file.id).collect();
@@ -1907,10 +1909,12 @@ fn a_send_on_the_master_is_dropped() {
 }
 
 #[test]
-fn drum_hits_follow_their_slot_when_the_pads_are_not_0_to_n() {
-    // Slots on pads 2, 0, 5 (file order) sit at 1, 0, 2, and the hits keyed by pad follow
-    // them. A hit on a pad without a slot (1 here, played by nothing) keeps playing nothing: below the slots it
-    // goes to 255, past them it stays.
+fn drum_hits_follow_their_slot_when_the_records_are_not_in_pad_order() {
+    // A file keys a hit by its slot's place in the record list, not by the pad the slot sits on. The
+    // records here sit on pads 2, 0, 5 (in that order) and are listed in pad order — Pad 0, Pad 2,
+    // Pad 5 at positions 0, 1, 2 — so the hit keyed 0 (the first record, on pad 2) lands on position 1,
+    // the one keyed 1 (on pad 0) on position 0, and the one keyed 2 (on pad 5) on position 2. A hit
+    // keyed past the records (7 here, played by nothing) keeps its key and stays past the slots.
     let slot = |w: &mut W, pad: f64, id: u32| {
         w.chunk(*b"SMPl", |w| {
             w.raw(&MAGIC_SL02)?;
@@ -1940,8 +1944,7 @@ fn drum_hits_follow_their_slot_when_the_pads_are_not_0_to_n() {
             w.u32(0x100)?;
             w.raw(&MAGIC_CH02)?;
             chhd(w, 1.0, 1, ["Drums 1", "", ""])?;
-            let hits =
-                [(0, 0), (1, 2), (2, 5), (3, 1), (4, 7)].map(|(pos, pad)| (pos, pad, 0x7fff, 0, 0));
+            let hits = [(0, 0), (1, 1), (2, 2), (3, 7)].map(|(pos, pad)| (pos, pad, 0x7fff, 0, 0));
             lane(w, 3, -1, -1, &|w| clip(w, 4.0, &hits))
         });
         Ok(())
@@ -1956,7 +1959,7 @@ fn drum_hits_follow_their_slot_when_the_pads_are_not_0_to_n() {
             _ => panic!("{e:?}"),
         })
         .collect();
-    assert_eq!(pads, [0, 1, 2, 255, 7]);
+    assert_eq!(pads, [1, 0, 2, 7]);
     assert_eq!(read(&write(&song).unwrap()).unwrap(), song);
 }
 

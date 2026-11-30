@@ -58,7 +58,8 @@ pub fn show(
 ) -> Option<Nav> {
     let page = state.page;
     // A new dialog is the song's.
-    if state.dialog.is_none() {
+    let new = state.dialog.is_none();
+    if new {
         state.midi_channel = None;
     }
     let dialog = state.dialog.get_or_insert_with(|| SaveDialog {
@@ -66,15 +67,22 @@ pub fn show(
         ..SaveDialog::new(std::mem::take(name))
     });
     let song = &*app.song;
-    dialog.song_secs = estimated_secs(song, RenderRange::Full) as f32;
-    dialog.selection_secs = range_ticks(song, RenderRange::Selection)
-        .map(|_| estimated_secs(song, RenderRange::Selection) as f32);
+    // Once a dialog: an estimate builds an engine for the song's tempo automation.
+    if new {
+        dialog.song_secs = estimated_secs(song, RenderRange::Full) as f32;
+        dialog.selection_secs = range_ticks(song, RenderRange::Selection)
+            .map(|_| estimated_secs(song, RenderRange::Selection) as f32);
+    }
     dialog.midi_effects = app.settings.midi_note_effects;
     let action = dialog.show(ui.ctx(), &app.cx);
     name.clone_from(&dialog.name);
     state.page = dialog.render;
     app.settings.midi_note_effects = dialog.midi_effects;
-    match action? {
+    let action = action?;
+    // `Send`: what this writes is shared once written.
+    app.files.send =
+        dialog.send && matches!(action, DialogAction::Save(_) | DialogAction::Render(_));
+    match action {
         DialogAction::Save(ExportFormat::Flm) => {
             app.files.dialog_save(app.song, name).then_some(Nav::Close)
         }
@@ -102,6 +110,30 @@ pub fn show(
             None
         }
         DialogAction::Close => Some(Nav::Close),
+        // Saved with the song as a new version, the versions window shows it; a bad name keeps the dialog and no
+        // version.
+        DialogAction::SaveVersion => {
+            let before = std::sync::Arc::clone(&app.song.file.versions);
+            let (time, limit) = (
+                crate::project_files::now_secs(),
+                crate::history::size_limit(),
+            );
+            if let Err(e) = crate::versions::commit(app.song, None, time, limit) {
+                return Some(Nav::Open(super::Overlay::Message {
+                    tag: super::versions::ERROR_TAG,
+                    lines: vec![e.to_string()],
+                    confirm: None,
+                    extra: None,
+                }));
+            }
+            if app.files.dialog_save(app.song, name) {
+                // Saved, the flag clears; a save the system dialog cancels leaves the version, unsaved.
+                app.files.song_changed();
+                return Some(Nav::Swap(super::Overlay::Versions));
+            }
+            app.song.file.versions = before;
+            None
+        }
     }
 }
 
@@ -125,7 +157,8 @@ pub fn show_preset(
     *name = dialog.name;
     match action? {
         DialogAction::Save(_) => app.files.save_preset(name).then_some(Nav::Close),
-        DialogAction::Render(_) => None,
+        // Neither shows here.
+        DialogAction::Render(_) | DialogAction::SaveVersion => None,
         DialogAction::Close => {
             app.files.close_preset();
             Some(Nav::Close)
@@ -150,7 +183,7 @@ pub fn show_sample(
     *name = dialog.name;
     match action? {
         DialogAction::Save(_) => state.named = Some(app.files.typed_name(name, "wav")?),
-        DialogAction::Render(_) => return None,
+        DialogAction::Render(_) | DialogAction::SaveVersion => return None,
         DialogAction::Close => {}
     }
     Some(Nav::Close)
