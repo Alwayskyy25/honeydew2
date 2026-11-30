@@ -64,7 +64,7 @@ pub use content::{
     BUILT_IN, CONTENT_FOLDER, DRUM_SAMPLES, DRUM_TEMPLATES, RACK_PRESETS, README_FILE, SOUNDFONTS,
     TOP_FOLDERS, built_in,
 };
-pub(crate) use content::{in_content_folder, resolve_in};
+pub(crate) use content::{ByName, in_content_folder, resolve_sample_in};
 mod picks;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod verify;

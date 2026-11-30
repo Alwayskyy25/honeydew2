@@ -32,7 +32,8 @@ use honeydew_audio::three_osc::osc::{CYCLE, MIP_LEVELS, MIP_POINTS, Wave};
 use crate::flm::chunk::{ContentPath, ContentRoot};
 use crate::project_files::content::built_in;
 use crate::project_files::{
-    BUILT_IN, MAX_FILE_BYTES, ProjectFiles, in_library, is_sfz, read_limited, resolve_in,
+    BUILT_IN, ByName, MAX_FILE_BYTES, ProjectFiles, in_library, is_sfz, read_limited,
+    resolve_sample_in,
 };
 use crate::song::{ModuleInstance, SamplerSlot, Song};
 
@@ -1182,11 +1183,12 @@ pub fn disk_reader(files: &ProjectFiles) -> Option<WorkerReader> {
     let user = files.disk_user_dir()?.to_owned();
     let content = files.content_dir();
     let factory = files.factory;
+    let by_name = ByName::new();
     Some(Box::new(move |path| {
         if built_in(path).is_some() {
             return bundled(factory, path);
         }
-        let path = resolve_in(Some(&user), content.as_deref(), path)?;
+        let path = resolve_sample_in(Some(&user), content.as_deref(), path, &by_name)?;
         let file = (!special(&path)).then(|| std::fs::File::open(path).ok())??;
         // One that says it is longer fails at once, as the library's read does (`read_file_limited`), and one that
         // turns out longer at the cap.
@@ -1201,10 +1203,11 @@ pub fn disk_reader(files: &ProjectFiles) -> Option<WorkerReader> {
 pub fn disk_locator(files: &ProjectFiles) -> Option<Locator> {
     let user = files.disk_user_dir()?.to_owned();
     let content = files.content_dir();
+    let by_name = ByName::new();
     Some(Arc::new(move |path| {
         let path = built_in(path)
             .is_none()
-            .then(|| resolve_in(Some(&user), content.as_deref(), path))??;
+            .then(|| resolve_sample_in(Some(&user), content.as_deref(), path, &by_name))??;
         path.is_file().then_some(path)
     }))
 }
@@ -1559,11 +1562,17 @@ fn zone_file(program: &ContentPath, name: &str) -> ContentPath {
 /// disk on the desktop, from this session's copies on the web), up to [`crate::project_files::MAX_FILE_BYTES`]. Only
 /// a regular file is read.
 pub fn reader(files: &ProjectFiles) -> impl Fn(&ContentPath) -> Option<Vec<u8>> + '_ {
-    |path| {
+    let by_name = ByName::new();
+    move |path| {
         if built_in(path).is_some() {
             return bundled(files.factory, path);
         }
-        let path = files.resolve(path)?;
+        let path = match files.disk_user_dir() {
+            Some(user) => {
+                resolve_sample_in(Some(user), files.content_dir().as_deref(), path, &by_name)?
+            }
+            None => files.resolve(path)?,
+        };
         (!special(&path)).then(|| files.read_user_file(&path).ok())?
     }
 }
@@ -2841,12 +2850,10 @@ pub(crate) mod tests {
         let files = ProjectFiles::on_disk(root);
         let read = disk_reader(&files).expect("files on disk");
         assert_eq!(read(&user("kick.wav")), Some(wav(&[3])));
-        for none in [
-            user("gone.wav"),
-            user("Kicks"),
-            user("../kick.wav"),
-            app("kick.wav"),
-        ] {
+        // A name the content folder misses is stood in for by the library's file of that name
+        // (the by-name fallback, FL Studio Mobile's rule).
+        assert_eq!(read(&app("kick.wav")), Some(wav(&[3])));
+        for none in [user("gone.wav"), user("Kicks"), user("../kick.wav")] {
             assert_eq!(read(&none), None, "{none:?}");
         }
         // A session that keeps copies in memory (the web) has none to share with a thread.
