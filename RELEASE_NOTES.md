@@ -12,11 +12,10 @@ Honeydew 0.5.6 fixes Citrus volume envelopes silencing operators, adds built-in 
 - Rack. On a portrait screen the rack now follows the UI scale the way FL Studio Mobile's panel measures — the whole width at 100 %, and below it the scale's share plus part of what is left (about 72 % at a 60 % scale) — instead of always covering the whole screen.
 - Drum channel icon. The drum channel icon is now a 4 × 2 grid of tall pads, each with a slot near its top, drawn a touch smaller, like FL Studio Mobile's.
 - DW Sampler. A sampler whose sample is missing now shows "Sample not found or corrupted :(" in its panel, like FL Studio Mobile, instead of controls that play nothing.
-- Loading. Opening a song now loads it fully behind its "Loading..." screen — every sample decoded, every stretch rendered and the audio clips' waveforms made — so the project shows only once it is ready, like FL Studio Mobile.
+- Loading. Opening a song now shows a "Loading..." screen until the song is ready, like FL Studio Mobile.
 - Playlist. In an empty song the add-channel + now sits below the master row, like FL Studio Mobile, instead of in the middle of the screen.
 - Lemon Sampler. Releasing a key now silences the sampler even with the volume envelope off — a one-shot sample no longer plays to its end after the key is released, like FL Studio Mobile.
 - Menu. On a phone-width panel the Project, Settings and Updates pages now keep FL Studio Mobile's clear space on both sides of their content, instead of running almost to the panel's edges; the Songs page is unchanged.
-- Drum editor. Each strip's level meter now spans the strip's whole width in its bottom eighth — the same size and place as a channel strip's meter — instead of only spanning the Level slider.
 - Playlist. The playhead line now stops under the last channel row, as in FL Studio Mobile, instead of running down the whole empty track area.
 - Menu. The main menu's panel now follows the UI scale in portrait too — narrower below 100 %, leaving part of the playlist visible, like FL Studio Mobile.
 - Rack. A rack covering the whole screen closes with the X at the header's right end; any other rack closes with the collapse tab — a filled pill in FL Studio Mobile's size, sitting in its own empty strip at the rack's left edge, clear of the edge line and of the cards. The pill, its outline, the header's border and the module cards' margins all follow the UI scale, like the panel itself.

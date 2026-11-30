@@ -889,10 +889,9 @@ fn an_undo_to_a_ratio_the_cache_let_go_streams_it_in_with_no_whole_render_on_the
 }
 
 #[test]
-fn a_song_load_renders_its_stretches_whole_with_no_drum_editor_shown() {
-    // A song load renders a `STR1` stretch whole, behind its loading screen, as FL Studio Mobile
-    // loads a project's samples before it shows (Rizky, 2026-11-30): nothing streams in after it.
-    // A rebuild's miss still streams (the undo test above).
+fn a_song_loads_stretch_streams_in_and_lands_with_no_drum_editor_shown() {
+    // A song load's `STR1` render streams in like a `Stretch`; the chrome pass (`after_chrome`) lands it every frame,
+    // whatever view shows.
     let mut rig = Rig::new();
     rig.click(OUTSIDE);
     rig.app.add_default_drums(0);
@@ -902,18 +901,21 @@ fn a_song_load_renders_its_stretches_whole_with_no_drum_editor_shown() {
     slot.folder = "Built-in/Kick".into();
     (slot.file.stretch_mode, slot.file.stretch_ratio) = (1, 2.0);
     rig.app.song.channels[1].drum_kit = Some(kit);
+    let held = hold_worker();
     rig.app.song_edited(SongEdit::Replaced, 0);
     rig.frame(vec![]);
     assert_eq!(rig.app.nav.view, View::Playlist);
     let slot = rig.kit().slots[0].clone();
+    let streaming = rig.app.audio.samples.pad_sample(&slot);
+    assert!(matches!(streaming, Some(PadSample::Streaming(s)) if s.filled() < s.frames()));
+    assert_eq!(rig.app.slots.drum_editor.stretching(), 1);
+    rig.take();
+    drop(held);
+    assert_eq!(rig.landed(ALL), ["ReplaceSong adopting no-resync"]);
+    assert_eq!(rig.app.nav.view, View::Playlist);
+    assert_eq!(rig.app.slots.drum_editor.stretching(), 0);
     let whole = rig.app.audio.samples.pad_sample(&slot);
     assert!(matches!(whole, Some(PadSample::Whole(_))));
-    assert_eq!(
-        rig.app.audio.samples.renders(),
-        1,
-        "rendered whole on the load"
-    );
-    assert_eq!(rig.app.slots.drum_editor.stretching(), 0);
 }
 
 #[test]
@@ -3925,7 +3927,7 @@ fn the_drum_strips_meters_show_each_slots_peak_from_the_engine() {
             .expect("the step view drew");
         (rig.rects(ink).into_iter())
             .filter(|r| {
-                r.left() == 0.0
+                r.left() == 9.0 * U
                     && r.height() <= 4.0
                     && r.top() >= row.bottom() - 0.3 * U
                     && r.top() < row.bottom()
