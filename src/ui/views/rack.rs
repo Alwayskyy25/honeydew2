@@ -39,6 +39,12 @@ pub struct State {
     /// The rack was re-pointed from a gone channel to the one now at its index, whose widgets take the same ids: a
     /// drag of the old rack's control ends before it moves the new one's ([`show`]).
     pub(crate) stop_drag: bool,
+    /// Issue #68: the Lemon card (channel, instance id) whose editor shows full screen ([`super::lemon_editor`]): the
+    /// overlays set it each frame.
+    pub(crate) full: Option<(usize, i32)>,
+    /// Issue #98: a card's ◀ or ▶, as (channel id, instance id, −1 or 1), for the overlays to load next frame
+    /// ([`super::preset_picker::step_preset`]).
+    pub(crate) step: Option<(i32, i32, i32)>,
 }
 
 impl State {
@@ -164,6 +170,11 @@ pub fn show(
     let mut ui = ui.new_child(UiBuilder::new().id(("rack", channel)).max_rect(rect));
     state.panel.covered = app.covered;
     state.panel.middle_c_is_c4 = app.middle_c_is_c4;
+    let place = app.settings.rack_tab_place;
+    state.panel.tab_y = crate::ui::main_screen::rack_tab_pill(&app.regions, place, app.cx.m)
+        .center()
+        .y;
+    state.panel.lemon_full = state.full;
     // The input row's (an Audio Record channel's): the arm button with multitrack on, the meter while the input is open.
     state.panel.multitrack = app.settings.multitrack_recording;
     let records = ch.kind == crate::song::ChannelKind::AudioRecord;
@@ -186,6 +197,14 @@ pub fn show(
         let entry = state.panel.soundfonts.entry(sf2d.path);
         entry.or_insert_with_key(|path| files.soundfont(path));
     }
+    // The channel's DW Samplers whose samples are all missing: their cards say so, FL Studio Mobile's way.
+    state.panel.dw_missing = ch
+        .rack
+        .modules
+        .iter()
+        .filter(|module| crate::audio_engine::samples::dw_missing(module, &app.audio.samples))
+        .map(|module| module.instance_id)
+        .collect();
     for module in &ch.rack.modules {
         crate::panels::post_loop(ui.ctx(), module, &app.audio.samples);
     }
@@ -209,6 +228,9 @@ pub fn show(
         });
     }
     let channel_id = ch.id;
+    if let Some((id, by)) = actions.step_preset {
+        state.step = Some((channel_id, id, by));
+    }
     if !actions.params.is_empty() || actions.minimized || actions.settings {
         app.channel_param_edited();
     }
@@ -253,10 +275,23 @@ pub fn show(
     if actions.replace_song || created.is_some() || rewrote {
         app.song_edited(true);
     }
-    if let Some(copy) = actions.copy {
+    // A copied plugin module, and a rack preset's, holds its plugin's state as it is now (#149).
+    if let Some(mut copy) = actions.copy {
+        crate::plugins::store_copy_states(channel_id, &mut copy);
         *clipboard = copy;
     }
-    if let Some(preset) = actions.preset {
+    if let Some(mut preset) = actions.preset {
+        use crate::project_files::PresetSource;
+        // Honeydew change (#149, 0.5.5): a module preset of a plugin module holds it too.
+        match &mut preset {
+            PresetSource::Rack { modules, .. } => {
+                crate::plugins::store_copy_states(channel_id, modules)
+            }
+            PresetSource::Module(module) => {
+                crate::plugins::store_copy_states(channel_id, std::slice::from_mut(module))
+            }
+            _ => {}
+        }
         app.files.ask_preset(preset, channel_id);
     }
     if let Some(target) = actions.picker {
@@ -278,6 +313,9 @@ pub fn show(
     }
     if let Some(at) = actions.open_browser {
         return Some(Nav::Open(Overlay::ModulesBrowser { channel, at }));
+    }
+    if let Some(module) = actions.lemon_full {
+        return Some(Nav::Open(Overlay::LemonEditor { channel, module }));
     }
     actions.close.then_some(Nav::Close)
 }

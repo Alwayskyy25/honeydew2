@@ -2,12 +2,15 @@
 //! screen if that is narrower:
 //! - a header with `Help` at the left, the close X at the right, and centred between them the logo glyph, [`APP_NAME`]
 //!   and our version;
-//! - the tab row `SONGS PROJECT SETTINGS` across the panel in equal cells, the active tab underlined in `text`;
+//! - the tab row `SONGS PROJECT SETTINGS UPDATES` across the panel in equal cells, the active tab underlined in `text`
+//!   (no UPDATES on the web, which is always current; #66);
 //! - the active tab below.
 //!
 //! [`MainMenu::show`] paints it and returns what the user asked for as a [`MainMenuAction`]; the app routes those
 //! (opening, saving …). The close X, a click outside the panel, or Escape closes the menu; the header itself does not.
-//! SETTINGS shows the [`SettingsTab`] in [`shell_layout`]'s content rect. `Help` opens the Help menu.
+//! SETTINGS shows the [`SettingsTab`] in [`shell_layout`]'s content rect; its `Theme creator` `Edit` shows the THEME
+//! CREATOR page there ([`theme_creator`]), with SETTINGS still underlined and the app behind undimmed. `Help` opens
+//! the Help menu.
 
 use eframe::egui::{
     Align, Align2, Color32, Id, Painter, Pos2, Rect, Response, RichText, Sense, Stroke, TextEdit,
@@ -32,6 +35,10 @@ mod file_ops;
 pub mod library;
 mod project;
 mod songs;
+mod theme_creator;
+// Not on the web, always current, nor on iOS, which a sideloading app updates.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+mod updates;
 
 pub(crate) use file_ops::rename_shadowed_folders;
 #[cfg(not(target_arch = "wasm32"))]
@@ -42,10 +49,12 @@ pub(crate) use file_ops::{
 pub use library::{MemoryLibrary, SONGS_FOLDER, SongEntry, SongLibrary};
 #[cfg(not(target_arch = "wasm32"))]
 pub use library::{NativeLibrary, app_data_dir, songs_dir, user_dir};
-pub use project::{ProjectInfo, TEMPO_RANGE, duration, link_url, meta_secs, meta_time, tempo_step};
-pub use songs::Sort;
+pub use project::{
+    ProjectInfo, TEMPO_RANGE, duration, link_url, meta_secs, meta_time, tempo_step, thousands,
+};
 pub(crate) use songs::bin_crumb;
 pub use songs::visible;
+pub use songs::{SongsPreview, Sort};
 
 // Sizes in U.
 const PANEL_W: f32 = 20.0;
@@ -81,9 +90,16 @@ pub enum Tab {
     Project,
     /// The settings page ([`SettingsTab`]).
     Settings,
+    /// In-app updates (`updates.rs`); not on the web.
+    Updates,
+    /// SETTINGS' theme creator ([`theme_creator`]): no cell of the tab row, which keeps SETTINGS underlined.
+    ThemeCreator,
 }
 
 impl Tab {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    pub const ALL: [Tab; 4] = [Tab::Songs, Tab::Project, Tab::Settings, Tab::Updates];
+    #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
     pub const ALL: [Tab; 3] = [Tab::Songs, Tab::Project, Tab::Settings];
 
     pub fn label(self) -> &'static str {
@@ -91,6 +107,8 @@ impl Tab {
             Tab::Songs => "SONGS",
             Tab::Project => "PROJECT",
             Tab::Settings => "SETTINGS",
+            Tab::Updates => "UPDATES",
+            Tab::ThemeCreator => "THEME CREATOR",
         }
     }
 }
@@ -122,6 +140,9 @@ pub enum MainMenuAction {
     Unzip(std::path::PathBuf),
     /// PROJECT `-` / `+`: the new tempo in BPM, already kept in [`TEMPO_RANGE`].
     SetTempo(f64),
+    /// PROJECT `Samplerate:` (PR #87): the project's new sample rate in Hz, one of [`crate::song::SAMPLE_RATES`], or 0
+    /// for the output's own.
+    SetSampleRate(u32),
     /// PROJECT `Reset` next to the time spent. The app asks, then sets it to 0.
     ResetTimeSpent,
     /// PROJECT `Hide` next to the time spent. The app asks, then sets it to −1 (META@256).
@@ -146,6 +167,21 @@ pub enum MainMenuAction {
     RestoreDemoSongs,
     /// Help → `What's new`: show the What's New dialog.
     WhatsNew,
+    /// The theme creator's `Save`: write this theme into the user's themes ([`crate::theme::THEMES_FOLDER`]).
+    SaveTheme(crate::theme::Theme),
+    /// The theme creator's `Export`: write this theme where the user puts it.
+    ExportTheme(crate::theme::Theme),
+    /// The theme creator's `Import`: the file picker, then [`MainMenu::theme_imported`].
+    ImportTheme,
+    /// PROJECT `View project versions` (#69): the versions window.
+    ViewVersions,
+    /// SONGS: a tap previews the audio file at this path (#106, #123). Decode it for the sample strip
+    /// ([`SongsPreview::decoded`]), which plays it.
+    Preview(std::path::PathBuf),
+    /// SONGS `Send to playlist` (#106): each of these audio files on a new audio track, its clip at the playhead.
+    SendToPlaylist(Vec<std::path::PathBuf>),
+    /// PROJECT Performance `Clear`: the app's counters start from zero (#124).
+    ClearPerformance,
 }
 
 /// The Help menu's links, after `What's new`: the project's own pages.
@@ -169,8 +205,9 @@ fn help_menu(ctx: &eframe::egui::Context, cx: &UiCtx, id: Id, at: Pos2) -> Popup
 /// Where the menu's parts go on a screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShellLayout {
-    /// The right of the screen: 20 U wide, or the whole screen if that is narrower or portrait
-    /// ([`is_portrait`](crate::metrics::is_portrait)).
+    /// The right of the screen: 20 U wide, or the whole screen if that is narrower. In portrait the
+    /// width follows the UI scale like the rack's does, as FL Studio Mobile's menu panel does: at
+    /// 100 % it spans a phone's screen, below that it leaves part of the playlist visible.
     pub panel: Rect,
     pub header: Rect,
     /// Directly under the header, across the whole panel.
@@ -181,9 +218,14 @@ pub struct ShellLayout {
 
 /// Lays the menu out on `screen`.
 pub fn shell_layout(screen: Rect, m: &Metrics) -> ShellLayout {
-    let w = match crate::metrics::is_portrait(screen) {
-        true => screen.width(),
-        false => m.u(PANEL_W).min(screen.width()),
+    let w = if crate::metrics::is_portrait(screen) {
+        // The rack's law (see [`ShellLayout::panel`]): the whole screen at 100 %, below that the
+        // UI scale's share plus 30 % of what is left, as FL Studio Mobile's panel measures.
+        let u100 = (m.dpi() / 6.0).round().max(1.0);
+        let f = (m.u_px() / u100).min(1.0);
+        screen.width() * (f + (1.0 - f) * 0.3)
+    } else {
+        m.u(PANEL_W).min(screen.width())
     };
     let panel = screen.with_min_x(screen.right() - w);
     let inner = panel.shrink(m.u(PAD));
@@ -209,8 +251,11 @@ pub struct MainMenu {
     pub tab: Tab,
     songs: songs::SongsTab,
     project: project::ProjectTab,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    updates: updates::UpdatesTab,
     /// The Help menu, open at this point (the `Help` button's centre).
     help_menu: Option<Pos2>,
+    creator: theme_creator::ThemeCreator,
 }
 
 impl MainMenu {
@@ -225,6 +270,11 @@ impl MainMenu {
     /// Shows PROJECT and scrolls its Performance block into view as it draws (the CPU / RAM labels' tap).
     pub fn show_performance(&mut self) {
         self.project.show_performance();
+    }
+
+    /// The theme `Import` read: the theme creator loads it, as the theme in use.
+    pub fn theme_imported(&mut self, theme: crate::theme::Theme, settings: &mut Settings) {
+        self.creator.load(theme, false, settings);
     }
 
     /// Reads the SONGS folder again on the next frame: call it after the library changed (a song was saved).
@@ -242,6 +292,11 @@ impl MainMenu {
         self.songs.folder()
     }
 
+    /// SONGS' preview of an audio file (#106).
+    pub fn songs_preview(&mut self) -> &mut SongsPreview {
+        &mut self.songs.preview
+    }
+
     /// The answer to [`MainMenuAction::ConfirmDelete`]'s question: `yes` deletes for good. Returns a failure's
     /// [`MainMenuAction::Message`].
     pub fn delete_answered(
@@ -256,6 +311,12 @@ impl MainMenu {
     /// open song's file to follow ([`ProjectFiles::path_moved`](crate::project_files::ProjectFiles::path_moved)).
     pub fn take_moves(&mut self) -> Vec<(std::path::PathBuf, Option<std::path::PathBuf>)> {
         self.songs.take_moves()
+    }
+
+    /// SONGS on the root's folder that holds the render `file` (`My Tracks`), `file` current: the render message's
+    /// `Open My Tracks` (#72). The caller opens the menu on SONGS.
+    pub fn show_render(&mut self, file: &std::path::Path, library: &dyn SongLibrary) {
+        self.songs.show_render(file, library);
     }
 
     /// Paints the menu over `ui`'s rect (the screen) and handles its input. `library` feeds the SONGS tab (whose file
@@ -292,7 +353,11 @@ impl MainMenu {
         }
         // Modal: everything left of the panel closes it ([`Self::panel`]), and undo and redo wait.
         crate::ui::modal_shown(&ctx);
-        let dim = anim::DIM_ALPHA * (1.0 - ease(n));
+        // The theme creator leaves the app undimmed: it shows the theme being made.
+        let dim = match self.tab {
+            Tab::ThemeCreator => 0.0,
+            _ => anim::DIM_ALPHA * (1.0 - ease(n)),
+        };
         (ui.painter()).rect_filled(screen, 0.0, anim::dim(c.background.to_color32(), dim));
         let slide = |x: f32| TSTransform::from_translation(vec2(x, 0.0));
         ui.with_visual_transform(slide(dx), |ui| {
@@ -403,7 +468,7 @@ impl MainMenu {
                 text,
                 TAB_TAIL_K,
             );
-            if tab == self.tab {
+            if tab == self.tab || (tab, self.tab) == (Tab::Settings, Tab::ThemeCreator) {
                 let line = cell.with_min_y(cell.bottom() - 2.0 * m.t());
                 painter.rect_filled(line, 0.0, text);
             }
@@ -432,11 +497,24 @@ impl MainMenu {
                         .content
                         .with_min_x(l.panel.left())
                         .with_max_x(l.panel.right());
+                    tab.creator_unsaved = self.creator.unsaved(settings);
                     tab.show(ui, cx, page, settings);
+                    if tab.take_creator() {
+                        self.creator.open(cx.theme, settings);
+                        self.tab = Tab::ThemeCreator;
+                    }
                     let restore = tab.take_restore_demos();
                     (tab.take_reveal().map(MainMenuAction::Reveal))
                         .or(restore.then_some(MainMenuAction::RestoreDemoSongs))
                 }
+                Tab::ThemeCreator => {
+                    let (tab, settings) = settings;
+                    (self.creator).show(ui, cx, l.content, settings, &tab.user_themes)
+                }
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+                Tab::Updates => self.updates.show(ui, cx, l.content, settings.1),
+                #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+                Tab::Updates => None,
             })
             .inner;
         action = tab_action.or(action);
@@ -589,7 +667,14 @@ fn circle_button(ui: &mut Ui, cx: &UiCtx, c: &Circle) -> bool {
 
 /// A light rectangular button: a `text` rect with a `menuFill` `FontSize::Pt10` label, dimmed and inert when
 /// disabled. Returns whether it was clicked.
-fn light_button(ui: &mut Ui, cx: &UiCtx, id: Id, rect: Rect, label: &str, enabled: bool) -> bool {
+pub(crate) fn light_button(
+    ui: &mut Ui,
+    cx: &UiCtx,
+    id: Id,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+) -> bool {
     let colors = &cx.theme.colors;
     let mut b = Button::new(id, rect, label, false, colors);
     if !enabled {
@@ -612,7 +697,13 @@ fn pressed_box(painter: &Painter, rect: Rect, cx: &UiCtx) {
 
 /// A dark (`background`) one-line text field filling `rect`, in `text` at `FontSize::Pt10`, with `hint` dimmed while
 /// it is empty. `edit` brings the text, id, limits and whether it is interactive.
-fn text_field(ui: &mut Ui, cx: &UiCtx, rect: Rect, hint: &str, edit: TextEdit) -> Response {
+pub(crate) fn text_field(
+    ui: &mut Ui,
+    cx: &UiCtx,
+    rect: Rect,
+    hint: &str,
+    edit: TextEdit,
+) -> Response {
     let m = cx.m;
     let colors = &cx.theme.colors;
     let text = colors.text.to_color32();

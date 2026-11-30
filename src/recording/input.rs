@@ -1,7 +1,8 @@
 //! The app's audio input: the `INPUT` menu and the [`InputLink`] seam that opens
 //! one input device into an [`InputRing`]. Tests hand the link a fake opener and push frames into its ring; no test
-//! opens a device. The web has no input: its menu is `<no input>` and every open fails. Android opens its default
-//! input (the system routes it: a headset's mic when one is plugged in) once the user allows the microphone ([`Mic`]).
+//! opens a device. The web has no input: its menu is `<no input>` and every open fails. Android opens the input the
+//! `Audio input:` setting picks, else its default one (the system routes it: a headset's mic when one is plugged in),
+//! once the user allows the microphone ([`Mic`]).
 
 use std::any::Any;
 use std::sync::Arc;
@@ -155,6 +156,21 @@ impl InputLink {
         (self.list)()
     }
 
+    /// The `Audio input:` menu's devices after `Default`: the `INPUT` menu's but ALSA's `default` (that is `Default`),
+    /// or on Android, whose `INPUT` menu lists one input, each the system has ([`crate::android::inputs`]).
+    pub fn choices(&self) -> Vec<String> {
+        #[cfg(target_os = "android")]
+        return crate::android::inputs()
+            .into_iter()
+            .map(|(_, label)| label)
+            .collect();
+        #[cfg(not(target_os = "android"))]
+        (self.devices().into_iter())
+            .map(|d| d.name)
+            .filter(|name| name != "default")
+            .collect()
+    }
+
     /// The open device's ring.
     pub fn ring(&self) -> Option<&Arc<InputRing>> {
         self.current.as_ref().map(|(_, _, (ring, _))| ring)
@@ -183,9 +199,17 @@ impl InputLink {
     }
 }
 
-/// The real opener: cpal natively (Android's AAudio, always on its default input), none on the web.
+/// The real opener: cpal natively, none on the web. On Android cpal opens the default input; a named one, an
+/// `Audio input:` pick, opens through AAudio by its device id ([`crate::android::open_input`]).
 pub fn open_device(device: Option<&str>, rate: u32) -> Result<Opened, String> {
-    let device = device.filter(|_| !cfg!(mobile));
+    #[cfg(target_os = "android")]
+    if let Some(label) = device {
+        return crate::android::open_input(label, rate)
+            .map(|(ring, stream)| (ring, Box::new(stream) as Box<dyn Any>));
+    }
+    // iOS opens its default input: the system routes it (a headset's mic when one is plugged in).
+    #[cfg(target_os = "ios")]
+    let device = device.filter(|_| false);
     #[cfg(not(target_arch = "wasm32"))]
     return honeydew_audio::input::open_input(device, rate)
         .map(|(ring, stream)| (ring, Box::new(stream) as Box<dyn Any>))

@@ -47,15 +47,16 @@
 //!   start; rows move in whole steps (changing the pad), clamped to existing rows; overlaps allowed; release = one undo
 //!   step ([`edit::moved`]). A drag on a selected hit moves the selection, a drag on another makes it the selection
 //!   first, "touched"; the group keeps its shape at the clip start and the row edges.
-//! - **The selection frame** is the piano roll's without the ↔ bar. The free note-grid is the one drum editor mode
-//!   that has it; step mode keeps its own look. The selected hits' box (their earliest start to their
-//!   latest end, the top hit's row top to the bottom one's row bottom) pulses whenever a hit is selected
+//! - **The selection frame** is the piano roll's without the ↔ bar; step mode has its box, not its capsule. The selected
+//!   hits' box (their earliest start to their latest end, the top hit's row top to the bottom one's row bottom) pulses
+//!   whenever a hit is selected
 //!   ([`clips::paint_pulse`]), a marquee's catch, a quiet selection and a drag's hits too. Its end capsule, 0.15 U right of the box and vertically centred on it
 //!   ([`clips::editor_handles`]), shows while the selection does and no touch holds its hits; it grows while held and
 //!   wobbles at its release. Dragging it (no grab offset) puts the box's end on the finger's tick, snapped to the
 //!   nearest snap unit, the box at least snap unit/8 wide, or 1/128 beat with Snap off; every selected hit's length
 //!   changes by as much, one undo step ([`edit::resized`]).
-//! - **Marquee and long press.** The marquee selects hits whose extent overlaps it and then shows the end capsule.
+//! - **Marquee and long press.** The marquee selects hits whose extent overlaps it and then shows the end capsule and
+//!   the floating row, whatever showed before.
 //!   Hit-testing uses [start, start + length] (no minimum touch width). A long press on empty grid without dragging
 //!   shows the Paste button when the clipboard is set. As in the automation editor, the floating `Copy` also stores the
 //!   copied hits in the drum editors' clipboard ([`step_seq::hit_clipboard`], shared with step mode); while it is set,
@@ -218,13 +219,16 @@ pub struct DrumGridView {
     pub covered: bool,
     pub playhead: u64,
     /// How far past `playhead` the playhead is drawn, as [`StepSeqView::lead`].
-    pub lead: u64,
+    pub lead: i64,
     pub playing: bool,
     /// REC is armed: the playhead disc shows the record icon. The host sets it each frame.
     pub armed: bool,
     pub previewing: bool,
     /// Per row, its pad's output peaks (L, R), as [`StepSeqView::levels`]. The host sets it each frame.
     pub levels: Vec<[f32; 2]>,
+    /// The host draws the drum mixer's strips itself, as [`StepSeqView::strip_meters`]. The host sets it
+    /// each frame.
+    pub strip_meters: bool,
     /// The Snap button's state.
     pub snap: Snap,
     pub graph: GraphLane,
@@ -246,6 +250,8 @@ pub struct DrumGridView {
     last: Option<Layout>,
     overlay: Option<Overlay>,
     graph_drag: Option<(Vec<Event>, bool)>,
+    /// The drag's touch-down while it keeps to its column ([`graph_lane::drum_paint_x`]).
+    graph_lock: Option<Pos2>,
     /// The hits before the gesture whose ongoing [`StepAction::Hits`] edits [`Self::apply`] is making.
     hits_from: Option<Vec<Event>>,
     gesture: Gesture,
@@ -438,9 +444,18 @@ impl DrumGridView {
             self.covered,
         );
         let heads = (&mut self.current, &mut self.press, &mut self.fold);
-        if let Some((row, at)) =
-            step_seq::row_headers(ui, &painter, cx, id(), &l, pads, &self.levels, ink, heads)
-        {
+        if let Some((row, at)) = step_seq::row_headers(
+            ui,
+            &painter,
+            cx,
+            id(),
+            &l,
+            pads,
+            &self.levels,
+            ink,
+            heads,
+            self.strip_meters,
+        ) {
             self.overlay = Some(Overlay::Menu { row, at });
         }
         // The marquee: a square growing while a touch is held on empty grid, then the box.
@@ -560,7 +575,7 @@ impl DrumGridView {
                 .clip_rect()
                 .intersect(Rect::everything_right_of(l.column_right())),
         );
-        let drawn = region::playhead_tick(clip, self.playhead + self.lead);
+        let drawn = region::playhead_tick(clip, self.playhead.saturating_add_signed(self.lead));
         let end = loop_beats * BEAT;
         let x = (self.knob).line_x(ui, cx.m, &at, end, axis.x(drawn.unwrap_or(0.0)));
         timeline::playhead_line(&line, l.grid(), x, cx);
@@ -890,6 +905,9 @@ impl DrumGridView {
                     (!stale && !multi && !marquee.dragged && clipboard()).then_some(marquee.from);
                 if !up {
                     self.gesture = Gesture::Box(marquee);
+                } else if let Some(p) = pos.filter(|_| self.sel.contains(&true)) {
+                    // Its release shows the floating row over what it caught, whatever showed before.
+                    self.row.boxed(p);
                 }
             }
             Gesture::Edit(mut edit) => {
@@ -1229,6 +1247,7 @@ impl DrumGridView {
         }
         if response.drag_started() && live && !pinch {
             self.graph_drag = Some((events.to_vec(), false));
+            self.graph_lock = ui.input(|i| i.pointer.press_origin());
         }
         if response.dragged()
             && live
@@ -1242,7 +1261,8 @@ impl DrumGridView {
             };
             let value = prop.stored(v);
             let mut new = events.to_vec();
-            if edit::paint(&mut new, &self.sel, pad, prop, axis.tick(p.x), value) {
+            let x = graph_lane::drum_paint_x(&mut self.graph_lock, p, m);
+            if edit::paint(&mut new, &self.sel, pad, prop, axis.tick(x), value) {
                 remembered.graph(prop, value);
                 if let Some((_, sent)) = self.graph_drag.as_mut() {
                     *sent = true;
@@ -1263,13 +1283,21 @@ impl DrumGridView {
         None
     }
 
-    /// The graph lane's tab for the view `rect`, as the step view's: centred 1.4 U from its left, over the lane's top
-    /// or the view's bottom edge, its icon in `ink`. The host calls it after the drum mixer's strips.
-    pub fn graph_knob(&mut self, ui: &mut Ui, cx: &UiCtx, rect: Rect, ink: egui::Color32) {
+    /// The graph lane's tab for the view `rect`, as the step view's: centred 1.4 U from its left plus the sideways
+    /// `shift` a drag gave it (PR #87, `Settings::graph_tab_shift`), over the lane's top or the view's bottom edge, its
+    /// icon in `ink`. The host calls it after the drum mixer's strips.
+    pub fn graph_knob(
+        &mut self,
+        ui: &mut Ui,
+        cx: &UiCtx,
+        rect: Rect,
+        ink: egui::Color32,
+        shift: &mut f32,
+    ) {
         let m = cx.m;
         let below = (rect, rect.top() + timeline::ruler_h(m));
         let x = rect.left() + m.u(GRAPH_KNOB_X);
-        (self.graph).tab_below(ui, cx, id().with("graph tab"), below, x, ink);
+        (self.graph).tab_below(ui, cx, id().with("graph tab"), below, (x, shift), ink);
     }
 
     /// Closes the popups over the view (the row menu and its prompts, the snap menu, the ruler's region menu and `+`,

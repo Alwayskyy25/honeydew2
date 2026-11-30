@@ -329,20 +329,26 @@ fn quantize_moves_starts_to_the_nearest_grid_line() {
 
 #[test]
 fn legato_extends_each_selected_note_to_the_next_selected_start() {
+    // Honeydew change (#123): the last ones (no later selected start) reach the end of their bar (512 ticks in 4/4),
+    // unless they already end past it.
     let mut events = vec![
         n(0, 16.0, 60),
         n(0, 8.0, 64),
         n(64, 16.0, 62),
+        n(600, 16.0, 66),
+        n(600, 600.0, 67),
         n(200, 16.0, 70),
     ];
-    let sel = vec![true, true, true, false];
-    legato_selected(&mut events, &sel);
+    let sel = vec![true, true, true, true, true, false];
+    legato_selected(&mut events, &sel, 512.0);
     assert_eq!(
         spans(&events),
         [
             (0, 64.0, 60),
             (0, 64.0, 64),
-            (64, 16.0, 62),
+            (64, 536.0, 62),
+            (600, 424.0, 66),
+            (600, 600.0, 67),
             (200, 16.0, 70)
         ]
     );
@@ -387,9 +393,12 @@ fn ghost_song() -> Song {
     song.add_channel(ChannelKind::Drums);
     let edited = song.channels[1].lanes[0].add_clip(1024, 4.0);
     edited.events = vec![n(0, 32.0, 60)];
-    // The same channel's other clip: never a ghost.
+    // The same channel's other clip, and its other track's: ghosts too (#152).
     let own = song.channels[1].lanes[0].add_clip(1100, 4.0);
     own.events = vec![n(0, 32.0, 61)];
+    let mut track = Lane::new(LaneKind::Notes);
+    track.add_clip(1024, 4.0).events = vec![n(50, 32.0, 62)];
+    song.channels[1].lanes.push(track);
     // Channel 2: one note inside the window, one before and one after it.
     let other = song.channels[2].lanes[0].add_clip(1000, 8.0);
     other.events = vec![n(0, 16.0, 40), n(124, 16.0, 41), n(600, 16.0, 42)];
@@ -440,7 +449,7 @@ fn ghost_notes_walk_only_the_view_whatever_the_loop_lengths() {
     std::thread::spawn(move || {
         let _ = tx.send(ghost_notes(
             &song,
-            1,
+            (1, 0),
             Some(&clip),
             4,
             128_000.0..130_048.0,
@@ -456,19 +465,32 @@ fn ghost_notes_walk_only_the_view_whatever_the_loop_lengths() {
 }
 
 #[test]
-fn ghost_notes_are_other_channels_notes_inside_the_clip_window() {
+fn ghost_notes_are_the_other_clips_notes_inside_the_clip_window() {
     let song = ghost_song();
     let clip = &song.channels[1].lanes[0].clips[0];
-    let ghosts = ghost_notes(&song, 1, Some(clip), 4, ALL, 0.0);
-    // Channel 2's note at song tick 1124 is content tick 100 of the edited clip.
+    let ghosts = ghost_notes(&song, (1, 0), Some(clip), 4, ALL, 0.0);
+    // The edited clip's own note is none; its channel's other clip and track are (#152). Channel 2's note at song tick
+    // 1124 is content tick 100 of the edited clip.
+    // Each knows its note's channel, track, clip and own tick (#154).
+    let ghost = |pos, key, (channel, lane, clip, at): (usize, usize, u32, f64)| Ghost {
+        pos,
+        len: if channel == 2 { 16.0 } else { 32.0 },
+        key,
+        hue: song.channels[channel].hue,
+        velocity: Event::DEFAULT_VELOCITY,
+        pan: Event::DEFAULT_PAN,
+        channel,
+        lane,
+        clip,
+        at,
+    };
     assert_eq!(
         ghosts,
-        [Ghost {
-            pos: 100.0,
-            len: 16.0,
-            key: 41,
-            hue: song.channels[2].hue
-        }]
+        [
+            ghost(76.0, 61, (1, 0, 2, 0.0)),
+            ghost(50.0, 62, (1, 1, 1, 50.0)),
+            ghost(100.0, 41, (2, 0, 1, 124.0))
+        ]
     );
 }
 
@@ -477,16 +499,17 @@ fn ghost_notes_follow_the_clip_offset() {
     let mut song = ghost_song();
     song.channels[1].lanes[0].clips[0].offset_beats = 1.0;
     let clip = &song.channels[1].lanes[0].clips[0];
-    let ghosts = ghost_notes(&song, 1, Some(clip), 4, ALL, 0.0);
+    let ghosts = ghost_notes(&song, (1, 0), Some(clip), 4, ALL, 0.0);
     // The clip starts playing at content tick 128: song 1124 is content 228.
-    assert_eq!(ghosts.iter().map(|g| g.pos).collect::<Vec<_>>(), [228.0]);
+    let at: Vec<f64> = ghosts.iter().map(|g| g.pos).collect();
+    assert_eq!(at, [204.0, 178.0, 228.0]);
 }
 
 #[test]
 fn without_a_clip_ghosts_come_from_the_first_bar() {
     let mut song = ghost_song();
     song.channels[2].lanes[0].clips[0].start_tick = 0;
-    let ghosts = ghost_notes(&song, 1, None, 4, ALL, 0.0);
+    let ghosts = ghost_notes(&song, (1, 0), None, 4, ALL, 0.0);
     let keys: Vec<u8> = ghosts.iter().map(|g| g.key).collect();
     assert_eq!(keys, [40, 41]);
 }
@@ -993,7 +1016,9 @@ mod component {
     use crate::ui::UiCtx;
     use crate::ui::clips::{Selection, place_row};
     use crate::ui::piano_roll::notes::{Geom, SnapMode};
-    use crate::ui::piano_roll::{BEAT_U, PianoRoll, PianoRollAction, Remembered, RollOptions};
+    use crate::ui::piano_roll::{
+        BEAT_U, PianoRoll, PianoRollAction, ROW_U, Remembered, RollOptions,
+    };
     use crate::ui::timeline;
 
     /// An editor area 1170 × 349 points at U = 32 (ppp 1): the playlist's ruler and track bands before the 5 U panel.
@@ -1949,6 +1974,13 @@ mod component {
         rig.release(to);
         assert_eq!(rig.roll.selected, [true, true, false]);
         assert!(rig.all.is_empty());
+        assert!(rig.text("Copy").is_some());
+        // A second box catching the same notes, the same outline: its release shows the row again.
+        rig.hold(from);
+        rig.frame(vec![In::PointerMoved(to)]);
+        rig.release(to);
+        assert_eq!(rig.roll.selected, [true, true, false]);
+        assert!(rig.text("Copy").is_some());
     }
 
     #[test]
@@ -2236,6 +2268,37 @@ mod component {
     }
 
     #[test]
+    fn the_roll_zooms_out_to_a_whole_long_clip_and_in_to_single_128th_steps() {
+        // #171, #175: a 128-bar clip, wheeled all the way out and in over the ruler (time) and the keys (rows).
+        let mut rig = Rig::new(vec![]);
+        rig.song.channels[1].lanes[0].clips[0].loop_len_beats = 512.0;
+        let wheel = |rig: &mut Rig, at: Pos2, dy: f32| {
+            for _ in 0..40 {
+                rig.frame(vec![
+                    In::PointerMoved(at),
+                    In::MouseWheel {
+                        unit: MouseWheelUnit::Point,
+                        delta: vec2(0.0, dy),
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+        };
+        let (ruler, keys) = (pos2(600.0, 24.0), pos2(20.0, 200.0));
+        let grid = vec2(RECT.width() - 50.0, RECT.height() - TOP);
+        wheel(&mut rig, ruler, -400.0);
+        wheel(&mut rig, keys, -400.0);
+        // Out: the whole clip and all 128 keys in view.
+        assert!(512.0 * rig.roll.beat_u * U <= grid.x, "{}", rig.roll.beat_u);
+        assert!(128.0 * rig.roll.row_u * U <= grid.y, "{}", rig.roll.row_u);
+        wheel(&mut rig, ruler, 400.0);
+        wheel(&mut rig, keys, 400.0);
+        // In: a 1/128 note (1/32 beat) a whole U wide, a row 4 U tall.
+        assert!(rig.roll.beat_u / 32.0 > 1.0 - 1e-4, "{}", rig.roll.beat_u);
+        assert!(rig.roll.row_u > 4.0 - 1e-4, "{}", rig.roll.row_u);
+    }
+
+    #[test]
     fn the_key_column_plays_its_keys_and_never_scrolls() {
         let mut rig = Rig::new(vec![]);
         let scroll = rig.roll.scroll;
@@ -2380,6 +2443,35 @@ mod component {
         );
     }
 
+    /// #154 (a Honeydew change): a long press held still on a ghost note asks for its clip at the roll's view, the
+    /// note's own tick where its ghost lay; a tap there still adds a note.
+    #[test]
+    fn a_long_press_on_a_ghost_note_goes_to_its_clip_and_a_tap_there_adds_a_note() {
+        let mut song = Song::default();
+        song.add_channel(ChannelKind::Instrument);
+        song.add_channel(ChannelKind::Instrument);
+        // The edited clip from bar 2 (song tick 512); channel 2's from the song start, its note at its content tick
+        // 640: song tick 640, the roll's tick 128.
+        song.channels[1].lanes[0].add_clip(512, 4.0);
+        song.channels[2].lanes[0].add_clip(0, 8.0).events = vec![n(640, 64.0, 70)];
+        let mut rig = Rig::with_song(song);
+        let ghost = at(150.0, 70);
+        rig.hold(ghost);
+        rig.release(ghost);
+        // 512 ticks later in its own clip: 4 beats, 256 points further on.
+        let view = (BEAT_U, ROW_U, vec2(256.0, SCROLL_Y));
+        let switch = PianoRollAction::GhostClip {
+            channel: 2,
+            lane: 0,
+            clip: 1,
+            view,
+        };
+        assert_eq!(rig.all, [switch]);
+        rig.tap(ghost);
+        assert_eq!(rig.events().len(), 1);
+        assert_eq!(rig.all, [switch, QUIET]);
+    }
+
     #[test]
     fn a_touch_long_press_on_a_note_selects_it_and_dragging_on_moves_the_selection() {
         let mut rig = Rig::new(vec![n(128, 64.0, 70), n(256, 64.0, 60)]);
@@ -2477,6 +2569,44 @@ mod component {
         rig.tap(empty);
         assert_eq!(rig.events().len(), 2);
         assert_eq!(rig.all, [QUIET]);
+    }
+
+    /// #135: under the Generate panel, a drag on the roll beside it scrolls the roll and a pinch zooms it, the panel
+    /// staying open with its preview; a tap beside it still closes it (#107).
+    #[test]
+    fn a_drag_or_pinch_beside_the_generate_panel_moves_the_roll_and_a_tap_closes_it() {
+        let mut rig = Rig::new(vec![]);
+        rig.roll.open_generate(&rig.ctx);
+        rig.frame(vec![]);
+        rig.frame(vec![]);
+        let open = |rig: &Rig| matches!(rig.roll.menu, Some(super::super::Menu::Generate(_)));
+        assert!(open(&rig));
+        // The panel is at the roll's right edge, from x 706: the grid left of it is outside. Its two bars fit the view,
+        // so the rows scroll.
+        rig.drag(pos2(400.0, 100.0), pos2(380.0, 230.0));
+        assert!(
+            rig.roll.scroll.unwrap().y < SCROLL_Y - 100.0,
+            "{:?}",
+            rig.roll.scroll
+        );
+        assert!(open(&rig), "a drag keeps it open");
+        // A quick pinch whose first finger stays put: no tap.
+        let at = pos2(200.0, 200.0);
+        rig.touch(1.0 / 60.0, TouchPhase::Start, at);
+        rig.second(TouchPhase::Start, at + vec2(200.0, 0.0));
+        rig.second(TouchPhase::Move, at + vec2(264.0, 0.0));
+        rig.second(TouchPhase::End, at + vec2(264.0, 0.0));
+        rig.touch(1.0 / 60.0, TouchPhase::End, at);
+        assert!(rig.roll.beat_u > BEAT_U, "no pinch");
+        assert!(open(&rig), "a pinch keeps it open");
+        rig.tap(pos2(300.0, 200.0));
+        assert!(!open(&rig), "a tap closes it");
+        rig.frame(vec![]);
+        assert!(
+            rig.events().is_empty(),
+            "and edits nothing: {:?}",
+            rig.events()
+        );
     }
 
     #[test]
@@ -2902,8 +3032,24 @@ mod component {
     #[test]
     fn every_note_menu_item_is_enabled() {
         let items = crate::ui::piano_roll::more_items();
-        assert_eq!(items.len(), 15);
+        assert_eq!(items.len(), 19);
         assert!(items.iter().all(|i| !i.disabled));
+    }
+
+    /// #102, a Honeydew addition: the note menu's `Transpose +1`, `-1`, `+12` and `-12` move the selection, an undo step
+    /// each, and the menu stays open for the next.
+    #[test]
+    fn the_note_menus_transpose_steps_move_the_selection_an_undo_step_each() {
+        let mut rig = Rig::new(vec![n(0, 64.0, 60), n(128, 64.0, 64)]);
+        rig.select(vec![true, false]);
+        rig.tap(rig.text("More...").unwrap());
+        rig.frame(vec![]);
+        rig.tap(rig.text("Transpose +12").unwrap());
+        assert_eq!(keys(&rig), [72, 64]);
+        rig.frame(vec![]);
+        rig.tap(rig.text("Transpose -1").expect("the menu stays open"));
+        assert_eq!(keys(&rig), [71, 64]);
+        assert_eq!(rig.all, [DONE, DONE]);
     }
 
     #[test]
@@ -2982,6 +3128,48 @@ mod component {
         more(&mut rig, "Toggle Slide");
         assert_eq!(super::slides(rig.events()), [true, false]);
         assert_eq!(rig.all, [DONE]);
+    }
+
+    /// #130: a slide note paints its look (a ▶ path and its stripes) over its cell; a plain note paints neither.
+    /// (The flag tests above cannot see a painting regression; this one counts the shapes themselves.)
+    #[test]
+    fn a_slide_note_paints_its_arrow_and_stripes() {
+        let mut rig = Rig::new(vec![n(0, 128.0, 60), super::slid(256, 128.0, 62)]);
+        rig.frame(vec![]);
+        let count = |c: Pos2| {
+            let mut paths = 0;
+            let mut segs = 0;
+            for s in &rig.shapes {
+                match s {
+                    egui::Shape::Path(p) => {
+                        if p.points
+                            .iter()
+                            .any(|pt| (pt.x - c.x).abs() < 40.0 && (pt.y - c.y).abs() < 8.0)
+                        {
+                            paths += 1;
+                        }
+                    }
+                    egui::Shape::LineSegment { points, .. } => {
+                        if points
+                            .iter()
+                            .any(|pt| (pt.x - c.x).abs() < 40.0 && (pt.y - c.y).abs() < 8.0)
+                        {
+                            segs += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (paths, segs)
+        };
+        assert_eq!(
+            count(at(64.0, 60)),
+            (0, 0),
+            "a plain note paints no slide look"
+        );
+        let (paths, segs) = count(at(320.0, 62));
+        assert_eq!(paths, 1, "the slide arrow");
+        assert!(segs >= 4, "the slide stripes: {segs}");
     }
 
     #[test]
@@ -3080,11 +3268,33 @@ mod component {
         rig.frame(vec![]);
         assert_eq!(rows(&rig), five);
         assert!(rig.all.is_empty());
+        // The key column under Chromatic: every key in range. F5's row (65), 7 rows under C6.
+        let c = theme_by_id(0).colors;
+        let row = |key: u8| {
+            let top = TOP + f32::from(72 - key) * 16.0;
+            Rect::from_x_y_ranges(0.0..=48.0, top..=top + 16.0)
+        };
+        assert!(shows(&rig, row(65), c.white_key.to_color32()));
         rig.tap(rig.text(&five[0]).unwrap());
         assert_eq!(key_lock(&rig), (2, super::stored("Major")));
         assert_eq!(rig.all, [DONE]);
         rig.frame(vec![]);
         assert!(rows(&rig).is_empty(), "the dialog stayed open");
+        // The picked scale shows on the keys as on the keyboard (#77): F is out of D major, F# in.
+        assert!(shows(&rig, row(65), c.white_key_disabled.to_color32()));
+        assert!(shows(&rig, row(66), c.black_key.to_color32()));
+        // With key names on, the scale's keys are named, black ones too; C rows keep their octave label.
+        rig.opts.key_names = true;
+        rig.frame(vec![]);
+        let mut labels = key_labels(&rig);
+        labels.sort_by(|a, b| a.2.top().total_cmp(&b.2.top()));
+        let names: Vec<&str> = labels.iter().map(|l| l.0.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "C6", "B", "A", "G", "F#", "E", "D", "C#", "C5", "B", "A", "G", "F#"
+            ]
+        );
     }
 
     /// The scale-guess result is on the dialog base: screen dim α 0.6, then the floating panel, from the first frame,
@@ -3857,7 +4067,7 @@ mod component {
     fn a_roll_hidden_mid_drag_stops_the_dragged_key_and_closes_the_move_where_it_is() {
         let mut rig = Rig::new(vec![n(128, 64.0, 70)]);
         let to = drag_up_a_row(&mut rig);
-        assert_eq!(rig.roll.hide(), [OFF_71, DONE]);
+        assert_eq!(rig.roll.hide(&mut rig.song), [OFF_71, DONE]);
         assert_eq!(spans(rig.events()), [(128, 64.0, 71)]);
         // Shown again, the release ends nothing more.
         rig.release(to);
@@ -3865,7 +4075,7 @@ mod component {
         assert_eq!(rig.sounds, [(71, Some(0.7))]);
         assert_eq!(rig.all, [EDITED]);
         assert_eq!(spans(rig.events()), [(128, 64.0, 71)]);
-        assert!(rig.roll.hide().is_empty());
+        assert!(rig.roll.hide(&mut rig.song).is_empty());
     }
 
     #[test]
@@ -3882,15 +4092,15 @@ mod component {
         rig.frame(vec![In::PointerMoved(pos2(x, lane_y(1.0)))]);
         rig.frame(vec![In::PointerMoved(pos2(x, v204))]);
         assert_eq!(values(&rig), [(204, 127)]);
-        assert_eq!(rig.roll.hide(), [PianoRollAction::Resync]);
+        assert_eq!(rig.roll.hide(&mut rig.song), [PianoRollAction::Resync]);
         assert_eq!(rig.roll.selected, [false]);
         rig.release(pos2(x, v204));
-        assert!(rig.roll.hide().is_empty());
+        assert!(rig.roll.hide(&mut rig.song).is_empty());
         // Painted and still changed: the final edit.
         rig.frame(vec![In::PointerMoved(pos2(x, v204))]);
         rig.button(pos2(x, v204), PointerButton::Primary, true);
         rig.frame(vec![In::PointerMoved(pos2(x, lane_y(1.0)))]);
-        assert_eq!(rig.roll.hide(), [DONE]);
+        assert_eq!(rig.roll.hide(&mut rig.song), [DONE]);
         rig.release(pos2(x, lane_y(1.0)));
         assert_eq!(values(&rig), [(255, 127)]);
     }
@@ -3905,13 +4115,13 @@ mod component {
             key,
             velocity: None,
         };
-        assert_eq!(rig.roll.hide(), [off(72)]);
+        assert_eq!(rig.roll.hide(&mut rig.song), [off(72)]);
         rig.release(c5);
         assert_eq!(rig.sounds, [(72, Some(crate::app::KEY_VELOCITY))]);
         // A new note sounds for its 150 ms gate: hidden within it, it stops at once, and not again.
         rig.tap(at(256.0, 60));
         assert_eq!(rig.sounds[1..], [(60, Some(1.0))]);
-        assert_eq!(rig.roll.hide(), [off(60)]);
+        assert_eq!(rig.roll.hide(&mut rig.song), [off(60)]);
         rig.frame_after(0.2, vec![]);
         assert_eq!(rig.sounds.len(), 2, "{:?}", rig.sounds);
     }
@@ -4244,7 +4454,7 @@ mod grid {
         let past = Rect::from_min_max(pos2(304.0, 48.0), pos2(1170.0, 349.0));
         let events = [n(0, 128.0, 60)];
         let (rects, ..) = painted(1.0, &|p, _, g, cx| {
-            paint_notes(p, g, &events, &[false], &[], Some(past), RED, cx);
+            paint_notes(p, g, (&events, &[false]), &[], Some(past), (RED, None), cx);
         });
         assert_eq!(
             rects.iter().map(|r| r.1).collect::<Vec<_>>(),

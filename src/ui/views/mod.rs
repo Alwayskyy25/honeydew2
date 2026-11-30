@@ -57,6 +57,14 @@ pub mod whats_new;
 pub mod cc_picker;
 // A DW Sampler's `New from samples…`.
 pub mod instrument_builder;
+// The project versions window (#69).
+pub mod versions;
+// A Lemon plugin's editor full screen (#68).
+pub mod lemon_editor;
+// A song section's dialog (#80).
+pub mod section_settings;
+// `Import MIDI Tracks`' picker (#113).
+pub mod midi_picker;
 
 /// What fills the editor area, between the top of the screen and the transport bar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -166,6 +174,16 @@ pub enum Overlay {
     /// The sample picker of the playlist clip's `More...` `Replace sample...` (issue #64): its last
     /// pick goes to every clip playing this clip's sample once its close is confirmed ([`sample_picker::show_replace`]).
     ReplaceSamplePicker(ClipKey),
+    /// The project versions window (#69): PROJECT `View project versions`, or the Save dialog's `Save project version`.
+    Versions,
+    /// The editor of the built-in Lemon plugin module with instance id `module` on `channel`, full screen (#68, its rack
+    /// card's full screen button).
+    LemonEditor { channel: usize, module: i32 },
+    /// Song section `section`'s dialog (#80: the playlist ruler's `Section…`, or a tap on its name), with its name field's
+    /// text.
+    SectionSettings { section: usize, name: String },
+    /// `Import MIDI Tracks`' picker (#113) for the channel with this id.
+    MidiPicker(i32),
 }
 
 /// `Link to MIDI CC`'s prompt.
@@ -358,6 +376,8 @@ pub enum SongEdit {
     RackState,
     /// Mid-gesture (a drag): the song changed, the audio is not rebuilt yet.
     Ongoing,
+    /// Mid-gesture with a new engine that plays it: the Generate panel's preview in its clip.
+    Audition,
     /// Rack state the audio reads only at build (a drum strip's `Shift`, `AUX`, a stretch): as [`Self::RackState`],
     /// and a new engine.
     RackRebuild,
@@ -373,6 +393,9 @@ pub enum SongEdit {
     /// (it undoes its own snapshot, and that undo re-syncs), the piano roll's Quantize, Humanize and Snap to
     /// scale. An undo step only if the song changed, as [`Self::Final`].
     Resync,
+    /// A project version restored: the versions window's song replaces the song as one undo step
+    /// ([`versions::State::restored`]).
+    Restored,
     /// A whole new song (open, new song).
     Replaced,
 }
@@ -455,6 +478,11 @@ impl AppCtx<'_> {
     /// takes it in.
     pub fn pick_loaded(&mut self) {
         self.edit = self.edit.max(Some(SongEdit::Untracked));
+    }
+
+    /// Reports a project version restored: the app takes the song from [`versions::State::restored`].
+    pub fn version_restored(&mut self) {
+        self.edit = self.edit.max(Some(SongEdit::Restored));
     }
 
     /// Reports that [`Self::song`] was replaced by a whole new song. After the frame the app resets the
@@ -547,6 +575,12 @@ pub struct Slots {
     pub cc_picker: cc_picker::State,
     /// The instrument builder's separator, roles and panel.
     pub instrument_builder: instrument_builder::State,
+    /// The project versions window's pick, and a version restored for the app.
+    pub versions: versions::State,
+    /// The full screen Lemon editor's texture and pointer.
+    pub lemon_editor: lemon_editor::State,
+    /// `Import MIDI Tracks`' picker.
+    pub midi_picker: midi_picker::State,
 }
 
 impl Slots {
@@ -554,6 +588,7 @@ impl Slots {
     pub fn stop_samples(&mut self) {
         self.sample_picker.stop_sample();
         self.preset_picker.stop_sample();
+        self.main_menu.stop_sample();
     }
 
     /// Points the editor of `key`'s lane at that clip, if it exists: the piano roll keeps its snap and zoom, the drum
@@ -631,8 +666,24 @@ impl Slots {
         let asking =
             (overlays.iter()).any(|o| matches!(o, Overlay::Message { tag: t, .. } if *t == tag));
         let (state, rack) = (&mut self.preset_picker, &mut self.rack);
+        // Issue #98: a card's ◀ or ▶ of the last frame.
+        if let Some(step) = rack.step.take() {
+            preset_picker::step_preset(state, app, step);
+        }
         preset_picker::land_close_grands(state, rack, ui.ctx(), app, asking);
+        // SONGS' preview stops once SONGS is not shown (#106).
+        if !(overlays.iter()).any(|o| matches!(o, Overlay::MainMenu(MenuTab::Songs))) {
+            self.main_menu.leave(app.audio);
+        }
+        // Issue #120: the SoundFont picker's note and keys stop once it is not open.
+        if !(overlays.iter()).any(|o| matches!(o, Overlay::SoundFontPicker { .. })) {
+            soundfont_picker::stop(&mut self.soundfont_picker, app.audio);
+        }
         let top = overlays.len().saturating_sub(1);
+        self.rack.full = overlays.iter().find_map(|o| match o {
+            Overlay::LemonEditor { channel, module } => Some((*channel, *module)),
+            _ => None,
+        });
         let above = (overlays.iter())
             .rposition(|o| matches!(o, Overlay::Rack(_)))
             .map_or(0, |i| i + 1);
@@ -723,7 +774,9 @@ impl Slots {
             }
             Overlay::SoundFontPicker { channel, module } => {
                 let state = &mut self.soundfont_picker;
-                soundfont_picker::show(state, &mut self.rack, ui, app, *channel, *module)
+                let lit = (self.preset_picker.lit.get(*channel)).copied();
+                let lit = lit.unwrap_or_default();
+                soundfont_picker::show(state, &mut self.rack, ui, app, *channel, *module, lit)
             }
             Overlay::SamplePicker { channel, pad } => {
                 let (state, drums) = (&mut self.sample_picker, &mut self.drum_editor);
@@ -782,6 +835,18 @@ impl Slots {
             }
             Overlay::ReplaceSamplePicker(key) => {
                 sample_picker::show_replace(&mut self.sample_picker, ui, app, *key)
+            }
+            // Modal like the Save dialog.
+            Overlay::Versions => top.then(|| versions::show(&mut self.versions, ui, app))?,
+            // Hidden while what it opened (the sample picker) or a message shows over it.
+            Overlay::LemonEditor { channel, module } => {
+                top.then(|| lemon_editor::show(&mut self.lemon_editor, ui, app, *channel, *module))?
+            }
+            Overlay::SectionSettings { section, name } => {
+                section_settings::show(ui, app, *section, name)
+            }
+            Overlay::MidiPicker(channel) => {
+                midi_picker::show(&mut self.midi_picker, ui, app, *channel)
             }
         }
     }
@@ -1260,7 +1325,7 @@ mod tests {
     #[test]
     fn tab_labels_follow_the_strip_order() {
         let labels = MenuTab::ALL.map(MenuTab::label);
-        // No SHOP and no SYNC tab.
-        assert_eq!(labels, ["SONGS", "PROJECT", "SETTINGS"]);
+        // No SHOP and no SYNC tab; UPDATES (#66) natively.
+        assert_eq!(labels, ["SONGS", "PROJECT", "SETTINGS", "UPDATES"]);
     }
 }

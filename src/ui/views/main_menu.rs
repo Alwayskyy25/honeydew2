@@ -4,10 +4,12 @@
 //!   `Import` with a file the system's picker gives, and a song or archive row with that file's song, through
 //!   [`ProjectFiles::replace`] (which asks first when the song has unsaved changes). `Save` saves it (as `Ctrl+S`).
 //!   `Unzip` extracts the selected archive ([`ProjectFiles::unzip_archive`]) and leaves the song as it is.
-//! - PROJECT: the tempo steps are song edits; the title, author and link (META@520, @264, @777) are param edits with
-//!   no undo step and no rebuild. The title is the display title, not the file name (`Song::title`, HEAD@8), which
-//!   names the file a quick save writes. The times and the lock come from `META`.
-//!   `Samplerate:` is the running audio output's (`AudioLink::sample_rate`), `-` without one.
+//! - PROJECT: the tempo steps are song edits; the title, author and link (META@520, @264, @777) and the tag fields
+//!   (#139, `HDTg`) are param edits with no undo step and no rebuild; `Write tags on export` is a setting. The title
+//!   is the display title, not the file name (`Song::title`, HEAD@8), which names the file a quick save writes. The
+//!   times and the lock come from `META`.
+//!   `Samplerate:` is the running audio output's (`AudioLink::sample_rate`), `-` without one; PR #87: its dropdown
+//!   sets the project's own rate (`Song::sample_rate`, a song edit), which the row then shows.
 //!   `Reset`, `Hide` and `Lock metadata forever` each ask once, then set the time spent to 0, the time spent to −1
 //!   (META@256) or the lock (META@776): no unsaved changes (they set no song-changed flag) and no undo steps
 //!   ([`Song::keep_unedited`](crate::song::Song::keep_unedited)).
@@ -22,20 +24,32 @@
 //!   and a failure shows its message.
 //!   `Restore demo songs` asks the app to write our demo songs into the library's `Demo songs` folder again, behind
 //!   its loading screen (`app/demo_restore.rs`).
+//! - The theme creator (SETTINGS' `Theme creator`): `Save` writes the theme into the user's themes and flashes where,
+//!   `Export` writes it where the user puts it ([`ProjectFiles::export_theme`]), `Import` picks a theme file, which joins
+//!   the user's themes and is put in use; a file that is no theme, or a write that fails, shows why. SETTINGS'
+//!   `Theme:` and `Load themes` list the user's themes, read again as the menu opens and after each of those.
 //! - The SONGS file actions act on the library themselves; a failure shows its message, and `Delete permanently`
 //!   asks `Yes` / `No` first. The song's file follows what they move or delete
 //!   ([`ProjectFiles::path_moved`](crate::project_files::ProjectFiles::path_moved)).
+//! - SONGS' preview (#106): a tapped audio file decodes on the sample pickers' worker
+//!   ([`sample_picker::decode_file`]), and the strip's plays go to the preview player, as the pickers' do. It stops
+//!   once SONGS is not shown ([`State::leave`]) and when Play starts ([`State::stop_sample`]). `Send to playlist`
+//!   hands its files to the playlist as files dropped off it ([`crate::ui::file_drag::send`]) and closes the menu.
 //!
 //! [`ProjectFiles::replace`]: crate::project_files::ProjectFiles::replace
 //! [`ProjectFiles::unzip_archive`]: crate::project_files::ProjectFiles::unzip_archive
 //! [`ProjectFiles::content_dir`]: crate::project_files::ProjectFiles::content_dir
+//! [`ProjectFiles::export_theme`]: crate::project_files::ProjectFiles::export_theme
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::TryRecvError;
 
 use eframe::egui;
 
+use super::sample_picker::{self, Decoding};
 use super::{AppCtx, MenuTab, Nav, Overlay, settings_tab};
 use crate::APP_NAME;
+use crate::audio_link::AudioLink;
 use crate::project_files::Replace;
 use crate::project_files::export::quick_render_format;
 use crate::ui::clips::song_end_beats;
@@ -51,6 +65,8 @@ pub const QUIT_TAG: &str = "main_menu_quit";
 /// SONGS `Delete permanently`'s question, and the SONGS messages.
 const PURGE_TAG: &str = "main_menu_purge";
 const SONGS_TAG: &str = "main_menu_songs";
+/// The theme creator's messages.
+const THEME_TAG: &str = "main_menu_theme";
 
 /// What the main menu keeps between frames. The app resets it with the song.
 #[derive(Default)]
@@ -64,6 +80,8 @@ pub struct State {
     library_changes: u64,
     /// The question asked, until its answer comes.
     asked: Option<&'static str>,
+    /// SONGS' previewed file decoding on the worker (#106).
+    decoding: Option<(PathBuf, Decoding)>,
 }
 
 impl State {
@@ -76,10 +94,67 @@ impl State {
     pub fn songs_folder(&self) -> Option<&Path> {
         self.menu.songs_folder()
     }
+
+    /// SONGS is not shown (the menu closed, or on another tab): its preview stops and goes.
+    pub(super) fn leave(&mut self, audio: &mut AudioLink) {
+        self.decoding = None;
+        self.menu.songs_preview().end();
+        self.send_plays(audio);
+    }
+
+    /// Play started, which stopped the preview player: SONGS' strip stops too.
+    pub(super) fn stop_sample(&mut self) {
+        self.menu.songs_preview().stop();
+    }
+
+    /// A decode that landed goes to SONGS' strip; the strip's plays go to the preview player.
+    fn preview(&mut self, ctx: &egui::Context, audio: &mut AudioLink) {
+        // A big file plays its start while the rest decodes (#131, #153).
+        if let Some((path, decoding)) = &self.decoding
+            && let Some((wave, whole)) = decoding.part()
+        {
+            self.menu.songs_preview().decoded(path, Some(wave), whole);
+        }
+        match self.decoding.as_ref().map(|(_, decoding)| decoding.done()) {
+            None => {}
+            Some(Err(TryRecvError::Empty)) => ctx.request_repaint(),
+            Some(done) => {
+                let (path, _) = self.decoding.take().expect("decoding");
+                let wave = done.ok().and_then(|d| d.wave);
+                self.menu.songs_preview().decoded(&path, wave, None);
+            }
+        }
+        self.send_plays(audio);
+    }
+
+    fn send_plays(&mut self, audio: &mut AudioLink) {
+        let preview = self.menu.songs_preview();
+        sample_picker::send_plays(preview.take_plays(), preview.data(), audio);
+    }
+
+    /// [`MainMenu::show_render`].
+    pub fn show_render(&mut self, file: &Path, library: &dyn crate::ui::main_menu::SongLibrary) {
+        self.menu.show_render(file, library);
+    }
 }
 
 /// The sound library question's tag ([`sounds_question`]): the app takes its answer (`app/sounds.rs`).
 pub const SOUNDS_TAG: &str = "main_menu_sounds";
+
+/// The question at start without a sound library ([`sounds_start_question`]): the app takes its answer
+/// (`app/sounds.rs`).
+pub const SOUNDS_START_TAG: &str = "main_menu_sounds_start";
+
+/// At start without a sound library (#66): `why`, then `Download` (yes: from its release, `update::download_sounds`),
+/// `Later` (no) or `From file…` (extra: [`sounds_question`]), tagged [`SOUNDS_START_TAG`].
+pub fn sounds_start_question(why: String) -> Nav {
+    Nav::Open(Overlay::Message {
+        tag: SOUNDS_START_TAG,
+        lines: vec![why, "Download it, or install it from a file?".into()],
+        confirm: Some(("Download".into(), "Later".into())),
+        extra: Some("From file…".into()),
+    })
+}
 
 /// Where to install the sound library from, after `why` (none for SETTINGS `Install sound library…`): `ZIP file…`
 /// (the extra choice), `Folder…` (yes) or `Cancel`, tagged [`SOUNDS_TAG`].
@@ -101,6 +176,17 @@ pub fn quit_question() -> Nav {
     message(QUIT_TAG, vec![format!("Exit {APP_NAME}?")], "Yes", "Cancel")
 }
 
+/// Android's Back with nothing open (Honeydew change, #147): `Exit <app>?` with `Exit` / `Cancel`, tagged
+/// [`QUIT_TAG`], so that `Exit` quits as the window's close does.
+pub fn exit_question() -> Nav {
+    message(
+        QUIT_TAG,
+        vec![format!("Exit {APP_NAME}?")],
+        "Exit",
+        "Cancel",
+    )
+}
+
 /// Draws the menu on `tab` on the right of the screen; its tab row switches `tab`.
 pub fn show(
     state: &mut State,
@@ -116,6 +202,7 @@ pub fn show(
     if frame > state.shown_frame + 1 || state.library_changes != app.files.library_changes() {
         state.menu.refresh();
         state.library_changes = app.files.library_changes();
+        settings.user_themes = app.files.user_themes();
     }
     // An `.obb` or `.apk` dropped into the content folder imports when SETTINGS, which shows the folder,
     // comes up.
@@ -140,12 +227,35 @@ pub fn show(
         }
     }
 
+    // The theme file the theme creator's `Import` picked: it joins the user's themes and is put in use.
+    if let Some((path, bytes)) = app.files.take_theme_pick() {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        let lines = match crate::theme::import(&stem, &bytes) {
+            Ok(theme) => {
+                let saved = app.files.save_theme(&theme);
+                app.files.flash(format!("Imported theme {}", theme.name));
+                state.menu.theme_imported(theme, app.settings);
+                settings.user_themes = app.files.user_themes();
+                saved
+                    .err()
+                    .map(|err| vec!["Could not save theme".into(), err])
+            }
+            Err(err) => Some(vec![format!("Could not load theme \"{file}\""), err]),
+        };
+        nav = lines.map(theme_message);
+    }
     let info = &mut state.info;
     let song = &*app.song;
     let meta = &song.file.meta;
     info.title.clone_from(&meta.display_title);
     info.author.clone_from(&meta.author);
     info.link.clone_from(&meta.info_url);
+    info.album.clone_from(&meta.album);
+    info.genre.clone_from(&meta.genre);
+    info.year.clone_from(&meta.year);
+    info.comment.clone_from(&meta.comment);
+    info.write_tags = app.settings.write_tags;
     info.time_spent_secs = meta.editing_seconds;
     info.metadata_locked = meta.locked;
     info.started_on = meta_secs(&meta.created);
@@ -153,8 +263,9 @@ pub fn show(
     info.tempo_bpm = song.tempo_bpm;
     // Where the last clip ends, as the playlist's song end, at the song tempo.
     info.length_secs = song_end_beats(song) * 60.0 / song.tempo_bpm.max(1.0);
-    // `Samplerate:` is the running output's (`-` without one).
+    // `Samplerate:` is the running output's (`-` without one), or the project's own where it has one (PR #87).
     info.sample_rate = app.audio.sample_rate();
+    info.project_rate = app.song.sample_rate;
     // The block reads the shared data, which the app updates; it draws `Detach` or `Attach` by it.
     info.performance.clone_from(perf);
     state.menu.tab = *tab;
@@ -163,6 +274,10 @@ pub fn show(
     settings.content = app.files.content_dir();
     settings.plugins = cfg!(plugin_host);
     settings.orientation = cfg!(target_os = "android");
+    #[cfg(target_os = "android")]
+    if *tab == MenuTab::Settings {
+        settings.library = Some(crate::android::all_files_access());
+    }
     state.menu.set_factory(app.files.factory);
     let action = state.menu.show(
         ui,
@@ -179,19 +294,30 @@ pub fn show(
         nav = Some(sounds_question(None));
     }
     plugin_folders(settings.take_plugin_action(), app.settings);
+    nav = nav.or(library_folders(settings.take_library_tap(), app));
     let action = action.or(answered);
     *tab = state.menu.tab;
 
-    // The display title, author and link are no undo steps (`Song::keep_unedited`) and the audio never reads them:
-    // param edits, with no rebuild, which set the song-changed flag.
+    // The display title, author, link and tag fields are no undo steps (`Song::keep_unedited`) and the audio never
+    // reads them: param edits, with no rebuild, which set the song-changed flag.
+    app.settings.write_tags = info.write_tags;
     let meta = &mut app.song.file.meta;
-    let typed = (&info.title, &info.author, &info.link);
-    if typed != (&meta.display_title, &meta.author, &meta.info_url) {
-        meta.display_title.clone_from(&info.title);
-        meta.author.clone_from(&info.author);
-        meta.info_url.clone_from(&info.link);
+    let fields = [
+        (&info.title, &mut meta.display_title),
+        (&info.author, &mut meta.author),
+        (&info.link, &mut meta.info_url),
+        (&info.album, &mut meta.album),
+        (&info.genre, &mut meta.genre),
+        (&info.year, &mut meta.year),
+        (&info.comment, &mut meta.comment),
+    ];
+    if fields.iter().any(|(typed, held)| *typed != &**held) {
+        for (typed, held) in fields {
+            held.clone_from(typed);
+        }
         app.param_edited();
     }
+    state.preview(&ctx, app.audio);
     // A renamed song file renames the song (its file-name title, `Song::title`), which is no edit.
     for (from, to) in state.menu.take_moves() {
         app.files.path_moved(app.song, &from, to.as_deref());
@@ -219,6 +345,11 @@ pub fn show(
             app.song.set_tempo(bpm);
             app.song_edited(true);
         }
+        // PR #87: an edit, whose rebuild reopens the output at the new rate (`AudioLink::replace_song_keeping`).
+        MainMenuAction::SetSampleRate(rate) => {
+            app.song.sample_rate = rate;
+            app.song_edited(true);
+        }
         MainMenuAction::LockMetadata => nav = Some(ask(&mut state.asked, LOCK_TAG)),
         MainMenuAction::HideTimeSpent => nav = Some(ask(&mut state.asked, HIDE_TAG)),
         MainMenuAction::ResetTimeSpent => nav = Some(ask(&mut state.asked, RESET_TAG)),
@@ -236,6 +367,7 @@ pub fn show(
             nav = Some(message(PURGE_TAG, vec![question], "Yes", "No"));
         }
         MainMenuAction::WhatsNew => nav = Some(Nav::Open(Overlay::WhatsNew)),
+        MainMenuAction::ViewVersions => nav = Some(Nav::Open(Overlay::Versions)),
         // On Linux the file manager opens the folder that holds the file, elsewhere it selects it.
         #[cfg(not(target_arch = "wasm32"))]
         MainMenuAction::Reveal(file) => {
@@ -253,6 +385,31 @@ pub fn show(
         MainMenuAction::Reveal(_) => {}
         // Behind its loading screen, in the app (`app/demo_restore.rs`).
         MainMenuAction::RestoreDemoSongs => app.files.restore_demos = true,
+        MainMenuAction::SaveTheme(theme) => match app.files.save_theme(&theme) {
+            Ok(path) => {
+                let file = path.file_name().unwrap_or_default().to_string_lossy();
+                let folder = crate::theme::THEMES_FOLDER;
+                app.files.flash(format!("Saved theme to {folder}/{file}"));
+                settings.user_themes = app.files.user_themes();
+            }
+            Err(err) => nav = Some(theme_message(vec!["Could not save theme".into(), err])),
+        },
+        MainMenuAction::ExportTheme(theme) => {
+            if let Err(err) = app.files.export_theme(&theme) {
+                nav = Some(theme_message(vec!["Could not save theme".into(), err]));
+            }
+        }
+        MainMenuAction::ImportTheme => app.files.pick_theme(),
+        MainMenuAction::Preview(path) => {
+            let done = sample_picker::decode_file(app.files, &path);
+            state.decoding = Some((path, done));
+            ctx.request_repaint();
+        }
+        MainMenuAction::SendToPlaylist(files) => {
+            crate::ui::file_drag::send(&ctx, files);
+            return Some(Nav::Close);
+        }
+        MainMenuAction::ClearPerformance => perf.clear_counters(),
     }
     nav
 }
@@ -300,6 +457,16 @@ fn ask(asked: &mut Option<&'static str>, tag: &'static str) -> Nav {
     message(tag, lines.iter().map(|l| l.to_string()).collect(), yes, no)
 }
 
+/// The theme creator's message, with `OK`.
+fn theme_message(lines: Vec<String>) -> Nav {
+    Nav::Open(Overlay::Message {
+        tag: THEME_TAG,
+        lines,
+        confirm: None,
+        extra: None,
+    })
+}
+
 fn message(tag: &'static str, lines: Vec<String>, yes: &str, no: &str) -> Nav {
     Nav::Open(Overlay::Message {
         tag,
@@ -332,6 +499,58 @@ fn plugin_folders(
         }
     };
     crate::plugins::rescan_folders(&settings.plugin_folders, all);
+}
+
+/// SETTINGS `Library folders` (Honeydew change, #144, #155, #165): what Android's tap and pick ask
+/// ([`library_pick`]), then the library folders follow the setting ([`library::set_library_folders`]).
+fn library_folders(tapped: bool, app: &mut AppCtx) -> Option<Nav> {
+    use crate::ui::main_menu::library;
+    let nav = library_pick(tapped, app);
+    library::set_library_folders(app.files.user_dir(), &app.settings.library_folders);
+    nav
+}
+
+/// Android's `Library folders` button: a tap asks for All files access until the app has it, then picks a folder to
+/// add (the system's folder picker), which joins the setting unless it is the user folder, in it or holding it (a
+/// message says so, as it does why a pick has no folder).
+#[cfg(target_os = "android")]
+fn library_pick(tapped: bool, app: &mut AppCtx) -> Option<Nav> {
+    use crate::android;
+    use crate::ui::main_menu::library::library_roots;
+    if tapped && android::all_files_access() {
+        android::pick_library_folder();
+    } else if tapped {
+        android::ask_all_files_access();
+    }
+    let message = |line: String| {
+        Some(Nav::Open(Overlay::Message {
+            tag: "main_menu_library",
+            lines: vec![line],
+            confirm: None,
+            extra: None,
+        }))
+    };
+    match android::take_library_folder()? {
+        Ok(path) if library_roots(app.files.user_dir(), std::slice::from_ref(&path)).is_empty() => {
+            message(format!(
+                "{path} is {}'s own folder, or holds it.",
+                crate::APP_NAME
+            ))
+        }
+        Ok(path) => {
+            if !app.settings.library_folders.contains(&path) {
+                app.settings.library_folders.push(path);
+            }
+            None
+        }
+        Err(err) => message(err),
+    }
+}
+
+/// Elsewhere the library folders are never added.
+#[cfg(not(target_os = "android"))]
+fn library_pick(_tapped: bool, _app: &mut AppCtx) -> Option<Nav> {
+    None
 }
 
 #[cfg(test)]
