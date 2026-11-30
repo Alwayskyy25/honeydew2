@@ -473,6 +473,7 @@ pub fn panel_for(type_id: u16) -> Option<&'static Panel> {
             (honeydew_audio::modulator::MODULATOR, fx::modulator::panel()),
             (honeydew_audio::de_esser::DE_ESSER, fx::de_esser::panel()),
             (honeydew_audio::denoise::DENOISE, fx::denoise::panel()),
+            (honeydew_audio::half_time::HALF_TIME, fx::half_time::panel()),
         ];
         fx.chain(inst).chain(lemon).collect()
     });
@@ -765,7 +766,7 @@ pub fn show(
                 widgets::arc_slider(ui, cx, &c, &arc, value!(), text).changed()
             }
             Widget::GraphKnob { falling } => {
-                widgets::graph_knob(ui, cx, &c, value!(), falling).changed()
+                widgets::graph_knob(ui, cx, &c, value!(), falling, text).changed()
             }
             Widget::VSlider => widgets::v_slider(ui, cx, &c, value!(), text).changed(),
             Widget::Tag { faces_right } => {

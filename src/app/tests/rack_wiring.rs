@@ -5,6 +5,7 @@ use eframe::egui::{Event, Id, Rect};
 use super::*;
 use crate::panels::cstm::settings_from_cstm;
 use crate::panels::{self, PanelState};
+use crate::project_files::SAMPLES_FOLDER;
 use crate::song::ModuleInstance;
 use crate::ui::modules_browser::add_module;
 use crate::ui::rack::{Flow, PresetTarget, card_height, content_rect, flow, rack_rect};
@@ -26,12 +27,14 @@ impl Rig {
     }
 }
 
-/// The centre of the side rack's collapse tab, which closes it.
+/// The centre of the side rack's collapse tab, which closes it: at the rack tab's default height.
 pub(super) fn collapse_tab() -> Pos2 {
-    crate::ui::rack::Chrome::new(rack(), U)
-        .collapse
-        .unwrap()
+    let m = Metrics::from_pixels_per_point(1.0, DEFAULT_UI_SCALE);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1170.0, 540.0));
+    let tab_y = crate::ui::main_screen::rack_tab_pill(&Regions::new(screen, &m), 0.5, &m)
         .center()
+        .y;
+    crate::ui::rack::collapse_tab(rack(), U, tab_y).center()
 }
 
 /// How `channel`'s rack lays out, unscrolled.
@@ -98,7 +101,7 @@ pub(super) fn close_picker(rig: &mut Rig) {
     rig.frame(vec![]);
 }
 
-fn pick(rig: &mut Rig, query: &str) {
+pub(super) fn pick(rig: &mut Rig, query: &str) {
     for _ in 0..3 {
         rig.frame(vec![]);
     }
@@ -228,6 +231,90 @@ fn a_knob_drag_writes_the_song_sends_each_step_without_a_rebuild_and_saves_no_un
     assert_eq!(rig.app.history.steps(), steps);
     undo_redo_the_track(&mut rig);
     assert_eq!(rig.app.song.channels[2].rack.modules[0].params[1], value);
+}
+
+/// Issue #68: in the piano roll with the side rack open, one finger plays the roll's keys while another turns a knob,
+/// whichever went down first (egui's pointer follows only the first finger).
+#[test]
+fn a_finger_turns_a_rack_knob_while_another_plays_the_rolls_keys() {
+    use egui::TouchPhase::{End, Move, Start};
+    let mut rig = Rig::with_synth();
+    let rack = &mut rig.app.song.channels[1].rack;
+    add_module(rack, 6, InsertAt::End);
+    rack.modules[0].minimized = true;
+    rig.app.song_edited(SongEdit::Final, 0);
+    rig.edit(1);
+    rig.slide_split();
+    rig.open_rack(1);
+    rig.slide_rack();
+    let keys = (rig.ctx.read_response(Id::new("piano_roll").with("keys")))
+        .expect("the roll's keys")
+        .rect
+        .center();
+    let module = rig.app.song.channels[1].rack.modules[1].clone();
+    let content = content_rect(layout(&rig, 1).cards[1], 5.5, U);
+    let placed = panels::place(
+        panels::panel_for(6).unwrap(),
+        &module,
+        &PanelState::default(),
+        content,
+        U,
+    );
+    // Distortion's Drive.
+    let drive = placed.iter().find(|(l, _)| l.id == 3).unwrap().1.center();
+    let up = drive - vec2(0.0, 100.0);
+    // A finger as Android reports it: its touch, with the pointer's events for the first finger down only.
+    let finger = |id: u64, phase, pos: Pos2, pointer: bool| {
+        let touch = Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+        let mut events = vec![touch];
+        if pointer {
+            events.extend(match phase {
+                Start => vec![Event::PointerMoved(pos), button_event(pos, true)],
+                Move => vec![Event::PointerMoved(pos)],
+                _ => vec![button_event(pos, false), Event::PointerGone],
+            });
+        }
+        events
+    };
+    let drive_value = |rig: &Rig| rig.app.song.channels[1].rack.modules[1].params[1];
+    let kinds = |log: Vec<String>| -> Vec<String> {
+        let kind = |c: &String| c.split(' ').next().unwrap_or_default().to_owned();
+        log.iter()
+            .filter(|c| !c.starts_with("SetParam 1 "))
+            .map(kind)
+            .collect()
+    };
+    rig.take();
+    // The key first: the knob is the second finger.
+    let before = drive_value(&rig);
+    rig.frame(finger(0, Start, keys, true));
+    rig.frame(finger(1, Start, drive, false));
+    rig.frame(finger(1, Move, up, false));
+    assert!(drive_value(&rig) > before, "the knob turned");
+    rig.frame(finger(1, End, up, false));
+    rig.frame(finger(0, End, keys, true));
+    let log = rig.take();
+    assert!(
+        log.iter()
+            .any(|c| c.starts_with(&format!("SetParam 1 {} 1 ", module.instance_id))),
+        "{log:?}"
+    );
+    assert_eq!(kinds(log), ["NoteOn", "NoteOff"]);
+    // The knob first: the key is the second finger.
+    let before = drive_value(&rig);
+    rig.frame(finger(0, Start, drive, true));
+    rig.frame(finger(1, Start, keys, false));
+    rig.frame(finger(1, End, keys, false));
+    rig.frame(finger(0, Move, up, true));
+    rig.frame(finger(0, End, up, true));
+    assert!(drive_value(&rig) > before, "the knob turned");
+    assert_eq!(kinds(rig.take()), ["NoteOn", "NoteOff"]);
 }
 
 #[test]
@@ -883,6 +970,10 @@ fn a_setting_edit_writes_the_cstm_with_no_undo_step() {
 fn a_panel_setting_saved_and_opened_again_is_in_the_modules_cstm() {
     // The fixture song: its DirectWave has an 81-byte CSTM (`DW01`, `MIDI` and its zones).
     let (mut rig, _) = fresh_song();
+    // The fixture's samples are not in the test library, so the load marked them missing and the
+    // panel would read "Sample not found or corrupted :(" (FL Studio Mobile's text) instead of
+    // showing its controls; this test is about the setting, so clear the load's marks.
+    rig.app.audio.samples.forget_missing();
     let cstm = |rig: &Rig| {
         rig.app.song.channels[1].rack.modules[0]
             .file
@@ -923,6 +1014,8 @@ fn a_panel_setting_saved_and_opened_again_is_in_the_modules_cstm() {
     assert_eq!(rig.overlays(), [Overlay::Rack(1)]);
     let saved = rig.app.song.clone();
     command(&mut rig, egui::Key::O);
+    // The loading screen's frame: the picked song replaces the current one on the next.
+    rig.frame(vec![]);
     assert_eq!(rig.app.song, saved);
     assert_eq!(cstm(&rig), Some(edited));
 }
@@ -995,6 +1088,104 @@ fn the_clipboard_outlives_the_song() {
     assert_eq!(rig.app.slots.clipboard, [copied]);
 }
 
+/// Issue #149: a card's `Copy` of a Lemon plugin (Lemon Chorus, an effect) takes its plugin's state at the copy, and
+/// `Paste` on another channel adds it with its params and that state, which its new instance starts from.
+#[test]
+fn copy_and_paste_of_a_lemon_effect_keeps_its_params_and_state() {
+    let mut rig = Rig::with_synth();
+    rig.app.add_channel(ChannelKind::EffectTrack, 0);
+    let channel = &mut rig.app.song.channels[2];
+    let id = channel.id;
+    let uid = crate::plugins::builtin::named("Lemon Chorus").uid;
+    let chorus = crate::plugins::add(&mut channel.rack, id, uid, 0).unwrap();
+    let param = &mut channel.rack.get_mut(chorus).unwrap().params[1];
+    *param = if *param > 0.5 { 0.1 } else { 0.9 };
+    rig.app.song_edited(SongEdit::Final, 0);
+    rig.open_rack(2);
+    rig.slide_rack();
+    let mut running = rig.app.song.clone();
+    crate::plugins::store_states(&mut running);
+    let source = running.channels[2].rack.modules[0].clone();
+    let state = |m: &ModuleInstance| m.file.plugin.as_ref().unwrap().state.clone();
+    let added = &rig.app.song.channels[2].rack.modules[0];
+    assert_ne!(
+        state(&source),
+        state(added),
+        "the edit is in the running state"
+    );
+    card_menu(&mut rig, 2, 0, COPY);
+    assert_eq!(state(&rig.app.slots.clipboard[0]), state(&source));
+    // Below the synth channel's MiniSynth.
+    rig.open_rack(1);
+    rig.slide_rack();
+    card_menu(&mut rig, 1, 0, INSERT_BELOW);
+    let paste = browser_row(&mut rig, 0).expect("Paste");
+    rig.click(paste.center());
+    assert_eq!(rig.app.flash, None);
+    let plugin = crate::song::plugin::PLUGIN_EFFECT;
+    assert_eq!(types(&rig, 1), [0, plugin]);
+    let pasted = &rig.app.song.channels[1].rack.modules[1];
+    let id = pasted.instance_id;
+    assert_eq!(
+        *pasted,
+        ModuleInstance {
+            instance_id: id,
+            ..source.clone()
+        }
+    );
+    assert_eq!(state(pasted), state(&source));
+}
+
+/// Issue #149 (Honeydew change, 0.5.5): `Save preset` on a Lemon plugin's card writes its plugin's state into the
+/// plugin's own folder, whose picker lists it (no `Default`: `My Files` is row 0); a pick loads it back into the
+/// running plugin.
+#[test]
+fn a_lemon_plugins_preset_saves_its_state_and_loads_it_back() {
+    let (mut rig, _) = with_web_files(&[]);
+    let channel = &mut rig.app.song.channels[2];
+    let uid = crate::plugins::builtin::named("Lemon Chorus").uid;
+    let id = crate::plugins::add(&mut channel.rack, channel.id, uid, 0).unwrap();
+    let param = |rig: &Rig| rig.app.song.channels[2].rack.modules[0].params[1];
+    let set = |rig: &mut Rig, v: f32| {
+        rig.app.song.channels[2].rack.modules[0].params[1] = v;
+        rig.app.song_edited(SongEdit::Final, 0);
+        rig.frame(vec![]);
+    };
+    let running = |rig: &Rig| {
+        let mut song = rig.app.song.clone();
+        crate::plugins::store_states(&mut song);
+        song.channels[2].rack.modules[0]
+            .file
+            .plugin
+            .clone()
+            .unwrap()
+            .state
+    };
+    let saved = if param(&rig) > 0.5 { 0.1 } else { 0.9 };
+    set(&mut rig, saved);
+    card_menu(&mut rig, 2, 0, SAVE_PRESET);
+    dialog_save(&mut rig);
+    rig.frame(vec![]);
+    let path = Path::new("My Presets/Lemon Chorus/Lemon Chorus.flmpst");
+    let bytes = rig.app.files.read_user_file(path).unwrap();
+    let preset = crate::flm::read_preset(&bytes, None).unwrap();
+    let state = preset.file.plugin.as_ref().unwrap().state.clone();
+    assert_eq!(state, running(&rig), "the preset holds the running state");
+    set(&mut rig, 0.5);
+    assert_ne!(running(&rig), state);
+    let steps = rig.app.history.steps();
+    rig.click_id(preset_button(2, id));
+    picker_row(&mut rig, 0);
+    picker_row(&mut rig, 0);
+    rig.frame(vec![]);
+    assert_eq!(param(&rig), saved);
+    assert_eq!(running(&rig), state);
+    let module = &rig.app.song.channels[2].rack.modules[0];
+    assert_eq!(module.file.preset_name, "Lemon Chorus");
+    // A pick, as a module's: no undo step.
+    assert_eq!(rig.app.history.steps(), steps);
+}
+
 /// `Copy Rack` (row 2 without `Load Drumset`) in `channel`'s open rack.
 fn copy_rack(rig: &mut Rig, channel: usize) {
     rig.click_id(rack_id(channel).with("rack menu button"));
@@ -1042,7 +1233,8 @@ fn copy_rack_then_paste_adds_the_whole_rack_to_another_channel_with_no_undo_step
         assert_eq!(*pasted, copy);
     }
     assert_eq!(rig.app.flash, None);
-    assert_eq!(rig.take(), ["ReplaceSong adopting no-resync"]);
+    // A note effect came: its channel's notes are released (#140).
+    assert_eq!(rig.take(), ["ReplaceSong adopting no-resync silencing 2"]);
     // No undo step: the rack is not covered by undo.
     assert_eq!(rig.app.history.steps(), steps);
 }
@@ -1113,7 +1305,8 @@ fn clear_rack_keeps_the_instrument_rebuilds_the_song_with_no_undo_step() {
     };
     clear_rack(&mut rig);
     assert_eq!(types(&rig, 1), [0]);
-    assert_eq!(rig.take(), ["ReplaceSong adopting no-resync"]);
+    // The Arpeggiator went: its channel's notes are released (#140).
+    assert_eq!(rig.take(), ["ReplaceSong adopting no-resync silencing 1"]);
     // The rack is not covered by undo: the song is marked changed, with no undo step.
     assert!(rig.app.files.modified());
     assert_eq!(rig.app.history.steps(), steps);
@@ -1373,7 +1566,8 @@ fn load_rack_preset_replaces_the_racks_modules_staying_open_with_no_undo_step() 
         (instance_id(&rig, 2, 0), instance_id(&rig, 2, 1)),
         (last - 1, last)
     );
-    assert_eq!(rig.take(), ["ReplaceSong adopting no-resync"]);
+    // A note effect came: its channel's notes are released (#140).
+    assert_eq!(rig.take(), ["ReplaceSong adopting no-resync silencing 2"]);
     // No undo step (the `Delete` before it made none either).
     assert_eq!(rig.app.history.steps(), steps);
 }
@@ -1487,7 +1681,7 @@ fn the_add_channel_rack_picks_a_rack_preset_for_a_new_selected_channel() {
         rig.overlays(),
         [picker(0, PresetTarget::NewChannel(Some(1)))]
     );
-    picker_row(&mut rig, 0);
+    // In `My Files`, where the last pick left it (issue #131).
     picker_row(&mut rig, 0);
     assert_eq!(rig.app.song.channels[1].kind, ChannelKind::Rack);
     assert_eq!(types(&rig, 1), [51, 6]);
@@ -1508,6 +1702,8 @@ fn an_instrument_preset_renames_a_channel_never_renamed_and_leaves_a_renamed_one
     let id = instance_id(&rig, 1, 0);
     let pick = |rig: &mut Rig, rows: &[usize]| {
         rig.click_id(preset_button(1, id));
+        // From the root, wherever it was left (issue #131).
+        picker_root(rig);
         for &row in rows {
             picker_row(rig, row);
         }
@@ -1541,6 +1737,7 @@ fn an_instrument_preset_renames_a_channel_never_renamed_and_leaves_a_renamed_one
     rig.slide_rack();
     let id = instance_id(&rig, 3, 0);
     rig.click_id(preset_button(3, id));
+    picker_root(&mut rig);
     picker_row(&mut rig, 1);
     let ch = &rig.app.song.channels[3];
     assert_eq!((&*ch.name, &*ch.file.preset_name), ("MiniSynth 2", ""));
@@ -1624,9 +1821,11 @@ fn default_never_gives_a_channel_another_channels_name() {
     picker_row(&mut rig, 0);
     picker_row(&mut rig, 0);
     assert_eq!(rig.app.song.channels[2].name, "Bass");
-    // `Default`: its base name, "MiniSynth 2", is channel 3's, so the name stays.
+    // `Default`: its base name, "MiniSynth 2", is channel 3's, so the name stays. It opens in `My Files`, where it was
+    // left (issue #131).
     close_picker(&mut rig);
     rig.click_id(preset_button(2, id));
+    picker_root(&mut rig);
     picker_row(&mut rig, 1);
     let names: Vec<_> = (rig.app.song.channels.iter())
         .map(|c| c.name.as_str())
@@ -1651,12 +1850,11 @@ fn with_rack_channel(types: &[u16]) -> Rig {
     rig
 }
 
-/// The browser's rows without a search: `Paste` 0, `Rack Preset` 1, `Instrument` 2, SYNTH 3, then 3x Osc 4, Lemon Trio
-/// 5, Citrus 6, DW Sampler 7, Lemon Sampler 8, GMSynth 9, Lemon Drum Sampler 10, MiniSynth 11, Slicer 12, Lemon Slicer
-/// 13, SoundFont Player 14, SuperSaw 15, Transistor Bass 16.
+/// The browser's rows without a search: `Paste` 0, `Rack Preset` 1, `Instrument` 2, SYNTH 3, then 3x Osc 4, DW Sampler
+/// 5, GMSynth 6, MiniSynth 7, Slicer 8, SoundFont Player 9, SuperSaw 10, Transistor Bass 11.
 const THREE_X_OSC: usize = 4;
-const DW_SAMPLER: usize = 7;
-const GM_SYNTH: usize = 9;
+const DW_SAMPLER: usize = 5;
+const GM_SYNTH: usize = 6;
 const INSERT_BELOW: (usize, usize) = (1, 2);
 
 #[test]
@@ -1909,6 +2107,27 @@ fn dw_pair(a: f32, r: f32) -> Vec<u8> {
     [a.to_le_bytes(), r.to_le_bytes()].concat()
 }
 
+/// Opens the DW Sampler's picker on [`DW`] at `My Presets` › `DW Sampler`, where these tests keep its files. With no
+/// `My Samples` it opens in `My Files`, the whole user folder (issue #109), whose first folder is `My Presets`.
+pub(super) fn open_dw_presets(rig: &mut Rig) {
+    rig.click_id(preset_button(DW, instance_id(rig, DW, 0)));
+    picker_row(rig, 0);
+    picker_row(rig, 0);
+}
+
+/// Backs the open picker up to its root, where a DW Sampler's does not open (issue #109).
+pub(super) fn picker_root(rig: &mut Rig) {
+    let back = Id::new(PICKER).with("back");
+    for _ in 0..8 {
+        rig.frame(vec![]);
+        if rig.ctx.read_response(back).is_none() {
+            return;
+        }
+        rig.click_id(back);
+    }
+    panic!("the picker never reached its root");
+}
+
 /// Frames until the pickers' worker is done and its pick applied (the picker stays open).
 pub(super) fn worker_done(rig: &mut Rig) {
     // Joined, not timed: a loaded machine only makes the worker slower.
@@ -1937,8 +2156,7 @@ fn a_picked_dwp_loads_off_the_ui_thread_and_sets_only_attack_and_release() {
     let before = dw_module(&rig);
     let id = before.instance_id;
     let steps = rig.app.history.steps();
-    rig.click_id(preset_button(DW, id));
-    picker_row(&mut rig, 0);
+    open_dw_presets(&mut rig);
     // The program picker lists the `.dwp` beside the module presets.
     picker_row(&mut rig, 0);
     // The worker's result is applied on a later frame, on the UI thread.
@@ -1956,9 +2174,11 @@ fn a_picked_dwp_loads_off_the_ui_thread_and_sets_only_attack_and_release() {
         assert!(i == 1 || i == 2 || now == was, "param {i}");
     }
     let path = b"@L@\0My Presets/DW Sampler/Keys.dwp";
+    // The floats, then the root an audio file would play at (Honeydew change, #102).
+    let tail = [dw_pair(0.25, 0.6), vec![60]].concat();
     let blob = [
         &b"10WD"[..],
-        &dw_path_chunk(path, &dw_pair(0.25, 0.6)),
+        &dw_path_chunk(path, &tail),
         &dw_chunk(b"MIDI", &[2, 0]),
     ]
     .concat();
@@ -1985,10 +2205,8 @@ fn a_dw_preset_the_program_loader_rejects_loads_its_prms_then_its_path() {
     let bytes = crate::flm::write_preset(&preset).unwrap();
     let files = &mut rig.app.files;
     files.keep_user_file(Path::new("My Presets/DW Sampler/Piano.flmpst"), bytes);
-    let id = instance_id(&rig, DW, 0);
     let pick = |rig: &mut Rig, row: usize| {
-        rig.click_id(preset_button(DW, id));
-        picker_row(rig, 0);
+        open_dw_presets(rig);
         picker_row(rig, row);
         worker_done(rig);
         close_picker(rig);
@@ -2027,8 +2245,7 @@ fn a_file_no_dw_loader_takes_clears_its_zones_and_shows_the_load_error() {
     let files = &mut rig.app.files;
     files.keep_user_file(Path::new("My Presets/DW Sampler/Broken.flmpst"), broken);
     let before = dw_module(&rig);
-    rig.click_id(preset_button(DW, before.instance_id));
-    picker_row(&mut rig, 0);
+    open_dw_presets(&mut rig);
     picker_row(&mut rig, 0);
     worker_done(&mut rig);
     let lines = message(&rig).expect("a message");
@@ -2050,8 +2267,7 @@ pub(super) fn pick_keys(rig: &mut Rig) {
     rig.app
         .files
         .keep_user_file(Path::new("My Presets/DW Sampler/Keys.dwp"), program);
-    rig.click_id(preset_button(DW, instance_id(rig, DW, 0)));
-    picker_row(rig, 0);
+    open_dw_presets(rig);
     picker_row(rig, 0);
 }
 
@@ -2190,7 +2406,9 @@ fn a_failed_streams_meters_reach_no_panel() {
     rig.rec.0.borrow_mut().meters = vec![meter.clone()];
     rig.frame(vec![]);
     assert_eq!(rig.app.slots.rack.meters(), Some(&[meter][..]));
+    // Failed, and its reopen too (the device is gone).
     rig.rec.0.borrow_mut().failed = true;
+    rig.rec.0.borrow_mut().no_device = true;
     rig.frame(vec![]);
     assert_eq!(rig.app.slots.rack.meters(), None);
 }
@@ -2324,8 +2542,7 @@ fn a_picked_programs_samples_decode_on_the_worker_so_the_next_build_reads_nothin
     let hold = crate::ui::views::preset_picker::WORKER_HOLD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    rig.click_id(preset_button(DW, instance_id(&rig, DW, 0)));
-    picker_row(&mut rig, 0);
+    open_dw_presets(&mut rig);
     picker_row(&mut rig, 0);
     rig.frame(vec![]);
     assert!(
@@ -2344,8 +2561,7 @@ fn a_zone_the_worker_found_missing_is_listed_and_not_read_again_at_the_build() {
     let (user, keys, c4) = keys_on_disk(&mut rig, "missing", "My Presets/DW Sampler");
     // The program is there, its zone file is not.
     std::fs::remove_file(user.0.join("My Presets/DW Sampler/Keys/C4.wav")).unwrap();
-    rig.click_id(preset_button(DW, instance_id(&rig, DW, 0)));
-    picker_row(&mut rig, 0);
+    open_dw_presets(&mut rig);
     picker_row(&mut rig, 0);
     worker_done(&mut rig);
     assert_eq!(dw_module(&rig).params[1], 0.25);
@@ -2354,14 +2570,13 @@ fn a_zone_the_worker_found_missing_is_listed_and_not_read_again_at_the_build() {
     let samples = &mut rig.app.audio.samples;
     assert!(samples.program(&keys).is_some());
     assert_eq!(samples.missing().collect::<Vec<_>>(), [&c4]);
-    // The build reads only the grand the now silent sampler plays instead.
+    // The build reads nothing for the sampler: its zone is missing and no stand-in plays in its place.
     let reads = std::cell::RefCell::new(Vec::new());
     samples.load(&rig.app.song, &|path| {
         reads.borrow_mut().push(path.clone());
         None
     });
-    let stand_in = crate::audio_engine::samples::stand_in();
-    assert_eq!(reads.into_inner(), [stand_in], "the build read a file");
+    assert_eq!(reads.into_inner(), [], "the build read a file");
     assert_eq!(samples.missing().collect::<Vec<_>>(), [&c4]);
 }
 
@@ -2383,8 +2598,7 @@ fn a_picked_dw_presets_program_samples_decode_on_the_worker_too() {
         .join("My Presets/DW Sampler");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("Piano.flmpst"), bytes).unwrap();
-    rig.click_id(preset_button(DW, instance_id(&rig, DW, 0)));
-    picker_row(&mut rig, 0);
+    open_dw_presets(&mut rig);
     picker_row(&mut rig, 0);
     worker_done(&mut rig);
     assert_eq!(dw_module(&rig).file.preset_name, "Piano");
@@ -2795,6 +3009,8 @@ fn open_chord_sets(rig: &mut Rig) {
     let target = PresetTarget::ChordSet;
     rig.app.navigate(Nav::Open(picker(1, target)));
     assert_eq!(rig.overlays(), [picker(1, target)]);
+    // It opens where it was left (issue #131): these tests start at its root.
+    picker_root(rig);
 }
 
 #[test]
@@ -2919,9 +3135,19 @@ fn the_web_module_pickers_that_list_audio_import_into_the_modules_user_folder() 
         rig.app.add_channel(ChannelKind::Synth(kind), 0);
         let module = &rig.app.song.channels[2].rack.modules[0];
         let (id, type_id) = (module.instance_id, module.type_id);
+        // The DW Sampler's opens in `My Samples` and imports there (issue #109); the others' `My Files` is their
+        // presets folder.
+        let samples = Path::new(SAMPLES_FOLDER);
+        rig.app
+            .files
+            .keep_user_file(&samples.join("Kick.wav"), b"RIFF".to_vec());
         rig.app
             .navigate(Nav::Open(picker(2, PresetTarget::Module(id))));
-        picker_row(&mut rig, 0);
+        let dw = kind == SynthKind::DwSampler;
+        match dw {
+            true => (0..3).for_each(|_| rig.frame(vec![])),
+            false => picker_row(&mut rig, 0),
+        }
         rig.frame(vec![]);
         assert_eq!(rig.color_of("Import").is_some(), import, "{kind:?}");
         if !import {
@@ -2930,12 +3156,27 @@ fn the_web_module_pickers_that_list_audio_import_into_the_modules_user_folder() 
         assert!(rig.color_of("Loop").is_none(), "{kind:?}");
         rig.click_id(Id::new(PICKER).with("import"));
         rig.frame(vec![]);
-        let dir = rig.app.files.presets_dir(type_id).unwrap();
+        let dir = match dw {
+            true => rig.app.files.user_dir().unwrap().join(SAMPLES_FOLDER),
+            false => rig.app.files.presets_dir(type_id).unwrap(),
+        };
         let kept = rig.app.files.read_user_file(&dir.join("Loop.wav"));
         assert_eq!(kept.unwrap(), b"RIFF picked", "{kind:?}");
         assert_eq!(rig.overlays(), [picker(2, PresetTarget::Module(id))]);
         rig.frame(vec![]);
         assert!(rig.color_of("Loop").is_some(), "{kind:?} lists it");
+        // The DW Sampler's takes its programs too (issue #176), kept and listed beside the audio.
+        if dw {
+            let program = std::path::PathBuf::from("Lead.dwp");
+            let mut picked = mem.0.borrow_mut();
+            picked.files.insert(program.clone(), b"DwPr".to_vec());
+            picked.pick = Some(program);
+            drop(picked);
+            rig.click_id(Id::new(PICKER).with("import"));
+            rig.frame(vec![]);
+            rig.frame(vec![]);
+            assert!(rig.color_of("Lead").is_some(), "lists the program");
+        }
     }
     // The desktop's DW Sampler picker has none.
     let mut rig = Rig::with_synth();
@@ -2945,8 +3186,9 @@ fn the_web_module_pickers_that_list_audio_import_into_the_modules_user_folder() 
     let id = rig.app.song.channels[2].rack.modules[0].instance_id;
     rig.app
         .navigate(Nav::Open(picker(2, PresetTarget::Module(id))));
-    picker_row(&mut rig, 0);
-    rig.frame(vec![]);
+    for _ in 0..4 {
+        rig.frame(vec![]);
+    }
     assert!(rig.color_of("Search").is_some() && rig.color_of("Import").is_none());
 }
 
@@ -2984,6 +3226,8 @@ fn our_banks_list_at_each_synths_picker_root_and_a_pick_makes_no_undo_step() {
     use crate::content::{ROOT, factory};
     use crate::ui::main_menu::SongLibrary;
     let mut rig = Rig::with_synth();
+    // The keys under an instrument's picker (#98) take 2 U: a taller window lists Transistor Bass's 10 root rows whole.
+    rig.screen.y = 700.0;
     // About our factory's content, which the rig leaves out.
     rig.app.files.factory = crate::content::factory();
     rig.app

@@ -3,6 +3,7 @@ package dev.daijro.honeydew;
 import android.Manifest;
 import android.app.AlertDialog;
 import android.app.NativeActivity;
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -12,12 +13,17 @@ import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.InputType;
 import android.view.View;
 import android.view.Window;
@@ -32,6 +38,11 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.ConnectException;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.UnknownHostException;
+import java.util.ArrayList;
 
 public final class HoneydewActivity extends NativeActivity {
     static { System.loadLibrary("honeydew"); }
@@ -47,12 +58,18 @@ public final class HoneydewActivity extends NativeActivity {
     private static native void onMic(boolean granted);
     private static native void onHeadphones(boolean on);
     private static native void onInterrupted();
+    private static native void onLeaving();
+    private static native void onBack();
+    private static native void onLibraryFolderPicked(String path, String error);
 
     private static final int OPEN_DOCUMENT = 1;
     private static final int OPEN_FOLDER = 2;
     private static final int RECORD_AUDIO = 3;
+    private static final int LIBRARY_FOLDER = 4;
+    private static final int READ_STORAGE = 5;
     private long openLimit;
     private AudioFocusRequest focus;
+    private volatile boolean quitting;
 
     // Headphones among the outputs go to Rust whenever a device comes or goes (and once at registration): monitoring
     // plays the microphone only in headphones, never through the speaker it would feed back from.
@@ -75,6 +92,13 @@ public final class HoneydewActivity extends NativeActivity {
         super.onCreate(state);
         hideSystemBars();
         getSystemService(AudioManager.class).registerAudioDeviceCallback(outputs, null);
+        // Back goes to the app (Android 13 and up; older ones send it as a key): it closes the topmost message, popup
+        // or panel, and with none open it asks "Exit Honeydew?" (#147; see quit). Without it Android 16 left the app
+        // with a message open.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, HoneydewActivity::onBack);
+        }
     }
 
     // Wired, USB or Bluetooth headphones. A Bluetooth headset's own mic needs a call link (SCO), so recording keeps
@@ -91,6 +115,33 @@ public final class HoneydewActivity extends NativeActivity {
             }
         }
         return false;
+    }
+
+    // The inputs the Audio input setting lists, as "id\0label\0" pairs: the phone's mics, a wired headset's and USB
+    // audio. A Bluetooth headset's mic is left out: it records only over a call link (SCO).
+    public String inputs() {
+        StringBuilder list = new StringBuilder();
+        for (AudioDeviceInfo device : getSystemService(AudioManager.class).getDevices(AudioManager.GET_DEVICES_INPUTS)) {
+            String label;
+            switch (device.getType()) {
+                case AudioDeviceInfo.TYPE_BUILTIN_MIC:
+                    String at = device.getAddress();
+                    label = at.isEmpty() || at.equals("bottom") ? "Built-in mic" : "Built-in mic (" + at + ")";
+                    break;
+                case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+                    label = "Headset mic";
+                    break;
+                case AudioDeviceInfo.TYPE_USB_DEVICE:
+                case AudioDeviceInfo.TYPE_USB_HEADSET:
+                case AudioDeviceInfo.TYPE_USB_ACCESSORY:
+                    label = "USB: " + device.getProductName();
+                    break;
+                default:
+                    continue;
+            }
+            list.append(device.getId()).append('\0').append(label).append('\0');
+        }
+        return list.toString();
     }
 
     // The microphone, the first time recording needs it: true when it is allowed already, else the system's question
@@ -134,9 +185,12 @@ public final class HoneydewActivity extends NativeActivity {
         });
     }
 
-    // Leaving the screen ends a take too: Android gives an app in the background silence for its microphone.
+    // Leaving the screen ends a take too: Android gives an app in the background silence for its microphone. Before
+    // the app thread pauses, it writes the song's unsaved changes (onLeaving waits for that frame).
     @Override
     protected void onPause() {
+        // Once quitting, the app thread has ended and wrote what it keeps: no frame would answer.
+        if (!quitting) onLeaving();
         super.onPause();
         onInterrupted();
     }
@@ -170,6 +224,15 @@ public final class HoneydewActivity extends NativeActivity {
     public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
         onDisplayDpi(getResources().getDisplayMetrics().xdpi);
+    }
+
+    // PR #87: the native side asks for an orientation (Settings' "Screen orientation") from its own thread; the window
+    // turns on the UI thread only, as every other call from that side is posted (see editText and openDocument).
+    public void requestOrientation(final int orientation) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            setRequestedOrientation(orientation);
+        });
     }
 
     // NativeActivity's key events do not carry complete IME composition or pasted text.
@@ -252,6 +315,55 @@ public final class HoneydewActivity extends NativeActivity {
                 onFolderPicked(null, String.valueOf(e.getMessage()));
             }
         });
+    }
+
+    // Library folders (#144, Rust `android::all_files_access`): the app may read the phone's whole storage, with All
+    // files access from Android 11 up, the storage permission before.
+    public boolean allFiles() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return Environment.isExternalStorageManager();
+        return checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    // The system's All files access screen for this app (else its list of apps), or before Android 11 the storage
+    // permission's question. Rust reads the answer again as SETTINGS shows.
+    public void askAllFiles() {
+        runOnUiThread(() -> {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                requestPermissions(new String[] {Manifest.permission.READ_EXTERNAL_STORAGE}, READ_STORAGE);
+                return;
+            }
+            Uri app = Uri.parse("package:" + getPackageName());
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, app));
+            } catch (RuntimeException e) {
+                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            }
+        });
+    }
+
+    // SETTINGS `Add folder` (#144): the system folder picker; the folder's path on the phone goes back to Rust.
+    public void openLibraryFolder() {
+        runOnUiThread(() -> {
+            try {
+                startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), LIBRARY_FOLDER);
+            } catch (RuntimeException e) {
+                onLibraryFolderPicked(null, String.valueOf(e.getMessage()));
+            }
+        });
+    }
+
+    // A picked folder's path on the phone, from its document id in the system's storage provider ("primary:Music" is
+    // the shared storage's Music, "1234-ABCD:Loops" an SD card's Loops); null for another provider's folder.
+    private static String storagePath(Uri tree) {
+        if (!"com.android.externalstorage.documents".equals(tree.getAuthority())) return null;
+        String id = DocumentsContract.getTreeDocumentId(tree);
+        int colon = id.indexOf(':');
+        if (colon < 0) return null;
+        String volume = id.substring(0, colon), rest = id.substring(colon + 1);
+        String root = volume.equals("primary")
+                ? Environment.getExternalStorageDirectory().getPath()
+                : "/storage/" + volume;
+        return rest.isEmpty() ? root : root + "/" + rest;
     }
 
     // The picked folder's files, listed on their own thread (a big folder takes a while), go back to Rust.
@@ -357,8 +469,98 @@ public final class HoneydewActivity extends NativeActivity {
         });
     }
 
+    // Send (#72, Rust `android::share`): `paths`, files in the user folder each ending in '\0', to the system's chooser
+    // as `type`, each by its document in HoneydewDocuments with a read grant only (the clip carries it to the app
+    // picked). Returns why not, or null.
+    public String share(String paths, String type) {
+        ArrayList<Uri> uris = new ArrayList<>();
+        for (String path : paths.split("\0")) {
+            Uri uri = HoneydewDocuments.documentUri(this, path);
+            if (uri == null) return path + ": not in the user folder";
+            uris.add(uri);
+        }
+        Intent send = new Intent(uris.size() == 1 ? Intent.ACTION_SEND : Intent.ACTION_SEND_MULTIPLE)
+                .setType(type)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        if (uris.size() == 1) send.putExtra(Intent.EXTRA_STREAM, uris.get(0));
+        else send.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris);
+        ClipData clip = ClipData.newRawUri(null, uris.get(0));
+        for (int i = 1; i < uris.size(); i++) clip.addItem(new ClipData.Item(uris.get(i)));
+        send.setClipData(clip);
+        runOnUiThread(() -> startActivity(Intent.createChooser(send, null)));
+        return null;
+    }
+
+    // The network the phone is on, for the sound library's download (Rust `update`): 0 none that reaches the internet,
+    // 1 unmetered (Wi-Fi, Ethernet), 2 metered (mobile data, a hotspot).
+    public int network() {
+        ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
+        Network network = connectivity.getActiveNetwork();
+        NetworkCapabilities caps = network == null ? null : connectivity.getNetworkCapabilities(network);
+        if (caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return 0;
+        return connectivity.isActiveNetworkMetered() ? 2 : 1;
+    }
+
+    // A download for Rust (`update::get`), on Rust's worker thread, which it blocks: `url` (HTTPS, redirects followed)
+    // into `path`, going on from the bytes the file holds. Returns why it failed ("offline" without a network), or null.
+    public String download(String url, String path) {
+        File file = new File(path);
+        try {
+            HttpURLConnection http = (HttpURLConnection) new URL(url).openConnection();
+            http.setConnectTimeout(30000);
+            http.setReadTimeout(60000);
+            http.setRequestProperty("User-Agent", "Honeydew");
+            long have = file.length();
+            if (have > 0) http.setRequestProperty("Range", "bytes=" + have + "-");
+            int code = http.getResponseCode();
+            // A file that is whole already.
+            if (code == 416 && have > 0) return null;
+            if (code != 200 && code != 206) return "The server answered " + code + " (" + http.getResponseMessage() + ")";
+            if (!"https".equals(http.getURL().getProtocol())) return "The download left HTTPS";
+            try (InputStream in = http.getInputStream(); OutputStream out = new FileOutputStream(file, code == 206)) {
+                copy(in, out, Long.MAX_VALUE);
+            } finally {
+                http.disconnect();
+            }
+            return null;
+        } catch (UnknownHostException | ConnectException e) {
+            return "offline";
+        } catch (Exception e) {
+            return String.valueOf(e.getMessage());
+        }
+    }
+
+    // The bytes free for the app's files, before the sounds are copied out of the full APK (Rust `update`).
+    public long usableSpace() {
+        return getFilesDir().getUsableSpace();
+    }
+
+    // An update's APK that Rust downloaded into files/update (`update::install`), to the system's installer through
+    // HoneydewUpdate. Until the user allows this app to install apps, Android's setting for it opens instead and this
+    // returns false: Rust then asks to tap Install again.
+    public boolean installApk(String name) {
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            Uri app = Uri.parse("package:" + getPackageName());
+            runOnUiThread(() -> startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, app)));
+            return false;
+        }
+        Intent install = new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(HoneydewUpdate.uri(this, name), HoneydewUpdate.APK)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        runOnUiThread(() -> startActivity(install));
+        return true;
+    }
+
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
+        if (request == LIBRARY_FOLDER) {
+            Uri tree = result == RESULT_OK && data != null ? data.getData() : null;
+            String path = tree == null ? null : storagePath(tree);
+            if (tree == null) onLibraryFolderPicked(null, null);
+            else if (path == null) onLibraryFolderPicked(null, "Pick a folder on the phone's storage or an SD card.");
+            else onLibraryFolderPicked(path, null);
+            return;
+        }
         if (request != OPEN_DOCUMENT && request != OPEN_FOLDER) {
             super.onActivityResult(request, result, data);
             return;
@@ -411,11 +613,31 @@ public final class HoneydewActivity extends NativeActivity {
         return name == null ? "" : name.replace('/', '_').replace('\\', '_').replace('\0', '_');
     }
 
+    // Exit (#147, Rust `android::quit`): the app closed (Back's "Exit Honeydew?", after the song's autosave) or failed to
+    // start, so the activity finishes with its task, and the process ends once it is destroyed: the app thread starts
+    // once per process (winit makes one event loop per process), so a cached process could not start the app again.
+    // The focus the finish takes away ends the app thread's loop; should it not, the process ends 3 s later anyway,
+    // as everything is written.
+    public void quit() {
+        quitting = true;
+        runOnUiThread(this::finishAndRemoveTask);
+        Thread backstop = new Thread(() -> {
+            try {
+                Thread.sleep(3000);
+            } catch (InterruptedException ignored) {
+            }
+            System.exit(0);
+        });
+        backstop.setDaemon(true);
+        backstop.start();
+    }
+
     @Override
     protected void onDestroy() {
         if (editorDialog != null) editorDialog.dismiss();
         getSystemService(AudioManager.class).unregisterAudioDeviceCallback(outputs);
         super.onDestroy();
         onDisplayDpi(0);
+        if (quitting) System.exit(0);
     }
 }

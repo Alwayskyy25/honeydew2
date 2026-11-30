@@ -10,7 +10,7 @@ use crate::history::{self, History, Step};
 use crate::metrics::{FontSize, Metrics};
 use crate::project_files::{ProjectFiles, Replace};
 use crate::recording::input::{InputChoice, InputLink, Mic};
-use crate::recording::recorder::{Recorder, Take, compensates, latency, recording_channels};
+use crate::recording::recorder::{Recorder, Take, latency, recording_channels};
 use crate::recording::routing::{Routing, input_channel};
 use crate::sample_cache::{self, SampleCache};
 use crate::settings::{self, Settings};
@@ -33,7 +33,7 @@ use crate::ui::preview::{self, ClipKey};
 use crate::ui::sample_row::{self, RowAction};
 use crate::ui::split;
 use crate::ui::transport_extras::Load;
-use crate::ui::views::main_menu::{QUIT_TAG, quit_question};
+use crate::ui::views::main_menu::{QUIT_TAG, exit_question, quit_question};
 use crate::ui::views::{self, AppCtx, Nav, Navigation, Overlay, Slots, SongEdit, View};
 use crate::ui::{panel_resize, wheels};
 
@@ -52,6 +52,7 @@ mod panel;
 mod plugins;
 mod tracks;
 mod typed;
+mod versions;
 // A song load on the web waits for its bundled sounds.
 mod bundle_wait;
 // Live editing in a Playground session (web only).
@@ -65,6 +66,9 @@ mod sounds;
 // The iOS self-test (`--selftest`), which the iOS workflow runs in the Simulator.
 #[cfg(target_os = "ios")]
 mod selftest;
+// In-app updates and the sound library's download (#66). Not on iOS, which a sideloading app updates.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+mod updates;
 
 /// How long a flash (`Saved!`) shows.
 const FLASH_SECS: f64 = 1.5;
@@ -94,11 +98,24 @@ fn mic_failed(err: String) -> Vec<String> {
         false => vec![MIC_PERMISSION.into()],
     }
 }
+/// What `Audio input:`'s device that does not open shows: the setting is back to `Default`.
+fn input_gone(name: &str) -> Vec<String> {
+    vec![
+        format!("{name} is not available."),
+        "Audio input is set back to Default.".into(),
+    ]
+}
 /// The tags of that message and of a recording's file error.
 const INPUT_TAG: &str = "audio input";
 const RECORD_TAG: &str = "recording";
+/// How long an output whose reopen failed waits before it tries again by itself, s.
+const REOPEN_RETRY_S: f64 = 1.0;
 /// What a song that loads with audio files missing shows, and its tag.
 const MISSING_AUDIO: &str = "Some audio files were missing";
+/// The loading screen's title while a picked song opens, FL Studio Mobile's words for the same screen.
+const LOADING_SONG: &str = "Loading...";
+/// The tag of the message that the output fell back from the project's sample rate (PR #87).
+const RATE_TAG: &str = "sample_rate_fallback";
 const MISSING_TAG: &str = "missing audio";
 
 /// The piano roll's key column velocity: MIDI 100, normalised /127 as `NoteOn` takes it (song notes keep bytes, a/255).
@@ -169,6 +186,13 @@ pub struct HoneydewApp {
     bar_jump: Option<bool>,
     /// The web page was hidden since the last frame ([`Self::on_hidden`]): the next frame counts as a focus loss.
     hidden: bool,
+    /// A message, popup or panel was open at the end of the last frame: Android's Back closes it ([`Self::back`]).
+    back_closes: bool,
+    /// A popup or other modal was open at the end of the last frame ([`Self::back`]).
+    back_modal: bool,
+    /// Back closes something this frame, over this many overlays, and whether it hands the close to the topmost
+    /// overlay itself ([`Self::back`]).
+    back_escape: Option<(usize, bool)>,
     /// Debug view of the whole icon set, toggled with F2.
     #[cfg(debug_assertions)]
     show_icon_sheet: bool,
@@ -232,13 +256,20 @@ pub struct HoneydewApp {
     latency: Option<u32>,
     /// This frame's egui time, and the last user action's: see [`Self::count_time`].
     now: f64,
+    /// When a failed output may next try to reopen by itself, egui time ([`REOPEN_RETRY_S`]).
+    reopen_at: f64,
     last_action: Option<f64>,
+    /// The audio commands queued so far ([`AudioLink::sent`]) and the egui time that count last moved.
+    sent_at: (u64, f64),
     /// The audio editor's region op waiting to be saved (`app/audio_edit.rs`).
     audio_edit: Option<audio_edit::Pending>,
     /// The audio export rendering behind the busy screen (`app/export.rs`).
     export: Option<crate::project_files::export::Job>,
     /// `Restore demo songs` behind its loading screen (`app/demo_restore.rs`).
     demo_restore: Option<demo_restore::DemoRestore>,
+    /// A song picked to open, held one frame behind its `Loading...` screen before it replaces the
+    /// current song ([`Self::project_files`]), as FL Studio Mobile opens a project.
+    opening: Option<Song>,
     /// `Burn Notes to Track` behind its loading screen: the channel's id, and whether the screen has had its frame
     /// (`app/tracks.rs`).
     burn: Option<(i32, bool)>,
@@ -246,6 +277,8 @@ pub struct HoneydewApp {
     midi: midi::Midi,
     /// The song just loaded has audio files missing: [`MISSING_AUDIO`] shows once no other message does.
     missing_audio: bool,
+    /// The (project, output) sample rates the fallback message last showed for ([`Self::warn_sample_rate`]).
+    warned_rate: Option<(u32, u32)>,
     /// The web: the bundled sounds the song just loaded waits for (`app/bundle_wait.rs`).
     song_download: Option<crate::content::web::Ticket>,
     /// The MOD wheel's value (channel param 8, MIDI CC 1) per channel id: the song keeps no value for it (`RPRM` holds
@@ -294,6 +327,9 @@ impl Default for HoneydewApp {
             tap_off: None,
             bar_jump: None,
             hidden: false,
+            back_closes: false,
+            back_modal: false,
+            back_escape: None,
             #[cfg(debug_assertions)]
             show_icon_sheet: false,
             files: ProjectFiles::default(),
@@ -329,13 +365,17 @@ impl Default for HoneydewApp {
             calibration: None,
             latency: None,
             now: 0.0,
+            reopen_at: 0.0,
             last_action: None,
+            sent_at: (0, 0.0),
             audio_edit: None,
             export: None,
             demo_restore: None,
+            opening: None,
             burn: None,
             midi: Default::default(),
             missing_audio: false,
+            warned_rate: None,
             song_download: None,
             mod_wheel: Default::default(),
             chord_on: Vec::new(),
@@ -378,6 +418,9 @@ impl HoneydewApp {
         // Samples past the memory limit stream from the user and content folders (not in tests' rigs).
         let disk = sample_cache::disk_locator(&app.files);
         app.audio.samples.set_disk(disk);
+        // The library folders (Honeydew change, #144), before the last song reads its samples.
+        let (user, added) = (app.files.user_dir(), &app.settings.library_folders);
+        crate::ui::main_menu::library::set_library_folders(user, added);
         #[cfg(target_os = "android")]
         crate::android::request_orientation(app.settings.android_orientation());
         app.midi.link = crate::midi::device::MidiLink::platform(cc.egui_ctx.clone());
@@ -396,6 +439,8 @@ impl HoneydewApp {
         app.whats_new_at_start(fresh);
         #[cfg(all(not(target_arch = "wasm32"), not(mobile)))]
         app.sounds_at_start();
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        app.updates_at_start();
         // Once per start, before the purge (whose end every move waits for): a folder of the songs folder named as a row
         // beside it (`My Songs/Demo Songs`) gets a free numbered name, so that it is listed, not hidden.
         if let Err(err) = crate::ui::main_menu::rename_shadowed_folders(&mut *app.files.library) {
@@ -419,7 +464,7 @@ impl HoneydewApp {
             settings.mcp_token = token;
         }
         let mut app = Self {
-            theme: theme_by_id(settings.theme),
+            theme: settings.theme(),
             routing: storage.as_deref().map(Routing::load).unwrap_or_default(),
             settings_saved: settings.clone(),
             settings,
@@ -428,6 +473,7 @@ impl HoneydewApp {
         };
         app.audio.set_multi_core(app.settings.multi_core);
         sample_cache::set_memory_limit(app.settings.sample_memory_limit);
+        app.history.limit = history::set_size_limit(app.settings.version_size_limit);
         // The song the app starts with is created now (MET`created`).
         if let Some(song) = app.files.replace(Replace::New) {
             app.history = History::new(&song);
@@ -463,12 +509,18 @@ impl HoneydewApp {
     }
 
     /// Reopening the last song (#58): the song file open at the last exit ([`Settings::last_song`]) opens again, as its SONGS
-    /// row would; without one, or when it is gone, the new song stays. `interruptedWhenLoadingSong` is stored set while
-    /// it opens: a start that ends there (a song that brings the app down) leaves it set, and the next opens no song.
+    /// row would; without one, or when it is gone, the new song stays. When the app left the song with unsaved changes,
+    /// the recent state comes back instead, those changes still unsaved (#72, [`ProjectFiles::restore_recent`]).
+    /// `interruptedWhenLoadingSong` is stored set while it opens: a start that ends there (a song that brings the app
+    /// down) leaves it set, and the next opens no song.
     fn restore_last_song(&mut self, ctx: &egui::Context) {
         let path = std::path::PathBuf::from(&self.settings.last_song);
         let interrupted = std::mem::take(&mut self.settings.interrupted_loading);
-        if interrupted || path.as_os_str().is_empty() || !self.files.library.exists(&path) {
+        let unsaved = self.files.unsaved_recent();
+        if interrupted
+            || unsaved.is_none()
+                && (path.as_os_str().is_empty() || !self.files.library.exists(&path))
+        {
             return;
         }
         self.settings.interrupted_loading = true;
@@ -478,7 +530,11 @@ impl HoneydewApp {
         }
         // As stored: the first frame's end stores the flag cleared.
         self.settings_saved = self.settings.clone();
-        if let Some(song) = self.files.replace(Replace::Open(path)) {
+        let song = match unsaved {
+            Some(state) => self.files.restore_recent(&state),
+            None => self.files.replace(Replace::Open(path)),
+        };
+        if let Some(song) = song {
             self.song = song;
             self.song_replaced(ctx);
         }
@@ -490,8 +546,9 @@ impl HoneydewApp {
     /// drag writes the file once, at its end.
     fn keep_settings(&mut self, ctx: &egui::Context) {
         if self.settings != self.settings_saved {
-            if self.theme.id != self.settings.theme {
-                self.theme = theme_by_id(self.settings.theme);
+            let theme = self.settings.theme();
+            if self.theme != theme {
+                self.theme = theme;
             }
             // The click level, heard at once (the engine keeps one level for REC's clicks and the flag's).
             let level = self.settings.metronome_level;
@@ -517,6 +574,7 @@ impl HoneydewApp {
             }
             // The next loads plan with it.
             sample_cache::set_memory_limit(self.settings.sample_memory_limit);
+            self.history.limit = history::set_size_limit(self.settings.version_size_limit);
             #[cfg(target_os = "android")]
             if self.settings.screen_orientation != self.settings_saved.screen_orientation {
                 crate::android::request_orientation(self.settings.android_orientation());
@@ -635,6 +693,11 @@ impl HoneydewApp {
                 // A tempo drag: the engine takes the tempo live.
                 self.audio.set_tempo(self.song.tempo_bpm);
             }
+            SongEdit::Audition => {
+                self.files.song_changed();
+                self.history.edited(&self.song, false);
+                self.rebuild_as(tick, Handover::Edit);
+            }
             SongEdit::RackState | SongEdit::RackRebuild | SongEdit::Untracked => {
                 // It closed an open gesture into a step: a saved undo step.
                 if self.history.rack_state(&self.song) {
@@ -657,6 +720,7 @@ impl HoneydewApp {
                 self.record();
                 self.rebuild_as(tick, Handover::Undo);
             }
+            SongEdit::Restored => self.restore_version(tick),
             SongEdit::Replaced => {
                 // A new song counts from its own first action, and no slider drag of the old one goes on.
                 (self.last_action, self.row_drag) = (None, false);
@@ -683,8 +747,9 @@ impl HoneydewApp {
                 let editor = &self.slots.drum_editor;
                 let folds = (editor.step.fold, editor.grid.fold);
                 // The performance monitor is the app's, not the song's: a song load changes nothing of it (visibility,
-                // idle, history).
-                let performance = std::mem::take(&mut self.slots.performance);
+                // idle, history) but its counters, which start from zero for the new song (#124).
+                let mut performance = std::mem::take(&mut self.slots.performance);
+                performance.clear_counters();
                 // So is the chord editor's open state, which KEYB does not keep (a load does not close it).
                 let chord_editor = self.slots.keyboard_settings.editor;
                 self.slots = Slots {
@@ -741,8 +806,12 @@ impl HoneydewApp {
         if live::undo(matches!(step, Step::Redo)) {
             return;
         }
-        // What the step keeps.
+        // What the step keeps. Across a version restored, the whole song, the plugins' states too.
         self.params_moved = false;
+        let whole = self.history.crosses(step);
+        if whole {
+            crate::plugins::store_states(&mut self.song);
+        }
         self.history.sync(&self.song);
         let restored = match step {
             Step::Undo => self.history.undo(),
@@ -771,6 +840,9 @@ impl HoneydewApp {
         self.main_screen.forget_keys_views(gone);
         // The selected channel may be gone.
         self.selected_channel = self.selected_channel.min(self.song.channels.len() - 1);
+        if whole {
+            crate::plugins::song_replaced();
+        }
         self.rebuild_as(tick, Handover::Undo);
     }
 
@@ -857,15 +929,15 @@ impl HoneydewApp {
 
     /// Before the frame and after its navigation: a view other than the one last recorded ends what that one left
     /// under way, however the view went (the X, the mixer button or F9, `Select clip`, a nav between frames), for it
-    /// will not see the release: a piano roll's new note within its gate, its key column's key (its press stale for every
-    /// roll) and its drag ([`PianoRoll::hide`]: the dragged key stops, and a move or paint that reported edits is a final edit, a lane
+    /// will not see the release: a piano roll's new note within its gate, its key column's keys and its drag
+    /// ([`PianoRoll::hide`]: the dragged key stops, and a move or paint that reported edits is a final edit, a lane
     /// touch that changed nothing a re-sync, returned for the caller to make); the automation and audio editors' drags end with no edit (their `end_touch`). The drum
     /// editor's end with its popups (`views::drum_editor::after_chrome`). The playlist goes with the mixer: its clip
     /// drag ends where it left the clips, a final edit ([`Clips::end_drag`]). So does a tempo dial drag whose editor
     /// went another way than its own Close (the `showTempo` toggle, [`views::tempo_editor::closed`]).
     ///
     /// [`Clips::end_drag`]: crate::ui::clips::Clips::end_drag
-    fn left_view(&mut self, ctx: &egui::Context) -> Option<SongEdit> {
+    fn left_view(&mut self) -> Option<SongEdit> {
         let tempo = !self.nav.overlays.contains(&Overlay::TempoEditor)
             && views::tempo_editor::closed(&mut self.slots.tempo_editor, self.song.tempo_bpm);
         let mut edit = tempo.then_some(SongEdit::Final);
@@ -876,11 +948,9 @@ impl HoneydewApp {
         let slots = &mut self.slots;
         match drawn {
             View::PianoRoll(channel) => {
-                // The key column's press is stale, so no roll shown under it (this one again
-                // or another channel's) plays it until it lifts and presses again.
-                crate::ui::let_go_press(ctx, crate::ui::piano_roll::keys_id());
                 let roll = slots.piano_roll.rolls.get_mut(&channel);
-                for action in roll.map(PianoRoll::hide).into_iter().flatten() {
+                let hidden = roll.map(|r| PianoRoll::hide(r, &mut self.song));
+                for action in hidden.into_iter().flatten() {
                     match action {
                         PianoRollAction::Note {
                             key,
@@ -1002,6 +1072,13 @@ impl HoneydewApp {
     /// newer-version answer, finished file requests, and the overlays they ask for. An opened song replaces the
     /// current one.
     fn project_files(&mut self, ctx: &egui::Context) {
+        // A song picked last frame opens now: its `Loading...` screen has had its frame, and the
+        // load closes the screen once the song is in ([`Self::song_loaded`]), as FL Studio Mobile's
+        // loading screen closes once the project is ready.
+        if let Some(song) = self.opening.take() {
+            self.song = song;
+            self.song_replaced(ctx);
+        }
         let busy = self.nav.overlays.iter().any(|o| {
             matches!(
                 o,
@@ -1020,11 +1097,25 @@ impl HoneydewApp {
         self.files.songs_folder = self.slots.main_menu.songs_folder().map(Into::into);
         // The first-import notice's `Import`, kept in the settings.
         self.files.import_accepted |= self.settings.import_notice_accepted;
-        if let Some(song) = self.files.update(ctx, &mut self.song, !busy, answer) {
-            self.song = song;
-            self.song_replaced(ctx);
+        let opened = self.files.update(ctx, &mut self.song, !busy, answer);
+        let stashed = opened.is_some();
+        if let Some(song) = opened {
+            // Behind the loading screen first: the song replaces the current one next frame, once
+            // the screen has shown, as FL Studio Mobile opens a project behind its `Loading...`.
+            self.opening = Some(song);
+            self.navigate(Nav::Open(Overlay::Busy {
+                title: LOADING_SONG.into(),
+            }));
+            ctx.request_repaint();
         }
         self.settings.import_notice_accepted = self.files.import_accepted;
+        // The render message's `Open My Tracks` (#72): SONGS on the render.
+        if let Some(render) = self.files.take_open_tracks() {
+            self.slots
+                .main_menu
+                .show_render(&render, &*self.files.library);
+            self.navigate(Nav::Open(Overlay::MainMenu(views::MenuTab::Songs)));
+        }
         // A card (and an instrument's channel) named after the preset just saved from it: rack state, with no undo step
         // and nothing for the audio (the rack is not covered by undo), and a song change.
         // `Locate samples…` loaded samples into the song: an edit, and its audio is built again.
@@ -1038,8 +1129,14 @@ impl HoneydewApp {
             self.song_edited(SongEdit::RackState, 0);
             ctx.request_repaint();
         }
-        while let Some(overlay) = self.files.take_overlay() {
-            self.navigate(Nav::Open(overlay));
+        // A load's own message (its notices) opens with its song: while the song waits behind
+        // the loading screen, the message waits inside `files` too — opening it now would lose
+        // it to the navigation reset the song's arrival makes, and it is taken next frame,
+        // after that reset, instead.
+        if !stashed {
+            while let Some(overlay) = self.files.take_overlay() {
+                self.navigate(Nav::Open(overlay));
+            }
         }
         // After the load's own message (one shows at a time).
         let message = |o: &Overlay| matches!(o, Overlay::Message { .. });
@@ -1054,6 +1151,40 @@ impl HoneydewApp {
         }
     }
 
+    /// PR #87: the output runs at another rate than the project's (the device fell back): a message says so, once for
+    /// each pair of rates and only while no other message or busy screen shows; the rates matching again re-arm it.
+    /// Nothing for a song that follows the output (0) or without one.
+    fn warn_sample_rate(&mut self) {
+        let (wanted, Some(actual)) = (self.song.sample_rate, self.audio.sample_rate()) else {
+            return;
+        };
+        if wanted == 0 || wanted == actual {
+            self.warned_rate = None;
+            return;
+        }
+        let shown = |o: &Overlay| matches!(o, Overlay::Message { .. } | Overlay::Busy { .. });
+        if self.warned_rate == Some((wanted, actual)) || self.nav.overlays.iter().any(shown) {
+            return;
+        }
+        self.warned_rate = Some((wanted, actual));
+        let hz = |r: u32| crate::ui::main_menu::thousands(r.into());
+        self.navigate(Nav::Open(Overlay::Message {
+            tag: RATE_TAG,
+            lines: vec![
+                format!(
+                    "The audio output cannot run at the project's {} Hz.",
+                    hz(wanted)
+                ),
+                format!(
+                    "It plays at {} Hz instead. Renders use the project's rate.",
+                    hz(actual)
+                ),
+            ],
+            confirm: None,
+            extra: None,
+        }));
+    }
+
     /// Quit: the window's close button asks [`quit_question`], holding the close back; `Yes` closes the window. (The
     /// web has no window to close.)
     fn quit(&mut self, ctx: &egui::Context) {
@@ -1062,6 +1193,8 @@ impl HoneydewApp {
             if yes {
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                // The close comes in the next frame: one with no input to wait for (Android, #147).
+                ctx.request_repaint();
             }
         }
         if !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
@@ -1143,6 +1276,7 @@ impl HoneydewApp {
             notes,
             sounding: self.engine_keys.get(channel).copied().unwrap_or(0),
             range,
+            hold: false,
         }
     }
 
@@ -1173,6 +1307,7 @@ impl HoneydewApp {
         }
         let cut = &self.cut;
         (self.note_record.held).retain(|h| !cut.contains(&(h.0, h.1)));
+        (self.note_record.sent_held).retain(|h| !cut.contains(&(h.0, h.1)));
     }
 
     /// The keyboard is a piano: the current channel's first lane is an automation lane, or the chosen kind (the
@@ -1525,9 +1660,9 @@ impl HoneydewApp {
 
     /// The recorder of a recording starting now: the channels it takes ([`recording_channels`]), each from its stored
     /// input ports, else `Input 1`, into the recordings folder, from the engine's tap of the open input; each take
-    /// drops L frames when the setting asks for it ([`compensates`]): this session's calibration, else the engine's
-    /// buffer size ([`latency`]). `None` when nothing records: no input open, no channel to take, or no recordings
-    /// folder (the web, in-memory files). A folder that fails shows the file error.
+    /// drops L frames while `Enable audio recording latency compensation` is ON: this session's calibration, else the
+    /// engine's buffer size ([`latency`]). `None` when nothing records: no input open, no channel to take, or no
+    /// recordings folder (the web, in-memory files). A folder that fails shows the file error.
     fn new_recorder(&mut self) -> Option<Recorder> {
         let ring = self.input.ring()?.clone();
         let tap = (self.audio.input.as_ref())
@@ -1567,7 +1702,7 @@ impl HoneydewApp {
                 return None;
             }
         };
-        let skip = match compensates(self.settings.latency_compensation) {
+        let skip = match self.settings.latency_compensation {
             true => latency(self.latency),
             false => 0,
         };
@@ -1591,13 +1726,14 @@ impl HoneydewApp {
 
     /// The input follows what needs it: open while REC is armed in a song with an Audio Record channel (only
     /// they record), while such a channel monitors, while the rack shows one, or while the calibration runs; closed
-    /// otherwise. It opens on the input channel's device ([`input_channel`]: the default one without a stored input;
-    /// The calibration's is always the default one) at the output's rate. The engines monitor the open ring with each
-    /// channel's stored ports (on Android only with headphones in, [`may_monitor`]), and record it: one channel
-    /// monitoring, the engine is rebuilt when they change, and with REC armed whenever the engine playing was not built
-    /// with it. Android opens it once the user allows the microphone ([`Mic`]). An open that fails, or a denial, is not
-    /// tried again until what needs it changes (REC armed again, another device) or an `Audio Record` channel is added
-    /// ([`Self::input_failed`]); for REC it shows the permission message (natively: the web has no input).
+    /// otherwise. It opens on the input channel's device ([`input_channel`]: `Audio input:`'s without a stored input;
+    /// The calibration's is always that one) at the output's rate; that setting's device gone, back to `Default`
+    /// ([`Self::open_device`]). The engines monitor the open ring with each channel's stored ports (on Android only
+    /// with headphones in, [`may_monitor`]), and record it: one channel monitoring, the engine is rebuilt when they
+    /// change, and with REC armed whenever the engine playing was not built with it. Android opens it once the user
+    /// allows the microphone ([`Mic`]). An open that fails, or a denial, is not tried again until what needs it
+    /// changes (REC armed again, another device) or an `Audio Record` channel is added ([`Self::input_failed`]); for
+    /// REC it shows the permission message (natively: the web has no input).
     ///
     /// [`may_monitor`]: crate::recording::input::may_monitor
     fn open_input(&mut self, tick: u64) {
@@ -1620,11 +1756,14 @@ impl HoneydewApp {
             || monitors
             || rack.and_then(|c| channels.get(c)).is_some_and(records)
             || calibrating;
-        // The calibration listens to the first input device.
+        // A channel's own `INPUT` device, else `Audio input:`'s (the calibration's always). On Android a channel's pick
+        // is its ports only, on the one input the setting picks.
+        let chosen = Some(self.settings.audio_input.clone()).filter(|d| !d.is_empty());
         let device = input_channel(&self.song, rack, self.selected_channel)
-            .filter(|_| !calibrating)
+            .filter(|_| !calibrating && !cfg!(target_os = "android"))
             .and_then(|c| self.routing.get(&self.song, &self.song.channels[c]))
-            .map(|route| route.device.clone());
+            .map(|route| route.device.clone())
+            .or_else(|| chosen.clone());
         let need = wanted.then(|| (device.clone(), armed));
         if need != self.input_need {
             self.input_failed = false;
@@ -1634,15 +1773,18 @@ impl HoneydewApp {
             self.input.close();
         } else if let Some(rate) = self.audio.sample_rate().filter(|_| !self.input_failed) {
             // Android and iOS ask the user for the microphone first; it opens once allowed.
-            let failed = match self.input.mic() {
+            let mic = self.input.mic();
+            let failed = match mic {
                 Mic::Asking => None,
                 Mic::Denied => Some((mic_denied(), MIC_SETTINGS)),
-                Mic::Granted => (self.input.open(device.as_deref(), rate).err())
+                Mic::Granted => (self.open_device(device.as_deref(), chosen.as_deref(), rate))
+                    .err()
                     .map(|err| (mic_failed(err), None)),
             };
             if let Some((lines, choices)) = failed {
                 self.input_failed = true;
-                if armed && !cfg!(target_arch = "wasm32") {
+                // A calibration says where to allow the microphone too (Honeydew change, #129: phones calibrate).
+                if (armed || calibrating && mic == Mic::Denied) && !cfg!(target_arch = "wasm32") {
                     self.navigate(Nav::Open(Overlay::Message {
                         tag: INPUT_TAG,
                         lines,
@@ -1653,6 +1795,10 @@ impl HoneydewApp {
             }
         }
         let ring = self.input.ring().cloned();
+        // Honeydew change (#129): `Input gain` scales the input before monitoring, recording and `Calibrate` hear it.
+        if let Some(ring) = &ring {
+            ring.set_gain(10f32.powf(self.settings.input_gain_db / 20.0));
+        }
         let ports = self.input_ports();
         let built =
             (self.audio.input.as_ref()).map(|i| (Arc::as_ptr(&i.ring), &i.ports, i.monitor));
@@ -1879,6 +2025,19 @@ fn rack_channel_picker(at: Option<usize>) -> Nav {
     Nav::Open(Overlay::PresetPicker { channel: 0, target })
 }
 
+/// #172: a phone redraws the playing song at most 60 times a second (not at every refresh of its 120 or 144 Hz screen),
+/// which leaves its CPU to the audio; input still redraws at once. Elsewhere at every refresh. `begun`: when the frame
+/// began.
+fn repaint_playing(ctx: &egui::Context, begun: os_plugkit::time::Instant, phone: bool) {
+    if !phone {
+        return ctx.request_repaint();
+    }
+    // The next frame is due a 60th of a second after this one began. egui takes its predicted frame time (a 60th) off
+    // a delay, so a delay of a 60th alone would be none.
+    let left = (1.0 / 60.0 - begun.elapsed().as_secs_f32()).max(0.0);
+    ctx.request_repaint_after_secs(left + ctx.input(|i| i.predicted_dt));
+}
+
 /// One-time egui setup: the app font, and no built-in keyboard zoom (the UI scale replaces it).
 fn setup_context(ctx: &egui::Context) {
     fonts::install(ctx);
@@ -1961,6 +2120,10 @@ impl eframe::App for HoneydewApp {
 impl HoneydewApp {
     /// [`eframe::App::on_exit`].
     fn exit(&mut self) {
+        // What the recent state has not taken yet, written before the app goes (#72).
+        self.files.keep_recent(&self.song, f64::INFINITY, true);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.files.join_autosave();
         // The plugins' editors close before their windows go.
         crate::plugins::song_replaced();
         if self.settings_unflushed
@@ -1968,6 +2131,9 @@ impl HoneydewApp {
         {
             storage.flush();
         }
+        // Android's activity goes (#147): its loop waits for a window event, which nothing else would bring.
+        #[cfg(target_os = "android")]
+        crate::android::quit();
     }
 
     /// One frame. `open` starts the audio output for the song; it is called on a click (its press natively,
@@ -1977,12 +2143,16 @@ impl HoneydewApp {
         ctx: &egui::Context,
         open: impl FnOnce(&Song, &SampleCache) -> Option<Box<dyn AudioSink>>,
     ) {
+        // #89: the performance overlay's frame time, from here.
+        let begun = os_plugkit::time::Instant::now();
+        let started = (self.settings.performance_overlay).then_some(begun);
         // Before anything reads the input: the latches see the hide as the focus loss it is.
         let hidden = std::mem::take(&mut self.hidden);
         if hidden {
             ctx.input_mut(|i| i.events.push(egui::Event::WindowFocused(false)));
         }
         self.now = ctx.input(|i| i.time);
+        self.back(ctx);
         // A song new to the app keeps its view zooms per U: a file without the zoom-units flag has them per device
         // pixel, converted at this frame's U, so a save writes the current layout. A replaced song is converted as it
         // comes in (`SongEdit::Replaced`); the one the app starts with on its first frame, where its undo history
@@ -1999,17 +2169,19 @@ impl HoneydewApp {
         // The snapshot first: a stream that failed while egui was idle (no frames) must count as not running for
         // this click. The start is before the screen, so a press that lands on a key is heard natively.
         let mut snapshot = self.audio.poll();
-        // Android drops its streams when headphones come or go: an output that fails while the song plays (a take
-        // records) restarts by itself. iOS keeps them, but a call or Siri stops them: they reopen once it ends, and
-        // when a device comes or goes (`ios::take_reopen`), the transport kept.
+        // iOS keeps its streams, but a call or Siri stops them: they reopen once it ends, and when a device comes or
+        // goes (`ios::take_reopen`), the transport kept.
         #[cfg(target_os = "ios")]
         if crate::ios::take_reopen() {
             self.audio.reopen(&self.song);
             self.input.close();
         }
-        let rerouted = cfg!(mobile)
-            && self.main_screen.playing
-            && snapshot.as_ref().is_some_and(|s| s.stream_failed);
+        // An output that a report ended (a device gone, Android's headphones in or out, a sample-rate change:
+        // `device::stops`) reopens by itself, the transport kept, and its input after it (`open_input`); a reopen that
+        // fails tries again a second later (Honeydew change). The web starts audio only from a gesture.
+        let failed = snapshot.as_ref().is_some_and(|s| s.stream_failed);
+        let retries = failed && !cfg!(target_arch = "wasm32");
+        let rerouted = retries && self.now >= self.reopen_at;
         if !self.audio.running() && (rerouted || ctx.input(|i| audio_gesture(i, START_ON_RELEASE)))
         {
             self.audio
@@ -2026,11 +2198,17 @@ impl HoneydewApp {
             // Before the starting press's key: the new engine starts from each channel's first lane.
             self.sent_lane = None;
             self.live_lane();
+            if failed && !self.audio.running() {
+                self.reopen_at = self.now + REOPEN_RETRY_S;
+            }
+        }
+        if retries && !self.audio.running() {
+            ctx.request_repaint_after_secs((self.reopen_at - self.now).max(0.0) as f32);
         }
         // Last frame's leftovers go before this frame's commands.
         self.audio.flush();
         // What a view gone between frames left under way ends first, ahead of the frame's held live notes.
-        if let Some(edit) = self.left_view(ctx) {
+        if let Some(edit) = self.left_view() {
             self.song_edited(edit, snapshot.as_ref().map_or(0, |s| s.transport_tick));
         }
         // This frame's live notes wait for the transport's Play or Stop below, which goes out first: while REC is armed
@@ -2093,7 +2271,9 @@ impl HoneydewApp {
         self.recent_held &= ctx.input(|i| i.pointer.any_down());
         let mut shown_bpm = self.song.tempo_bpm;
         if let Some(s) = snapshot.as_ref().filter(|_| shows) {
-            let tick = s.transport_tick + self.audio.playhead_lead();
+            let tick = s
+                .transport_tick
+                .saturating_add_signed(self.audio.playhead_lead());
             self.show_automation(tick, &s.modulated);
             // The BPM button shows the tempo the master's tempo automation has set.
             shown_bpm = self.automated_tempo(tick).unwrap_or(shown_bpm);
@@ -2104,6 +2284,7 @@ impl HoneydewApp {
         // Once per frame; screens take it by reference.
         let metrics = Metrics::new(ctx, self.settings.ui_scale);
         crate::ui::anim::set_mode(ctx, self.settings.animations, self.settings.inertia);
+        crate::ui::widgets::set_value_bubble(ctx, self.settings.value_bubble);
         // As the frame starts; the settings tab edits `self.settings` meanwhile.
         let shown = self.settings.clone();
         // The roll's rows tint for the live notes and the engine's keys alike: each channel's, for the roll to take its
@@ -2111,6 +2292,10 @@ impl HoneydewApp {
         let lit: Vec<u128> = (0..self.song.channels.len())
             .map(|c| self.sounding(c) | self.engine_keys.get(c).copied().unwrap_or(0))
             .collect();
+        // The pickers' keys light them as the keyboard panel does, held apart from sounding.
+        let engine = |c: usize| self.engine_keys.get(c).copied().unwrap_or(0);
+        let keys = (0..self.song.channels.len()).map(|c| (self.sounding(c), engine(c)));
+        self.slots.preset_picker.lit = keys.collect();
         let cx = UiCtx {
             theme: &self.theme,
             m: &metrics,
@@ -2273,11 +2458,6 @@ impl HoneydewApp {
                             navs.push(Nav::Collapse);
                         }
                         Some(Some(view)) => {
-                            // Followed to another view, which draws before `left_view`: the key column's press is
-                            // stale there at once.
-                            if view != self.shown {
-                                crate::ui::let_go_press(ui.ctx(), crate::ui::piano_roll::keys_id());
-                            }
                             self.nav.view = view;
                             if let View::PianoRoll(channel) = view {
                                 self.slots.piano_roll.sounding =
@@ -2319,6 +2499,7 @@ impl HoneydewApp {
                                     (view_rect, shown.top()),
                                     screen,
                                     color,
+                                    &mut app.settings.editor_ribbon_shift,
                                     &cx,
                                 ) {
                                     navs.push(Nav::Collapse);
@@ -2332,7 +2513,8 @@ impl HoneydewApp {
                 }
                 // Escape belongs to the topmost popup or overlay: a popup the view shows over the overlays has taken
                 // it (`popup::show`); otherwise it is held back from the overlays below the topmost one.
-                let escape = !self.nav.overlays.is_empty() && views::take_escape(ui);
+                let handed = matches!(self.back_escape, Some((_, true)));
+                let escape = !self.nav.overlays.is_empty() && (views::take_escape(ui) | handed);
                 // After the view, which makes its editor's state: SOLO CLIP shows while the current track has a
                 // current clip, in every view.
                 let current = (self.main_screen.clips).current_clip(&app);
@@ -2357,12 +2539,19 @@ impl HoneydewApp {
                 // The corner buttons go over the rack and under the other overlays.
                 let hue = app.song.channels.get(input.selected).map_or(0.0, |c| c.hue);
                 let ink = crate::theme::channel_color(hue, cx.theme).to_color32();
+                // The rack tab's place, which a drag of it may move (PR #87): out of the settings for the frame, and
+                // back in.
+                let tab_place = std::cell::Cell::new(app.settings.rack_tab_place);
                 let corner = |ui: &mut egui::Ui| {
                     let (selected, screen) = ((input.selected, ink), &mut self.main_screen);
-                    screen.corner_buttons(ui, &cx, selected, &regions, &mut actions);
+                    let place = tab_place.get();
+                    let at =
+                        screen.corner_buttons(ui, &cx, selected, &regions, &mut actions, place);
+                    tab_place.set(at);
                 };
                 let overlay_navs =
                     (self.slots).overlays(&mut self.nav.overlays, ui, &mut app, escape, corner);
+                app.settings.rack_tab_place = tab_place.get();
                 #[cfg(test)]
                 match self.test_edit.take() {
                     Some(SongEdit::Replaced) => app.song_replaced(),
@@ -2370,6 +2559,10 @@ impl HoneydewApp {
                     Some(SongEdit::ChannelParam) => app.channel_param_edited(),
                     Some(edit) => app.song_edited(edit == SongEdit::Final),
                     None => {}
+                }
+                // The transport bar's GENERATE (the piano roll only, PR #87) opens the roll's `Generate` panel.
+                if let (true, View::PianoRoll(channel)) = (actions.generate, self.nav.view) {
+                    (self.slots.piano_roll).open_generate(ui.ctx(), app.song, channel);
                 }
                 navs.extend(actions.nav.take());
                 actions.playhead = app.playhead;
@@ -2573,7 +2766,7 @@ impl HoneydewApp {
             self.navigate(nav);
         }
         // The frame's edit takes in what ending a drag the view took away made.
-        let edit = edit.max(self.left_view(ctx));
+        let edit = edit.max(self.left_view());
         // The sample row: its picker, or an edit of its clip's slot, ongoing while a slider drags.
         match (actions.sample_row, row_clip) {
             (Some(RowAction::Pick), Some(key)) => {
@@ -2581,6 +2774,18 @@ impl HoneydewApp {
             }
             (Some(RowAction::Set { ctl, v, done }), Some(key)) => {
                 if sample_row::apply(&mut self.song, key, ctl, v) || done {
+                    if matches!(ctl, sample_row::Ctl::Speed | sample_row::Ctl::Sync) {
+                        // SYNC's stretch streams in first, so the fit measures it, as a pick's (`sample_picker`).
+                        if ctl == sample_row::Ctl::Sync {
+                            let read = sample_cache::reader(&self.files);
+                            (self.audio.samples).load_live(&self.song, &self.song, &read);
+                        }
+                        let (tempo, bar) = (self.song.tempo_bpm, self.song.time_sig.bar_beats());
+                        let samples = &self.audio.samples;
+                        if let Some(clip) = sample_row::clip_mut(&mut self.song, key) {
+                            crate::audio_engine::fit_audio_clip(clip, samples, tempo, bar);
+                        }
+                    }
                     self.row_drag = !done;
                     let edit = if done {
                         SongEdit::Final
@@ -2653,6 +2858,7 @@ impl HoneydewApp {
             self.set_panel_sizes(sizes, &metrics);
         }
         self.project_files(ctx);
+        self.warn_sample_rate();
         // A save took the params moved: the undo steps take them now, or the next edit would count them as unsaved.
         if self.params_moved && !self.files.modified() {
             self.params_moved = false;
@@ -2664,6 +2870,8 @@ impl HoneydewApp {
         self.demo_restore(ctx);
         #[cfg(all(not(target_arch = "wasm32"), not(mobile)))]
         self.sounds(ctx, &metrics);
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        self.updates();
         self.burn_notes(ctx, tick);
         self.bundle_wait(ctx, tick);
         self.file_drop(ctx, &metrics, tick);
@@ -2683,10 +2891,28 @@ impl HoneydewApp {
             m: &metrics,
         };
         crate::ui::tooltip::show(ctx, &cx);
+        if let Some(started) = started {
+            let work = started.elapsed().as_secs_f64();
+            let (p, at) = (
+                &self.slots.performance,
+                &mut self.settings.performance_overlay_at,
+            );
+            crate::ui::performance::overlay(ctx, &cx, self.now, work, p, at);
+        }
         // The song file the next start opens again.
         let file = self.files.song_file().unwrap_or(std::path::Path::new(""));
         if std::path::Path::new(&self.settings.last_song) != file {
             self.settings.last_song = file.to_string_lossy().into_owned();
+        }
+        // The recent state (#72): once the song's edits settle, and at once when the app leaves the screen.
+        let leaving = ctx.input(|i| {
+            let lost = |e: &egui::Event| matches!(e, egui::Event::WindowFocused(false));
+            i.viewport().close_requested() || i.events.iter().any(lost)
+        });
+        let leaving = crate::project_files::take_leaving(ctx) | leaving;
+        let now = ctx.input(|i| i.time);
+        if let Some(secs) = self.files.keep_recent(&self.song, now, leaving) {
+            ctx.request_repaint_after_secs(secs as f32);
         }
         self.keep_settings(ctx);
         // The playhead follows the audio, and a lit level meter falls to rest at the meters' release, stopped too (#41);
@@ -2700,11 +2926,67 @@ impl HoneydewApp {
                     > 0.0
             })
         };
-        if snapshot.is_some_and(|s| !s.stream_failed && (playing || lit(&s))) {
-            ctx.request_repaint();
+        // Issue #72: at rest, the audio can still move with no input to repaint for while a key sounds or for a while
+        // after a command went to it (a meter lights up to the output's latency later): a frame every 50 ms then.
+        let sent = self.audio.sent();
+        if sent != self.sent_at.0 {
+            self.sent_at = (sent, self.now);
+        }
+        let stirs = |s: &OutputSnapshot| {
+            s.sounding.iter().any(|&keys| keys != 0) || self.now - self.sent_at.1 < 1.0
+        };
+        match snapshot.filter(|s| !s.stream_failed) {
+            Some(s) if playing || lit(&s) => {
+                let phone = cfg!(any(target_os = "android", target_os = "ios"));
+                repaint_playing(ctx, begun, phone)
+            }
+            Some(s) if stirs(&s) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
+            _ => {}
         }
         #[cfg(debug_assertions)]
         self.icon_sheet(ctx, &metrics);
+        // Back's close that the topmost overlay did not take (`ui::hand_close`, read here as `close_pressed`) closes it
+        // all the same (#147: a panel that takes no Escape, as the rack): Back closes what is open before it ever asks
+        // to exit. A loading screen stays.
+        if self.back_escape.take().map(|(depth, _)| depth) == Some(self.nav.overlays.len())
+            && !matches!(self.nav.overlays.last(), None | Some(Overlay::Busy { .. }))
+            && crate::ui::close_pressed(ctx)
+        {
+            self.navigate(Nav::Close);
+        }
+        self.back_modal = crate::ui::modal_open(ctx);
+        self.back_closes = !self.nav.overlays.is_empty() || self.back_modal;
+    }
+
+    /// Android's Back (#72): a key before Android 13, the activity's back callback since
+    /// ([`crate::android::take_back`]; its key event then is no second press). With a message, popup or panel open it is Escape, which closes the topmost;
+    /// an Escape nothing takes closes the topmost overlay at the frame's end. With none open it asks [`exit_question`]
+    /// (Honeydew change, #147: #72 sent the app to the background), whose
+    /// `Exit` quits as the window's close does ([`Self::quit`]). Tests stand in for Android. Before anything reads the
+    /// keys.
+    fn back(&mut self, ctx: &egui::Context) {
+        let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack));
+        #[cfg(target_os = "android")]
+        let back = crate::android::take_back(ctx) || (back && !crate::android::back_callback());
+        // With overlays open and no popup over them, the topmost overlay takes the close itself (`Slots::overlays`): no
+        // view under it takes Back's Escape on the way (a focused editor's Escape only deselects, #147).
+        let hand = !self.nav.overlays.is_empty() && !self.back_modal;
+        if back && self.back_closes {
+            self.back_escape = Some((self.nav.overlays.len(), hand));
+            if hand {
+                return;
+            }
+            let escape = |pressed| egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            ctx.input_mut(|i| i.events.extend([escape(true), escape(false)]));
+        } else if back && cfg!(any(target_os = "android", test)) {
+            self.navigate(exit_question());
+        }
     }
 }
 
@@ -2778,6 +3060,11 @@ mod tests {
     // A start opens the last song again.
     #[cfg(not(target_arch = "wasm32"))]
     mod last_song;
+    // The surface resized between frames (a phone's rotation; PR #87).
+    mod rotation;
+    // SONGS' audio files: preview and `Send to playlist` (#106).
+    #[cfg(not(target_arch = "wasm32"))]
+    mod songs_audio;
 
     impl HoneydewApp {
         /// A Drums channel as the model makes it (the default kit, no picker open), added at the end and selected:
@@ -2816,6 +3103,8 @@ mod tests {
         out: egui::FullOutput,
         /// The next frame brings the window's close request (its close button).
         close_request: bool,
+        /// The screen the frames are laid out on: a rotation resizes it, as the surface is resized on a phone.
+        screen: egui::Vec2,
     }
 
     const U: f32 = 32.0;
@@ -2907,6 +3196,7 @@ mod tests {
                 no_device: false,
                 out: egui::FullOutput::default(),
                 close_request: false,
+                screen: vec2(1170.0, 540.0),
             };
             // Lets egui learn the widget rects before the first press.
             rig.frame(vec![]);
@@ -2974,7 +3264,7 @@ mod tests {
         fn frame(&mut self, events: Vec<egui::Event>) {
             self.time += 0.1;
             let mut input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1170.0, 540.0))),
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.screen)),
                 events,
                 time: Some(self.time),
                 ..Default::default()
@@ -3310,20 +3600,37 @@ mod tests {
         assert_eq!(rig.take(), ["Reopen 2", "Stop"]);
     }
 
+    /// Honeydew change: a stream that a report ended (a device gone, a sample-rate change: `device::stops`) reopens by
+    /// itself on the next frame, with no click, the transport kept.
     #[test]
-    fn a_failed_stream_warns_once_drops_commands_and_reopens_on_the_next_click() {
+    fn a_stream_a_report_ended_reopens_by_itself_on_the_next_frame() {
         let mut rig = Rig::with_synth();
-        // A command the full queue handed back is waiting when the stream fails.
+        rig.click(PLAY);
+        rig.take();
+        rig.rec.0.borrow_mut().failed = true;
+        rig.frame(vec![]);
+        assert_eq!(rig.rec.0.borrow().reopens, 1);
+        assert_eq!(rig.take(), ["Reopen 2", "Play"]);
+        assert!(rig.app.audio.running());
+    }
+
+    #[test]
+    fn a_failed_stream_warns_once_drops_commands_and_reopens_by_itself() {
+        let mut rig = Rig::with_synth();
+        // A command the full queue handed back is waiting when the stream fails; the device is gone for a while.
         rig.rec.0.borrow_mut().room = Some(0);
         rig.app.add_default_drums(0);
         // The new engine, and its current lane right after it.
         assert_eq!(rig.app.audio.pending(), 2);
         let before = warnings();
         rig.rec.0.borrow_mut().failed = true;
+        rig.rec.0.borrow_mut().no_device = true;
         for _ in 0..3 {
             rig.frame(vec![]);
         }
-        assert_eq!(warnings() - before, 1, "one warning, not one per frame");
+        // The failure's warning and its one reopen's, not one per frame.
+        assert_eq!(warnings() - before, 2);
+        assert_eq!(rig.rec.0.borrow().reopens, 1);
         // Nothing waits or queues for the dead stream.
         assert_eq!(rig.app.audio.pending(), 0);
         rig.app.add_default_drums(0);
@@ -3332,12 +3639,14 @@ mod tests {
         rig.rec.0.borrow_mut().room = None;
         rig.frame(vec![]);
         assert_eq!(rig.take(), Vec::<String>::new());
-        assert_eq!(rig.rec.0.borrow().reopens, 0, "reopened without a click");
 
-        // The next click reopens the output with the current song (master and three channels), and the
-        // transport takes the play button's state.
-        rig.click(OUTSIDE);
-        assert_eq!(rig.rec.0.borrow().reopens, 1);
+        // The device back, the next try (a second after the last) reopens the output with the current song (master
+        // and three channels), and the transport takes the play button's state.
+        rig.rec.0.borrow_mut().no_device = false;
+        for _ in 0..9 {
+            rig.frame(vec![]);
+        }
+        assert_eq!(rig.rec.0.borrow().reopens, 2);
         assert_eq!(
             rig.opens, 1,
             "a failed output is reopened, not started again"
@@ -3346,31 +3655,38 @@ mod tests {
         // The new Drums channel (3) is current: its pads replace the keyboard.
         rig.press(pad_centre(0));
         assert_eq!(rig.take(), ["NoteOn 3 48 127"]);
-        assert_eq!(warnings() - before, 1);
+        assert_eq!(warnings() - before, 2);
     }
 
     #[test]
-    fn a_failed_reopen_keeps_the_output_warns_and_retries_on_the_next_click() {
+    fn a_failed_reopen_keeps_the_output_warns_and_retries_a_second_later_or_on_a_click() {
         let mut rig = Rig::with_synth();
         rig.click(PLAY);
         rig.rec.0.borrow_mut().failed = true;
         rig.rec.0.borrow_mut().no_device = true;
-        rig.frame(vec![]);
         let before = warnings();
-        rig.click(OUTSIDE);
-        // One attempt per click, and its failure warns.
+        rig.frame(vec![]);
+        // One attempt by itself, and its failure warns.
         assert_eq!(rig.rec.0.borrow().reopens, 1);
-        assert_eq!(warnings() - before, 1);
+        assert_eq!(warnings() - before, 2, "the failure and the reopen");
         for _ in 0..3 {
             rig.frame(vec![]);
         }
-        assert_eq!(rig.rec.0.borrow().reopens, 1, "retried without a click");
-        assert_eq!(warnings() - before, 1);
+        assert_eq!(rig.rec.0.borrow().reopens, 1, "retried within the second");
         assert!(rig.app.audio.has_output(), "the output was dropped");
-
-        rig.rec.0.borrow_mut().no_device = false;
+        // A click tries at once; then a second later the next try.
         rig.click(OUTSIDE);
         assert_eq!(rig.rec.0.borrow().reopens, 2);
+        for _ in 0..12 {
+            rig.frame(vec![]);
+        }
+        assert_eq!(rig.rec.0.borrow().reopens, 3);
+
+        rig.rec.0.borrow_mut().no_device = false;
+        for _ in 0..12 {
+            rig.frame(vec![]);
+        }
+        assert_eq!(rig.rec.0.borrow().reopens, 4);
         assert_eq!(rig.opens, 1);
         assert_eq!(rig.take(), ["Play", "Reopen 2", "Play"]);
     }
@@ -3756,7 +4072,7 @@ mod tests {
     #[test]
     fn a_clips_edit_button_opens_its_channels_editor_and_the_close_x_goes_back() {
         let mut rig = Rig::with_drums_and_synth();
-        let edit = egui::Id::new(("clip_button", 3_usize));
+        let edit = egui::Id::new(("clip_button", 4_usize));
         let plus = egui::Id::new("clip_insert").with(0);
         // A tap on the empty drum lane makes its track current, the next shows the insert menu, whose `New Clip` adds a
         // clip and selects it; its Edit opens the drum editor.
@@ -4155,8 +4471,10 @@ mod tests {
         rig.app.files = ProjectFiles::with_provider(Box::new(mem.clone()));
         rig.click(OUTSIDE);
         command(&mut rig, egui::Key::O);
-        rig.app.navigate(Nav::Close);
+        // The loading screen's frame: the picked song replaces the current one on the next, and
+        // its missing-audio message is the one the close drops.
         rig.frame(vec![]);
+        rig.app.navigate(Nav::Close);
         rig.take();
         (rig, mem)
     }
@@ -4200,6 +4518,8 @@ mod tests {
         rig.app.navigate(Nav::Open(Overlay::Rack(1)));
         rig.take();
         command(&mut rig, egui::Key::O);
+        // The loading screen's frame: the picked song replaces the current one on the next.
+        rig.frame(vec![]);
         assert_eq!(rig.app.song.title, "Beat");
         assert_eq!(rig.app.song.channels.len(), 3);
         assert_eq!(rig.app.selected_channel, 1);
@@ -4217,6 +4537,8 @@ mod tests {
         rig.click(OUTSIDE);
         rig.take();
         command(&mut rig, egui::Key::O);
+        // The loading screen's frame: the picked song replaces the current one on the next.
+        rig.frame(vec![]);
         assert_eq!(rig.take(), ["Stop", "ReplaceSong"]);
         // No notices; its samples are original content, which tests do not have.
         let missing = |o: &[Overlay]| {
@@ -4312,6 +4634,8 @@ mod tests {
                 rig.click(OUTSIDE);
             }
             command(&mut rig, egui::Key::O);
+            // The loading screen's frame: the picked song replaces the current one on the next.
+            rig.frame(vec![]);
             assert_eq!(rig.app.song.title, "Gone");
             assert_eq!(rig.overlays(), [missing()], "audio started: {started}");
             // Once per load: an edit that rebuilds does not say it again; the next load does.
@@ -4320,6 +4644,7 @@ mod tests {
             rig.frame(vec![]);
             assert_eq!(rig.overlays(), []);
             command(&mut rig, egui::Key::O);
+            rig.frame(vec![]);
             assert_eq!(rig.overlays(), [missing()]);
         }
         // After the load's corrupted-data message, which shows first.
@@ -4331,6 +4656,7 @@ mod tests {
             ))
         };
         command(&mut rig, egui::Key::O);
+        rig.frame(vec![]);
         assert!(matches!(
             &rig.overlays()[..],
             [Overlay::Message {
@@ -4344,6 +4670,7 @@ mod tests {
         // A song whose samples are all there says nothing.
         let (mut rig, _) = rig_with_file("/songs/Beat.flm", &synthetic_file(2, FORMAT_VERSION, ""));
         command(&mut rig, egui::Key::O);
+        rig.frame(vec![]);
         assert_eq!(rig.overlays(), []);
     }
 
@@ -4352,6 +4679,7 @@ mod tests {
         let (mut rig, _) =
             rig_with_file("/songs/Empty.flm", &synthetic_file(0, FORMAT_VERSION, ""));
         command(&mut rig, egui::Key::O);
+        rig.frame(vec![]);
         assert_eq!(rig.app.song.channels.len(), 1);
         assert_eq!(rig.app.selected_channel, 0);
         assert_eq!(rig.take(), ["Stop", "ReplaceSong"]);
@@ -4399,6 +4727,7 @@ mod tests {
         rig.frame(vec![key_event(egui::Key::O, egui::Modifiers::NONE)]);
         assert_eq!(rig.app.song.title, "");
         command(&mut rig, egui::Key::O);
+        rig.frame(vec![]);
         assert_eq!(rig.app.song.title, "Beat");
         rig.app.add_default_drums(0);
         command(&mut rig, egui::Key::S);
@@ -4809,6 +5138,7 @@ mod tests {
         let (mut rig, mem) =
             rig_with_file("/songs/Beat.flm", &synthetic_file(2, FORMAT_VERSION, ""));
         command(&mut rig, egui::Key::O);
+        rig.frame(vec![]);
         rig.app.add_default_drums(0);
         rig.open_menu(MenuTab::Songs);
         // A swipe left on `Save` (a tap asks for the name).
@@ -4899,6 +5229,8 @@ mod tests {
         rig.open_menu(MenuTab::Songs);
         rig.take();
         songs_import_file(&mut rig);
+        // The loading screen's frame: the picked song replaces the current one on the next.
+        rig.frame(vec![]);
         assert_eq!(rig.app.song.title, "Beat");
         assert_eq!(rig.overlays(), []);
         assert_eq!(rig.take(), ["Stop", "ReplaceSong"]);
@@ -5154,7 +5486,10 @@ mod tests {
         scroll(&mut rig, -5000.0);
         assert!(rig.painted("example.com"));
         // Typed into the song's META: an unsaved change, as the title is, and nothing for the audio or the history.
+        // Each field is scrolled to the middle of the view first (#139's fields made the page taller than it).
         for (field, typed) in [("Author:", "!"), ("Online link:", "/a")] {
+            let at = rig.ctx.read_response(project_id(field)).unwrap().rect;
+            scroll(&mut rig, content.center().y - at.center().y);
             rig.click_id(project_id(field));
             rig.frame(vec![egui::Event::Text(typed.into())]);
             rig.frame(vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)]);
@@ -5298,6 +5633,7 @@ mod tests {
     fn project_save_new_always_asks_for_a_name() {
         let (mut rig, _) = rig_with_file("/songs/Beat.flm", &synthetic_file(1, FORMAT_VERSION, ""));
         command(&mut rig, egui::Key::O);
+        rig.frame(vec![]);
         rig.open_menu(MenuTab::Project);
         rig.click_id(project_id("Save New"));
         assert_eq!(
@@ -5478,20 +5814,22 @@ mod tests {
             assert!(quit(&rig), "{:?}", rig.overlays());
         }
         choose(&mut rig, 2);
-        for _ in 0..10 {
-            rig.frame(vec![]);
-        }
-        assert!(
+        let failed = |rig: &Rig| {
             matches!(
                 rig.overlays()[..],
                 [Overlay::Message {
                     tag: MESSAGE_TAG,
                     ..
                 }]
-            ),
-            "{:?}",
-            rig.overlays()
-        );
+            )
+        };
+        // The import thread may still be running on a loaded machine: frames until its result shows, within a limit.
+        let start = std::time::Instant::now();
+        while !failed(&rig) && start.elapsed() < std::time::Duration::from_secs(30) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            rig.frame(vec![]);
+        }
+        assert!(failed(&rig), "{:?}", rig.overlays());
     }
 
     /// The actions the unsaved-changes question guards.
@@ -5546,7 +5884,9 @@ mod tests {
         let groove = synthetic_file(3, FORMAT_VERSION, "");
         rig.app.files.library.store("Groove.flm", &groove).unwrap();
         command(&mut rig, egui::Key::O);
-        // The playlist opens it, writing its clamped view zooms back (HEAD@296).
+        // The playlist opens it, writing its clamped view zooms back (HEAD@296): the frame the
+        // loading screen shows for, then the one that paints the opened song full-screen.
+        rig.frame(vec![]);
         rig.frame(vec![]);
         rig.app.add_default_drums(0);
         rig.take();
@@ -5772,6 +6112,8 @@ mod tests {
             command(&mut rig, egui::Key::S);
             rig.take();
             action.ask(&mut rig);
+            // The loading screen's frame, for the actions that open a song.
+            rig.frame(vec![]);
             assert_eq!(rig.overlays(), [], "{action:?}");
             let channels = match action {
                 Guarded::Import | Guarded::CtrlO => 3,
@@ -6227,6 +6569,24 @@ mod tests {
         assert!(!rig.texts().iter().any(|t| t.ends_with(" MB")));
         let delay = rig.out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         assert!(delay.as_secs_f32() > 1.0, "{delay:?}");
+    }
+
+    #[test]
+    fn stopped_with_its_audio_at_rest_the_app_asks_for_no_frame_but_the_ram_readouts() {
+        // Issue #72: the drum pads' level glows asked for a frame every 50 ms while the audio ran, at rest too.
+        let mut rig = Rig::with_drums_and_synth();
+        let drums = (rig.app.song.channels.iter()).position(|c| c.kind == ChannelKind::Drums);
+        rig.app.selected_channel = drums.expect("a drums channel");
+        rig.click(OUTSIDE);
+        assert!(rig.app.audio.running(), "the audio runs");
+        let delay = |rig: &Rig| rig.out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        // The audio just got its song: what it plays may light a meter up to the output's latency later.
+        assert!(delay(&rig).as_secs_f32() <= 0.05, "{:?}", delay(&rig));
+        // A second on, nothing sounds and nothing went to it since: the RAM readout's frame a second only.
+        for _ in 0..10 {
+            rig.frame(vec![]);
+        }
+        assert!(delay(&rig).as_secs_f32() > 0.9, "{:?}", delay(&rig));
     }
 
     // ---- Channel param controls save no undo step, without a rebuild ----

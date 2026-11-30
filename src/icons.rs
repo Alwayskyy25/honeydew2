@@ -102,12 +102,14 @@ pub enum IconId {
     GraphLane = 86,
     ChevronDown = 87,
     RackTab = 88,
+    /// Issue #68: a Lemon card's full screen button.
+    Expand = 89,
 }
 
 impl IconId {
     /// Every icon, in ID order (`ALL[n] as u8 == n`).
     #[rustfmt::skip]
-    pub const ALL: [IconId; 89] = {
+    pub const ALL: [IconId; 90] = {
         use IconId::*;
         [
             Browser, StepSeq, Piano, Play, Rewind, Record, AppLogo, More, Mixer, Tempo, Collapse,
@@ -120,6 +122,7 @@ impl IconId {
             RightStickHorizontal, LeftStickClick, RightStickClick, PadMenu, PadView, FavoriteOff,
             FavoriteOn, AddSmall, Confirm, Done, Filter, Music, Download, Randomize, CloudSync,
             SnapOff, SoloClip, Undo, Redo, Knob, Hide, Stop, GraphLane, ChevronDown, RackTab,
+            Expand,
         ]
     };
 }
@@ -193,11 +196,18 @@ pub fn icon_shapes(id: IconId, square: Rect, color: Color32) -> Vec<Shape> {
             p.rect(6.0, 37.0, 42.0, 40.0, 1.5);
         }
         StepSeq => {
-            // Two rows of four pads.
+            // Two rows of four pads, each with a small slot near its top, like FL Studio Mobile's drum
+            // channel icon, drawn a touch small in the 48 grid (Rizky, 2026-11-28: the full-size pads
+            // read too big next to the other channel icons). The slot is a gap in the pad, so a pad is
+            // tiled without overlaps: a top strip, two cheeks beside the slot (x + 1.85 .. x + 4.9,
+            // y + 1.35 .. y + 2.97), and the body below it.
             for row in 0..2 {
                 for col in 0..4 {
-                    let (x, y) = (6.0 + 9.5 * col as f32, 11.5 + 14.0 * row as f32);
-                    p.rect(x, y, x + 7.5, y + 11.0, 2.0);
+                    let (x, y) = (7.8 + 8.55 * col as f32, 12.75 + 12.6 * row as f32);
+                    p.rect(x, y, x + 6.75, y + 1.35, 1.8);
+                    p.rect(x, y + 1.35, x + 1.85, y + 2.97, 0.0);
+                    p.rect(x + 4.9, y + 1.35, x + 6.75, y + 2.97, 0.0);
+                    p.rect(x, y + 2.97, x + 6.75, y + 9.9, 0.9);
                 }
             }
         }
@@ -779,6 +789,17 @@ pub fn icon_shapes(id: IconId, square: Rect, color: Color32) -> Vec<Shape> {
         RackTab => {
             p.rect(12.0, 12.0, 36.0, 23.0, 3.5);
             p.rect(12.0, 25.0, 36.0, 36.0, 3.5);
+        }
+        // Four corners pointing out.
+        Expand => {
+            for (x, y, dx, dy) in [
+                (12.0, 12.0, 1.0, 1.0),
+                (36.0, 12.0, -1.0, 1.0),
+                (12.0, 36.0, 1.0, -1.0),
+                (36.0, 36.0, -1.0, -1.0),
+            ] {
+                p.line(&[(x, y + 8.0 * dy), (x, y), (x + 8.0 * dx, y)], 3.0);
+            }
         }
     }
     p.shapes

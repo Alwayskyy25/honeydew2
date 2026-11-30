@@ -2,7 +2,8 @@
 //! version, GUIDs) is [`Song::stamp_save`]'s job.
 //!
 //! Derived on write: the playlist rows (channel and track order), the base and custom names, the output buses (from the
-//! `SEND`s), the pad indexes (slot positions), and every counter raised to cover its ids. Bytes kept by the reader
+//! `SEND`s), and every counter raised to cover its ids. A slot's pad index is its kept `MAIN`@4, and a drum hit's
+//! key is re-keyed back to it from the slot's position. Bytes kept by the reader
 //! (`EVN2`, `STRC`, `STR1`) go back while they still match the model.
 
 use std::borrow::Cow;
@@ -11,10 +12,10 @@ use std::collections::HashSet;
 use honeydew_audio::dwp::Cstm;
 
 use super::chunk::{
-    ChunkWriter, ContentPath, ContentRoot, FlmError, FlmErrorKind, MAGIC_CH02, MAGIC_CL02,
-    MAGIC_RK01, MAGIC_SL02, MAGIC_SM01, MAGIC_TMPL,
+    ChunkWriter, FlmError, FlmErrorKind, MAGIC_CH02, MAGIC_CL02, MAGIC_RK01, MAGIC_SL02,
+    MAGIC_SM01, MAGIC_TMPL,
 };
-use super::read::{check_cstm, decode_events};
+use super::read::{check_cstm, decode_events, writable};
 use crate::song::{
     AutomationTarget, CHANNEL_ID_LIMIT, Channel, ChannelKind, Clip, DrumKit, Event, Lane, LaneKind,
     ModuleInstance, PPQ, RawChunk, SamplerSlot, SendState, Song, TEMPO_TARGET, output_bus,
@@ -61,7 +62,30 @@ pub fn write(song: &Song) -> Result<Vec<u8>, FlmError> {
             write_channel(writer, channel, rows[*index])
         })?;
     }
+    // Honeydew's sections (#80): an `HDSe` each, `u32` start and end ticks, `f32` hue and `vstr32` name, which a reader
+    // that does not know it skips as an unknown chunk.
+    for section in &song.sections {
+        writer.chunk(*b"HDSe", |writer| {
+            writer.u32(section.start)?;
+            writer.u32(section.end)?;
+            writer.f32(section.hue)?;
+            writer.vstr32(section.name.as_bytes())
+        })?;
+    }
+    // The project sample rate (PR #87): an `HDSR`, `u32` Hz, only when the song has one (0 follows the output).
+    if song.sample_rate != 0 {
+        writer.chunk(*b"HDSR", |writer| writer.u32(song.sample_rate))?;
+    }
+    // PROJECT's tag fields (#139): an `HDTg`, `vstr32` album, genre, year and comment, only when one is set.
+    let meta = &song.file.meta;
+    let tags = [&meta.album, &meta.genre, &meta.year, &meta.comment];
+    if tags.iter().any(|t| !t.is_empty()) {
+        writer.chunk(*b"HDTg", |writer| {
+            (tags.iter()).try_for_each(|t| writer.vstr32(t.as_bytes()))
+        })?;
+    }
     write_raw(&mut writer, &song.file.unknown_chunks)?;
+    crate::versions::write(&mut writer, &song.file.versions)?;
     Ok(writer.into_bytes())
 }
 
@@ -223,11 +247,15 @@ fn write_modules(writer: &mut ChunkWriter, modules: &[ModuleInstance]) -> Result
 /// A kit's `PADS`, its slots and its unknown chunks: what follows the `RSMP` prefix, or the `.tmpl` magic.
 fn write_kit(writer: &mut ChunkWriter, kit: &DrumKit) -> Result<(), FlmError> {
     writer.chunk(*b"PADS", |writer| writer.raw(&kit.file.pads))?;
-    // Each slot on its pad (its position), in slot-id order.
-    let mut slots: Vec<(usize, &SamplerSlot)> = kit.slots.iter().enumerate().collect();
-    slots.sort_by_key(|(_, slot)| slot.file.id);
-    for (pad, slot) in slots {
-        writer.chunk(*b"SMPl", |writer| write_slot(writer, slot, pad as f64))?;
+    // Each slot on the pad its `MAIN`@4 names (kept in its file state). The records go in slot-id
+    // order — the order FL Studio Mobile stores a kit's records in — while the kit itself lists its
+    // slots in pad order, so a save keeps the file's own layout.
+    let mut by_id: Vec<&SamplerSlot> = kit.slots.iter().collect();
+    by_id.sort_by_key(|slot| slot.file.id);
+    for slot in by_id {
+        writer.chunk(*b"SMPl", |writer| {
+            write_slot(writer, slot, Some(slot.file.pad_index))
+        })?;
     }
     write_raw(writer, &kit.file.unknown_chunks)
 }
@@ -420,6 +448,31 @@ fn write_channel(writer: &mut ChunkWriter, channel: &Channel, row: usize) -> Res
             writer.chunk(*b"SEND", |writer| write_send(writer, send))?;
         }
     }
+    // Each slot's place in the kit's record list, by slot position, for re-keying its drum hits back
+    // (`write_clip`): `write_kit` stores the records in slot-id order, so a slot's record place is its
+    // rank in that order. Empty when the ranks are 0, 1, 2 … in slot order, when the model's keys
+    // already are the file's.
+    let drum_keys: Vec<usize> = match &channel.drum_kit {
+        Some(kit) => {
+            let mut by_id: Vec<usize> = (0..kit.slots.len()).collect();
+            by_id.sort_by_key(|&position| kit.slots[position].file.id);
+            let mut keys = vec![0usize; kit.slots.len()];
+            for (rank, position) in by_id.into_iter().enumerate() {
+                keys[position] = rank;
+            }
+            keys
+        }
+        None => Vec::new(),
+    };
+    let drum_keys: &[usize] = if drum_keys
+        .iter()
+        .enumerate()
+        .all(|(position, &key)| key == position)
+    {
+        &[]
+    } else {
+        &drum_keys
+    };
     // Automation lanes after the others, in file order. The master's tempo lane (Honeydew's own) is an `HDTk`, a
     // `TRKH` by another name, which a reader that does not know it skips as an unknown chunk.
     let mut lanes: Vec<&Lane> = channel.lanes.iter().collect();
@@ -427,7 +480,7 @@ fn write_channel(writer: &mut ChunkWriter, channel: &Channel, row: usize) -> Res
     for lane in lanes {
         let tempo = channel.kind == ChannelKind::Master && lane.target == Some(TEMPO_TARGET);
         let id = if tempo { *b"HDTk" } else { *b"TRKH" };
-        writer.chunk(id, |writer| write_lane(writer, lane))?;
+        writer.chunk(id, |writer| write_lane(writer, lane, drum_keys))?;
     }
     // Honeydew's own MIDI input, only when set (`flm::read` reads it back; FL Studio Mobile skips it): `vstr32` the
     // device ("" for All) and `u32` the MIDI channel 1…16 (0 for All).
@@ -488,7 +541,7 @@ fn desc_target(lane: &Lane) -> (i32, i32) {
     }
 }
 
-fn write_lane(writer: &mut ChunkWriter, lane: &Lane) -> Result<(), FlmError> {
+fn write_lane(writer: &mut ChunkWriter, lane: &Lane, drum_keys: &[usize]) -> Result<(), FlmError> {
     let (instance, param) = desc_target(lane);
     writer.chunk(*b"DESc", |writer| {
         writer.u8(lane.kind as u8)?;
@@ -511,12 +564,16 @@ fn write_lane(writer: &mut ChunkWriter, lane: &Lane) -> Result<(), FlmError> {
     clips.sort_by_key(|clip| clip.start_tick);
     for clip in clips {
         writer.chunk(*b"CLIP", |writer| {
-            write_clip(writer, clip, lane.kind, param)
+            write_clip(writer, clip, lane.kind, param, drum_keys)
         })?;
     }
     // A hidden track (Honeydew's own) holds an empty `HDHd`, which a reader that does not know it skips.
     if lane.hidden {
         writer.chunk(*b"HDHd", |_| Ok(()))?;
+    }
+    // A collapsed track (#83) holds an empty `HDCo`, which a reader that does not know it skips.
+    if lane.collapsed {
+        writer.chunk(*b"HDCo", |_| Ok(()))?;
     }
     write_raw(writer, &lane.file.unknown_chunks)
 }
@@ -526,6 +583,7 @@ fn write_clip(
     clip: &Clip,
     kind: LaneKind,
     param: i32,
+    drum_keys: &[usize],
 ) -> Result<(), FlmError> {
     writer.u32(clip.start_tick)?;
     writer.raw(&MAGIC_CL02)?;
@@ -545,18 +603,27 @@ fn write_clip(
         Ok(())
     })?;
     if let Some(slot) = &clip.file.sample {
-        writer.chunk(*b"CLSm", |writer| write_slot(writer, slot, -1.0))?;
+        writer.chunk(*b"CLSm", |writer| write_slot(writer, slot, None))?;
     }
     writer.chunk(*b"EVN2", |writer| {
+        // A drum lane's hits are keyed by slot position in the model and by the slot's place in the
+        // file's record list in the file: `drum_keys` (that place by slot position, empty when they
+        // are 0, 1, 2 …) keys them back, for the kept-bytes check and the encode alike.
+        let rekeyed;
+        let events: &[Event] = if kind == LaneKind::Drums && !drum_keys.is_empty() {
+            rekeyed = unrekey_hits(&clip.events, drum_keys);
+            &rekeyed
+        } else {
+            &clip.events
+        };
         // Kept bytes go back while they still decode to the events (and, on automation, still name the param).
         if let Some(raw) = &clip.file.raw_events.0
-            && decode_events(raw, kind, param, &mut { usize::MAX }).as_deref()
-                == Some(&clip.events[..])
+            && decode_events(raw, kind, param, &mut { usize::MAX }).as_deref() == Some(events)
             && (kind != LaneKind::Automation || keys_name(raw, param))
         {
             return writer.raw(raw);
         }
-        let bytes = encode_events(&clip.events, kind, param)
+        let bytes = encode_events(events, kind, param)
             .ok_or_else(|| FlmError::new("EVN2", FlmErrorKind::BadValue))?;
         writer.raw(&bytes)
     })?;
@@ -593,6 +660,24 @@ fn keys_name(raw: &[u8], param: i32) -> bool {
 fn automation_key(param: i32) -> i16 {
     let max = i32::from(i16::MAX);
     param.saturating_add(1).clamp(-max, max) as i16
+}
+
+/// The reader's re-key (`flm::read::rekey_hits`), backwards: a drum hit's key from its slot's position
+/// to the slot's place in the file's record list (`keys`, by position). A hit past the slots keeps its
+/// key.
+fn unrekey_hits(events: &[Event], keys: &[usize]) -> Vec<Event> {
+    events
+        .iter()
+        .map(|event| {
+            let mut event = *event;
+            if let Event::Drum { pad, .. } = &mut event
+                && let Some(&key) = keys.get(usize::from(*pad))
+            {
+                *pad = u8::try_from(key).unwrap_or(u8::MAX);
+            }
+            event
+        })
+        .collect()
 }
 
 /// The `EVN2` payload of `events` on a lane of `kind` with `DESc` param `param`: 20-byte records sorted by
@@ -700,17 +785,18 @@ pub(super) fn encode_events(events: &[Event], kind: LaneKind, param: i32) -> Opt
     Some(bytes)
 }
 
-/// A slot on pad `pad_index` (−1 for an audio clip's).
+/// A kit slot on its pad (`Some` its `MAIN`@4 pad index), or an audio clip's slot (`None`: it sits on no
+/// pad, and writes −1).
 fn write_slot(
     writer: &mut ChunkWriter,
     slot: &SamplerSlot,
-    pad_index: f64,
+    pad_index: Option<f64>,
 ) -> Result<(), FlmError> {
     let file = &slot.file;
     writer.raw(&MAGIC_SL02)?;
     writer.chunk(*b"MAIN", |writer| {
         writer.i32(-1)?;
-        writer.f64(pad_index)?;
+        writer.f64(pad_index.unwrap_or(-1.0))?;
         writer.char::<512>(&slot.name)?;
         writer.char::<512>(&slot.folder.replace('\\', "/"))?;
         writer.u8(file.reverse.into())?;
@@ -733,7 +819,7 @@ fn write_slot(
     })?;
     // A pad's mode is written as 1 exactly when its ratio is not 1; an audio clip's is its SYNC
     // button's. Kept bytes go back only while they hold what would be written.
-    let mode = if pad_index >= 0.0 {
+    let mode = if pad_index.is_some() {
         u8::from(file.stretch_ratio != 1.0)
     } else {
         file.stretch_mode
@@ -758,14 +844,9 @@ fn write_slot(
         writer.f64(file.stretch_ratio)?;
         writer.f64(file.pitch_semitones)
     })?;
-    // PTH1 holds only a shorthand into the content or user root; any other sample is not saved.
-    if let Some(
-        path @ ContentPath::Shorthand {
-            root: ContentRoot::App | ContentRoot::User,
-            ..
-        },
-    ) = &file.path
-    {
+    // PTH1 holds only a shorthand into the content or user root, or a library folder's file by its own path
+    // (`read::writable`); any other sample is not saved.
+    if let Some(path) = file.path.as_ref().filter(|p| writable(p)) {
         writer.chunk(*b"PTH1", |writer| writer.content_path16(path))?;
     }
     writer.chunk(*b"PRST", |writer| {

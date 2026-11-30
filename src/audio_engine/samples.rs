@@ -3,10 +3,9 @@
 //! sample it plays (`refs.add_slot` for a sampler slot). It can call `refs.read` to open a file that names further
 //! samples, such as a `.dwp`.
 
-use crate::flm::chunk::{ChunkIter, ContentPath, ContentRoot, Cursor};
+use crate::flm::chunk::{ChunkIter, ContentPath, Cursor};
 use crate::flm::sf2d::Sf2d;
 use crate::panels::inst::three_osc;
-use crate::project_files::BUILT_IN;
 use crate::sample_cache::{Refs, SampleCache, SampleKey};
 use crate::song::{Channel, LaneKind, ModuleInstance, Song};
 use honeydew_audio::dwp::{Cstm, Zone};
@@ -61,63 +60,62 @@ pub(crate) fn dw_module(module: &ModuleInstance, refs: &mut Refs) {
     if let Some(path) = program_path(&cstm) {
         refs.add_program(&path);
     }
-    if silent(&cstm, refs.cache()) {
-        refs.add_program(&stand_in());
-    }
-}
-
-/// What a DW Sampler whose files are all missing plays instead (a song from another device, its samples left there):
-/// our bundled grand piano. The song keeps naming its own files.
-pub(crate) fn stand_in() -> ContentPath {
-    ContentPath::Shorthand {
-        root: ContentRoot::App,
-        relative: format!("{BUILT_IN}/{}", crate::content::GRAND_PIANO),
-    }
-}
-
-/// A DW Sampler of `song` names a file in the user folder: on the web, which has only this session's copies there, it
-/// is likely missing and plays [`stand_in`], which downloads with the song (15 MB: not for every factory program).
-pub(crate) fn may_stand_in(song: &Song) -> bool {
-    let modules = song.channels.iter().flat_map(|c| &c.rack.modules);
-    let blobs = modules
-        .filter(|m| m.type_id == 1)
-        .filter_map(|m| m.file.custom_data.as_deref());
-    blobs.map(Cstm::read).any(|cstm| {
-        let program = cstm.program.as_ref().map(|program| program.path);
-        let paths = program
-            .into_iter()
-            .chain(cstm.zones.iter().map(|(path, _)| *path));
-        paths.filter_map(dw_path).any(|path| {
-            matches!(
-                path,
-                ContentPath::Shorthand {
-                    root: ContentRoot::User,
-                    ..
-                }
-            )
-        })
-    })
 }
 
 /// The zones DW Sampler `cstm` plays, each with its decoded sample: its program's (`PATh`/`PATH`) or its `ZONE`s, never
-/// both ([`Cstm::read`]); a zone whose sample is missing is dropped. One that plays nothing of its own as its files are
-/// missing ([`silent`]) plays [`stand_in`]'s.
+/// both ([`Cstm::read`]); a zone whose sample is missing is dropped. A sampler whose files are all missing
+/// plays nothing — FL Studio Mobile names the sample and stays silent, and so does this (no substitute
+/// sound is played in its place).
 pub(crate) fn sampler_zones(cstm: &Cstm, samples: &SampleCache) -> Vec<(Zone, Pcm)> {
-    match own_zones(cstm, samples) {
-        zones if zones.is_empty() && missing(cstm, samples) => program_zones(&stand_in(), samples),
-        zones => zones,
-    }
+    own_zones(cstm, samples)
 }
 
-/// The sampler plays nothing of its own, as a load found its files missing. Nothing is missing before a load has met
-/// them (the web's download plan), so only a song that needs it loads [`stand_in`].
-fn silent(cstm: &Cstm, samples: &SampleCache) -> bool {
-    own_zones(cstm, samples).is_empty() && missing(cstm, samples)
+/// Whether DW Sampler `module` names a sample the loader asked for at the last load and did not
+/// find, so it plays nothing for want of that file: FL Studio Mobile's panel then reads "Sample
+/// not found or corrupted :(" where its controls would be, and the rack shows the same. A sampler
+/// whose program (.dwp) is missing is not this: its panel keeps the values it was saved with (the
+/// program's own samples missing does count — the program is there, its sounds are not).
+pub(crate) fn dw_missing(module: &ModuleInstance, samples: &SampleCache) -> bool {
+    let Some(blob) = module
+        .file
+        .custom_data
+        .as_deref()
+        .filter(|_| module.type_id == 1)
+    else {
+        return false;
+    };
+    let cstm = Cstm::read(blob);
+    // The sample files the module's own zones name.
+    let mut keys: Vec<SampleKey> = (cstm.zones.iter())
+        .filter_map(|(path, _)| dw_path(path))
+        .map(SampleKey::File)
+        .collect();
+    if let Some(path) = program_path(&cstm) {
+        match samples.program(&path) {
+            // The program's zones name their samples relative to it; a plain audio file used as
+            // the program is its own one zone, keyed by the file itself.
+            Some(program) => keys.extend(program.iter().map(|(_, key)| (*key).clone())),
+            // No program read: a missing `.dwp` keeps its panel (above), but a program that is a
+            // plain audio file and is not there is a missing sample.
+            None => {
+                let (ContentPath::Shorthand { relative: text, .. } | ContentPath::Plain(text)) =
+                    &path;
+                let lower = text.to_ascii_lowercase();
+                if [".wav", ".flac", ".mp3", ".ogg", ".aif", ".aiff"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    !keys.is_empty() && keys.iter().any(|key| samples.missing().any(|m| m == key))
 }
 
 fn own_zones(cstm: &Cstm, samples: &SampleCache) -> Vec<(Zone, Pcm)> {
     match program_path(cstm) {
-        Some(path) => program_zones(&path, samples),
+        Some(path) => program_zones(&path, samples, cstm.program.as_ref().and_then(|p| p.root)),
         None => (cstm.zones.iter())
             .filter_map(|(path, zone)| {
                 Some((*zone, samples.pcm(&SampleKey::File(dw_path(path)?))?))
@@ -126,30 +124,29 @@ fn own_zones(cstm: &Cstm, samples: &SampleCache) -> Vec<(Zone, Pcm)> {
     }
 }
 
-fn program_zones(path: &ContentPath, samples: &SampleCache) -> Vec<(Zone, Pcm)> {
+fn program_zones(path: &ContentPath, samples: &SampleCache, root: Option<u8>) -> Vec<(Zone, Pcm)> {
     let program = samples.program(path);
     let zones = program.iter().flat_map(|zones| zones.iter());
     zones
-        .filter_map(|(zone, key)| Some((*zone, samples.pcm(key)?)))
+        .filter_map(|(zone, key)| Some((rooted(*zone, key, path, root), samples.pcm(key)?)))
         .collect()
 }
 
-/// A file the sampler names (its program, the program's zones, or its own `ZONE`s) is missing.
-fn missing(cstm: &Cstm, samples: &SampleCache) -> bool {
-    match program_path(cstm) {
-        Some(path) => {
-            let zones = samples.program(&path);
-            let mut keys = zones
-                .iter()
-                .flat_map(|zones| zones.iter())
-                .map(|zone| &zone.1);
-            samples.is_missing(&SampleKey::File(path.clone()))
-                || keys.any(|key| samples.is_missing(key))
-        }
-        None => (cstm.zones.iter())
-            .filter_map(|(path, _)| dw_path(path))
-            .any(|path| samples.is_missing(&SampleKey::File(path))),
+/// `zone` (its sample `key`) of the program at `path`, as a `PATh` with `root` ([`ProgramRef::root`]) plays it: a
+/// plain audio file's one zone, keyed by the program itself, at that root (Honeydew change, #102); a program's zones
+/// at their own.
+///
+/// [`ProgramRef::root`]: honeydew_audio::dwp::ProgramRef::root
+pub(crate) fn rooted(zone: Zone, key: &SampleKey, path: &ContentPath, root: Option<u8>) -> Zone {
+    match (root, key) {
+        (Some(root), SampleKey::File(file)) if file == path => Zone { root, ..zone },
+        _ => zone,
     }
+}
+
+/// The program DW Sampler `module` plays: its `CSTM` `PATh` (or `PATH`).
+pub(crate) fn dw_program(module: &ModuleInstance) -> Option<ContentPath> {
+    program_path(&Cstm::read(module.file.custom_data.as_deref()?))
 }
 
 /// The program a DW `CSTM` names (`PATh`/`PATH`).
@@ -218,3 +215,82 @@ fn soundfonts(channel: &Channel, refs: &mut Refs) {
 
 /// The SoundFont Player's module type id.
 const SOUNDFONT_PLAYER: u16 = 52;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A DW Sampler `CSTM`: one zone over every key playing "My Samples/Loop.wav" (as in
+    /// `merge`'s tests).
+    fn dw_zone() -> Vec<u8> {
+        let mut zone = b"@L@\0My Samples/Loop.wav".to_vec();
+        zone.resize(1024, 0);
+        zone.extend([60, 0, 127, 0, 127]);
+        for word in [1.0f32.to_bits(), 0.5f32.to_bits(), 2, 100, 30_000] {
+            zone.extend(word.to_le_bytes());
+        }
+        for value in [0.0f32, 1.0, 1.0, 0.1] {
+            zone.extend(value.to_le_bytes());
+        }
+        let mut blob = b"10WDZONE".to_vec();
+        blob.extend((zone.len() as u32).to_le_bytes());
+        blob.extend(zone);
+        blob
+    }
+
+    fn dw_module(blob: Option<Vec<u8>>) -> ModuleInstance {
+        let mut module = ModuleInstance::new(1, 2);
+        module.file.custom_data = blob;
+        module
+    }
+
+    /// A 16-bit mono PCM WAV at 44.1 kHz (as in `sample_cache`'s tests).
+    fn wav(samples: &[i16]) -> Vec<u8> {
+        let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + data.len() as u32).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(44_100u32.to_le_bytes());
+        bytes.extend(88_200u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((data.len() as u32).to_le_bytes());
+        bytes.extend(data);
+        bytes
+    }
+
+    #[test]
+    fn a_dw_sampler_whose_sample_is_missing_is_missing() {
+        let module = dw_module(Some(dw_zone()));
+        let mut samples = SampleCache::default();
+        samples.load_dw(&module, &|_| None);
+        assert!(dw_missing(&module, &samples));
+    }
+
+    #[test]
+    fn a_dw_sampler_whose_sample_is_there_is_not_missing() {
+        let module = dw_module(Some(dw_zone()));
+        let mut samples = SampleCache::default();
+        samples.load_dw(&module, &|_| Some(wav(&[0, 1000, 0, -1000])));
+        assert!(!dw_missing(&module, &samples));
+    }
+
+    #[test]
+    fn a_dw_sampler_that_names_nothing_is_not_missing() {
+        let samples = SampleCache::default();
+        assert!(!dw_missing(&dw_module(None), &samples));
+        assert!(!dw_missing(&dw_module(Some(Vec::new())), &samples));
+    }
+
+    #[test]
+    fn another_module_with_a_dw_blob_is_not_missing() {
+        let samples = SampleCache::default();
+        let mut module = ModuleInstance::new(2, 2);
+        module.file.custom_data = Some(dw_zone());
+        assert!(!dw_missing(&module, &samples));
+    }
+}

@@ -24,6 +24,7 @@ use super::chunk::{
     MAGIC_TMPL, MAX_FILE_SIZE, Prefix, PrefixKind, file_chunks, text,
 };
 use crate::params;
+use crate::song::Section;
 use crate::song::plugin::{self, PluginParam, PluginRef};
 use crate::song::points::{Shape, ShapeKind};
 use crate::song::{
@@ -329,8 +330,9 @@ struct RackRead {
     row: f64,
     /// `CHHD` base name: names the channel kind in our files ("<kind label> <id>").
     base_name: String,
-    /// The kit's `MAIN@4` pad indexes in slot order, when they are not 0, 1, 2 …: drum hits are re-keyed by them.
-    pads: Vec<f64>,
+    /// Where each of the kit's record keys lands in its slot list, when that is not the key itself:
+    /// drum hits are re-keyed by it.
+    hit_slots: Vec<usize>,
 }
 
 impl Reader {
@@ -403,6 +405,41 @@ impl Reader {
                 b"CHNL" => {
                     self.charge(2 * size_of::<Chunk>() + chunk.path.len(), &chunk.path)?;
                     chnls.push(chunk);
+                }
+                b"HDVb" => {
+                    self.charge(chunk.payload.len(), &chunk.path)?;
+                    let versions = std::sync::Arc::make_mut(&mut song.file.versions);
+                    if crate::versions::read(chunk.payload, &chunk.path, versions).is_err() {
+                        self.unknown(&chunk, &mut song.file.unknown_chunks)?;
+                    }
+                }
+                b"HDSe" => {
+                    self.charge(2 * size_of::<Section>() + chunk.payload.len(), &chunk.path)?;
+                    match section(&chunk) {
+                        Some(section) => song.sections.push(section),
+                        None => self.unknown(&chunk, &mut song.file.unknown_chunks)?,
+                    }
+                }
+                // The project sample rate (PR #87, `flm::write`): a rate it does not offer is kept as unknown.
+                b"HDSR" => match <[u8; 4]>::try_from(chunk.payload).map(u32::from_le_bytes) {
+                    Ok(rate) if crate::song::SAMPLE_RATES.contains(&rate) => {
+                        song.sample_rate = rate
+                    }
+                    _ => self.unknown(&chunk, &mut song.file.unknown_chunks)?,
+                },
+                // PROJECT's tag fields (#139, `flm::write`): four `vstr32` texts, else kept as unknown.
+                b"HDTg" => {
+                    self.charge(chunk.payload.len(), &chunk.path)?;
+                    let mut r = chunk.reader();
+                    let mut field = || r.vstr32().ok().map(text);
+                    match [field(), field(), field(), field()] {
+                        [Some(album), Some(genre), Some(year), Some(comment)] => {
+                            let meta = &mut song.file.meta;
+                            (meta.album, meta.genre, meta.year, meta.comment) =
+                                (album, genre, year, comment);
+                        }
+                        _ => self.unknown(&chunk, &mut song.file.unknown_chunks)?,
+                    }
                 }
                 _ => self.unknown(&chunk, &mut song.file.unknown_chunks)?,
             }
@@ -487,7 +524,7 @@ impl Reader {
         channel.lanes.clear();
         let mut module_ids = Vec::new();
         let mut plugins = Vec::new();
-        let mut pads = Vec::new();
+        let mut hit_slots = Vec::new();
         for child in children {
             let child = child?;
             match &child.id {
@@ -514,10 +551,9 @@ impl Reader {
                 }
                 b"CCLK" => channel.file.cc_links = child.payload.to_vec(),
                 b"RSMP" => {
-                    let (kit, kit_pads) = self.kit(&child)?;
+                    let (kit, kit_hit_slots) = self.kit(&child)?;
                     channel.drum_kit = Some(kit);
-                    let identity = kit_pads.iter().enumerate().all(|(i, &pad)| pad == i as f64);
-                    pads = if identity { Vec::new() } else { kit_pads };
+                    hit_slots = kit_hit_slots;
                 }
                 b"RMOd" | b"RMOD" => {
                     let (id, module) = self.module(&child)?;
@@ -560,12 +596,12 @@ impl Reader {
             path: chunk.path.clone(),
             row: 0.0,
             base_name: String::new(),
-            pads,
+            hit_slots,
         })
     }
 
-    /// An `RSMP`, and its slots' `MAIN@4` pad indexes in slot order.
-    fn kit(&mut self, chunk: &Chunk<'_>) -> Result<(DrumKit, Vec<f64>), FlmError> {
+    /// An `RSMP`, and where each of its record keys lands in the kit's slot list (see the sort below).
+    fn kit(&mut self, chunk: &Chunk<'_>) -> Result<(DrumKit, Vec<usize>), FlmError> {
         let (prefix, children) = chunk.container_expect(PrefixKind::MagicU32, &[MAGIC_SM01])?;
         let Prefix::MagicU32(_, last_slot_id) = prefix else {
             return Err(FlmError::new(&chunk.path, FlmErrorKind::BadValue));
@@ -604,11 +640,39 @@ impl Reader {
             // rewritten).
             slot.file.stretch_mode = u8::from(slot.file.stretch_ratio != 1.0);
         }
-        // A slot sits on the pad its `MAIN` pad index names: slot i on pad i.
-        slots.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let (pads, slots) = slots.into_iter().unzip();
-        kit.slots = slots;
-        Ok((kit, pads))
+        // FL Studio Mobile lists a kit's slots in pad order — its step sequencer rows follow the pads —
+        // whatever order the records are stored in (a sound added later sits on whatever pad was free, at
+        // the end of the file). The kit lists them the same way (stable, so slots sharing a pad keep their
+        // file order, and one with no pad goes last); each slot keeps its `MAIN` pad index in its file
+        // state, and the writer stores the records back in slot-id order, so a save keeps the file's own
+        // layout.
+        let mut indexed: Vec<(usize, f64, SamplerSlot)> = slots
+            .into_iter()
+            .enumerate()
+            .map(|(record, (pad, slot))| (record, pad, slot))
+            .collect();
+        indexed.sort_by(|(_, a, _), (_, b, _)| {
+            let key = |pad: &f64| (pad < &0.0, *pad);
+            key(a).partial_cmp(&key(b)).unwrap_or(Ordering::Equal)
+        });
+        // A file keys a drum hit by its slot's place in the record list, not by the pad the slot sits on:
+        // in a real file whose records sit on pads 2, 3, 4, 5, 6, 0, 1, … the hits keyed 0, 5, 6 play the
+        // records 0, 5, 6 (the sounds on pads 2, 0, 1), as FL Studio Mobile itself shows them. The map
+        // sends each record key to its slot's place in the pad-ordered list; it is empty when the two
+        // orders already agree, when a hit's key already is its slot's place.
+        let mut hit_slots = vec![0usize; indexed.len()];
+        for (position, (record, _, _)) in indexed.iter().enumerate() {
+            hit_slots[*record] = position;
+        }
+        kit.slots = indexed.into_iter().map(|(_, _, slot)| slot).collect();
+        if hit_slots
+            .iter()
+            .enumerate()
+            .all(|(key, &position)| key == position)
+        {
+            hit_slots.clear();
+        }
+        Ok((kit, hit_slots))
     }
 
     /// A slot and its `MAIN` pad index.
@@ -711,6 +775,7 @@ impl Reader {
             ) = state;
             slot.file.raw_stretch_state = Raw(Some(state));
         }
+        slot.file.pad_index = pad_index;
         Ok((pad_index, slot))
     }
 
@@ -789,8 +854,13 @@ impl Reader {
                         self.charge(4 * values.len(), &child.path)?;
                         module.params = values;
                     } else {
+                        let saved = values.len();
                         for (param, value) in module.params.iter_mut().zip(values) {
                             *param = value;
+                        }
+                        // Half Time's Length moved to a param of its own (GitHub #122).
+                        if type_id == honeydew_audio::half_time::HALF_TIME {
+                            honeydew_audio::half_time::upgrade(&mut module.params, saved);
                         }
                     }
                 }
@@ -968,6 +1038,8 @@ impl Reader {
                 b"DESc" if !seen_desc => seen_desc = true,
                 // A hidden track (`flm::write`).
                 b"HDHd" => lane.hidden = true,
+                // A collapsed track (`flm::write`).
+                b"HDCo" => lane.collapsed = true,
                 _ => self.unknown(&child, &mut lane.file.unknown_chunks)?,
             }
         }
@@ -1176,6 +1248,19 @@ fn head(chunk: &Chunk<'_>, song: &mut Song) -> Result<Option<i32>, FlmError> {
 }
 
 /// `META`: fields that are cut short take their loader defaults.
+/// An `HDSe` (`flm::write`); `None` for a short one or one with no range or hue, which the reader keeps as unknown.
+fn section(chunk: &Chunk<'_>) -> Option<Section> {
+    let mut r = chunk.reader();
+    let (start, end, hue) = (r.u32().ok()?, r.u32().ok()?, r.f32().ok()?);
+    let name = text(r.vstr32().ok()?);
+    (start < end && hue.is_finite()).then_some(Section {
+        start,
+        end,
+        name,
+        hue,
+    })
+}
+
 fn meta(bytes: &[u8]) -> MetaState {
     let field = |offset: usize, size: usize| {
         let field = bytes.get(offset..)?;
@@ -1291,15 +1376,14 @@ fn legacy_reverb_params(params: &mut [f32], legacy: &[f32]) {
     }
 }
 
-/// A sample path a file can hold: a shorthand into the content or user root.
-fn writable(path: &ContentPath) -> bool {
-    matches!(
-        path,
-        ContentPath::Shorthand {
-            root: ContentRoot::App | ContentRoot::User,
-            ..
-        }
-    )
+/// A sample path a file can hold: a shorthand into the content or user root, or (Honeydew change, #144) an absolute
+/// path, a library folder's file, which reads only while its folder is added
+/// ([`crate::project_files::ProjectFiles::resolve`]).
+pub(super) fn writable(path: &ContentPath) -> bool {
+    match path {
+        ContentPath::Shorthand { root, .. } => matches!(root, ContentRoot::App | ContentRoot::User),
+        ContentPath::Plain(path) => std::path::Path::new(path).is_absolute(),
+    }
 }
 
 /// The channel's lane order, kind, name and kit, once its rack and CHNL are read.
@@ -1324,29 +1408,25 @@ fn settle_channel(rack: &mut RackRead) {
     if channel.kind != ChannelKind::EffectTrack {
         channel.bus_id = -1;
     }
-    rekey_hits(channel, &rack.pads);
+    rekey_hits(channel, &rack.hit_slots);
 }
 
-/// Drum hits are keyed by `MAIN@4` pad index and the model's by slot position: with the kit's pads not
-/// 0, 1, 2 … (`pads`, in slot order; empty when they are), each hit takes its slot's position. A hit on a pad without
-/// a slot plays nothing in the app: it stays past the slots, or goes to pad 255 (past the slots of any kit of under
-/// 256) when its key is now a slot's position.
-fn rekey_hits(channel: &mut Channel, pads: &[f64]) {
-    if pads.is_empty() {
+/// Drum hits are keyed by their slot's place in the file's record list and the model's by slot
+/// position: `hit_slots` (a record key's slot position; empty when the orders agree) re-keys each hit
+/// to its slot. A hit keyed past the records keeps its key: it sits past the slots and plays nothing.
+fn rekey_hits(channel: &mut Channel, hit_slots: &[usize]) {
+    if hit_slots.is_empty() {
         return;
     }
-    let position = |key: u8| pads.iter().position(|&pad| pad == f64::from(key));
     let lanes = channel
         .lanes
         .iter_mut()
         .filter(|l| l.kind == LaneKind::Drums);
     for event in lanes.flat_map(|l| &mut l.clips).flat_map(|c| &mut c.events) {
-        if let Event::Drum { pad, .. } = event {
-            *pad = match position(*pad) {
-                Some(slot) => u8::try_from(slot).unwrap_or(u8::MAX),
-                None if usize::from(*pad) < pads.len() => u8::MAX,
-                None => *pad,
-            };
+        if let Event::Drum { pad, .. } = event
+            && let Some(&position) = hit_slots.get(usize::from(*pad))
+        {
+            *pad = u8::try_from(position).unwrap_or(u8::MAX);
         }
     }
 }

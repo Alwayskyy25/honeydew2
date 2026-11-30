@@ -239,13 +239,28 @@ impl Bundle {
     /// The desktop's bundle ([`Self::find_in`]) of `$HONEYDEW_CONTENT_DIR`, the installed library
     /// ([`super::install::dir`]) and the one beside the app: `<exe dir>/content` or `<exe dir>/../share/honeydew/content`
     /// (macOS `../Resources/content`), which then syncs into the installed one on a worker. Never in unit tests, which
-    /// build their own. On the web and Android, the one [`install`]ed; on iOS the app's own, `content` beside it in its
-    /// bundle (none in the build without sounds).
+    /// build their own. On the web and Android, the one [`install`]ed; on Android the installed library
+    /// ([`super::install::download`], #66) when it is complete and newer than the APK's, or the APK has none (the base
+    /// APK; one cut short then still works). On iOS the app's own, `content` beside it in its bundle (none in the build
+    /// without sounds).
     pub fn find() -> Option<Self> {
-        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+        #[cfg(target_arch = "wasm32")]
         return INSTALLED.lock().ok()?.take();
         #[cfg(target_os = "ios")]
         return Self::open(&std::env::current_exe().ok()?.parent()?.join("content"));
+        #[cfg(target_os = "android")]
+        {
+            let apk = INSTALLED.lock().ok()?.take();
+            let installed = super::install::dir();
+            let complete = installed
+                .as_deref()
+                .filter(|dir| super::install::complete(dir));
+            let newer = complete.and_then(Self::open).filter(|i| {
+                (apk.as_ref())
+                    .is_none_or(|apk| super::install::older(&apk.index.release, &i.index.release))
+            });
+            return newer.or(apk).or_else(|| Self::open(&installed?));
+        }
         #[cfg(not(any(target_arch = "wasm32", mobile)))]
         {
             if cfg!(test) {

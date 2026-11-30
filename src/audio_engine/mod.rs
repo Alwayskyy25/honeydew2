@@ -8,7 +8,7 @@ mod live;
 mod merge;
 mod midi_sends;
 mod modulation;
-#[cfg(desktop)]
+#[cfg(multi_core)]
 mod parallel;
 mod prepare;
 mod preview;
@@ -19,6 +19,7 @@ pub(crate) mod slicer;
 mod slides;
 
 pub use input::{LiveInput, MONITOR_MAX_LAG_FRAMES, RecordTap, TakeStart};
+pub(crate) use midi_sends::{Received, midi_reach, midi_received};
 pub(crate) use prepare::{burned_hits, burned_notes};
 
 use std::sync::Arc;
@@ -40,21 +41,54 @@ use honeydew_audio::sample::SampleData;
 use honeydew_audio::{MeterSnapshot, ProcessContext};
 use input::Monitor;
 use prepare::{Action, KIT, ParamTimeline, ScheduledAction, beat_frame};
-#[cfg(desktop)]
+#[cfg(multi_core)]
 use rayon::prelude::*;
 
 pub use slicer::{auto_clip as slicer_auto_clip, settle_first_notes};
 
 const BLOCK_FRAMES: usize = 1024;
 
-/// Prepare the desktop worker pool off the audio callback. Other platforms
-/// retain the sequential path even if an old preference is on.
+/// A channel counts as silent, for sleeping its rack, while its peak stays under this (−80 dB):
+/// a tail that quiet is inaudible in any mix, and two full seconds of it only decay further.
+const QUIET_PEAK: f32 = 1e-4;
+
+/// Whether a channel's rack may stand still for a segment: nothing held or sounding on it,
+/// silence coming in, and it has already been silent for the whole hold. Anything louder —
+/// a note, a send arriving, a tail still ringing — runs the rack as before.
+fn rack_rests(active: bool, in_peak: f32, quiet: u64, hold: u64) -> bool {
+    !active && in_peak < QUIET_PEAK && quiet >= hold
+}
+
+/// The peak absolute sample of a stereo block.
+fn peak(left: &[f32], right: &[f32]) -> f32 {
+    left.iter()
+        .chain(right.iter())
+        .fold(0.0_f32, |peak, &sample| peak.max(sample.abs()))
+}
+
+/// Whether a channel can make sound without a new event: a live key down at its input, a note
+/// held (its own row of `held` also counts the pads' notes), a note-off the sustain pedal
+/// holds, or an instrument with a voice still sounding.
+fn channel_active(
+    held: &[[u8; 128]],
+    sustained: &[[u8; 128]],
+    held_keys: u128,
+    instruments: &[(i32, InstrumentModule)],
+) -> bool {
+    held_keys != 0
+        || held.iter().flatten().any(|&count| count > 0)
+        || sustained.iter().flatten().any(|&count| count > 0)
+        || instruments.iter().any(|(_, module)| module.active())
+}
+
+/// Prepare the worker pool off the audio callback: on the desktop and, a Honeydew change (#145, #156), Android. The
+/// web and iOS retain the sequential path even if an old preference is on.
 pub(crate) fn prepare_multi_core() -> bool {
-    #[cfg(desktop)]
+    #[cfg(multi_core)]
     {
         parallel::prepare()
     }
-    #[cfg(not(desktop))]
+    #[cfg(not(multi_core))]
     {
         false
     }
@@ -167,6 +201,10 @@ pub struct SongAudioEngine {
     note_traces: Vec<(usize, NoteEffectTrace)>,
     note_slabs: Vec<Vec<f32>>,
     channel_meters: Vec<MeterSnapshot>,
+    /// Per channel, how many frames it has been silent for — nothing held or sounding, silence
+    /// in and out. At two seconds of it the channel's rack sleeps until sound returns
+    /// ([`rack_rests`]); the count resets the moment anything on the channel sounds.
+    quiet: Vec<u64>,
     /// Each meter's peaks over the last render call, which actions split into segments.
     held_meters: Vec<MeterSnapshot>,
     sample_rate: f32,
@@ -491,6 +529,7 @@ impl SongAudioEngine {
             note_traces,
             note_slabs,
             channel_meters: vec![MeterSnapshot::default(); count],
+            quiet: vec![0; count],
             sample_rate,
             tempo_bpm,
             built_bpm: tempo_bpm,
@@ -682,20 +721,22 @@ impl SongAudioEngine {
     }
 
     /// Mute and Solo are on above 0.5: a channel is out of the mix while its Mute is on, or while another channel's
-    /// Solo is on and its own is not, unless a path of sends or pad targets joins it to a soloed channel. The master is
-    /// never out under a solo.
-    // solo keeps send and pad-target sources audible.
+    /// Solo is on and its own is not, unless it is on a soloed channel's path to the master (sends and pad targets, on
+    /// down): a soloed bus keeps none of its sources (#82). The master is never out under a solo. A channel out of the
+    /// mix takes its pads that play into another channel with it.
     fn sync_mixer_controls(&mut self) {
         let soloed = |controls: &[f32; 4]| controls[3] > 0.5;
         let solo = self.channel_controls.iter().any(soloed);
         for (index, controls) in self.channel_controls.iter().enumerate() {
-            let linked =
-                || (self.routing.linked[index].iter()).any(|&o| soloed(&self.channel_controls[o]));
-            let mut level = controls[0];
-            if controls[2] > 0.5 || (index != 0 && solo && !soloed(controls) && !linked()) {
-                level = 0.0;
-            }
+            let on_path = || {
+                (self.routing.upstream[index].iter()).any(|&o| soloed(&self.channel_controls[o]))
+            };
+            let out = controls[2] > 0.5 || (index != 0 && solo && !soloed(controls) && !on_path());
+            let level = if out { 0.0 } else { controls[0] };
             let _ = self.mixer.set_channel_controls(index, level, controls[1]);
+            if let Some(kit) = &mut self.kits[index] {
+                kit.out = out;
+            }
         }
     }
 
@@ -813,9 +854,10 @@ impl SongAudioEngine {
         for kit in self.kits.iter_mut().flatten() {
             kit.render(&mut self.buffers);
         }
+        let speed = self.speed();
         for (clips, buffer) in self.clips.iter_mut().zip(&mut self.buffers) {
             if let Some(clips) = clips {
-                clips.render(buffer);
+                clips.render(buffer, speed);
             }
         }
         if let Some(monitor) = &mut self.monitor {
@@ -854,38 +896,61 @@ impl SongAudioEngine {
     }
 
     fn process_racks(&mut self, context: ProcessContext, frames: usize) -> bool {
-        // Only the desktop's multi-core path reads the block size.
-        #[cfg(not(desktop))]
-        let _ = frames;
-        #[cfg(desktop)]
+        // Two seconds of silence at the engine's rate, after which a quiet channel's rack sleeps.
+        let hold = (f64::from(self.sample_rate) * 2.0) as u64;
+        #[cfg(multi_core)]
         if self.multi_core
             && frames >= 128
             && self.mixer.has_parallel_stage()
             && let Some(pool) = parallel::pool()
         {
-            let (mixer, buffers, instruments, audio) = (
+            let (mixer, buffers, instruments, audio, quiet, held, sustained, held_keys) = (
                 &self.mixer,
                 &mut self.buffers,
                 &mut self.instruments,
                 &mut self.audio,
+                &mut self.quiet,
+                &self.held,
+                &self.sustained,
+                &self.held_keys,
             );
+            let active: Vec<bool> = (0..buffers.len())
+                .map(|index| {
+                    channel_active(
+                        &held[index],
+                        &sustained[index],
+                        held_keys[index],
+                        &instruments[index],
+                    )
+                })
+                .collect();
             let processors = audio.channels_mut();
             let stages = mixer.stage_of();
             for stage in 0..mixer.stages().len() {
                 if let [index] = mixer.stages()[stage].as_slice() {
-                    let buffer = &mut buffers[*index];
-                    if process_rack(
-                        &mut processors[*index],
-                        &mut instruments[*index],
-                        &mut buffer.left,
-                        &mut buffer.right,
-                        context,
-                    )
-                    .is_err()
-                    {
-                        return false;
+                    let index = *index;
+                    let in_peak = peak(&buffers[index].left, &buffers[index].right);
+                    if !rack_rests(active[index], in_peak, quiet[index], hold) {
+                        let buffer = &mut buffers[index];
+                        if process_rack(
+                            &mut processors[index],
+                            &mut instruments[index],
+                            &mut buffer.left,
+                            &mut buffer.right,
+                            context,
+                        )
+                        .is_err()
+                        {
+                            return false;
+                        }
+                        let out_peak = peak(&buffers[index].left, &buffers[index].right);
+                        if !active[index] && in_peak < QUIET_PEAK && out_peak < QUIET_PEAK {
+                            quiet[index] += frames as u64;
+                        } else {
+                            quiet[index] = 0;
+                        }
                     }
-                    tap_keys(mixer, processors, buffers, *index);
+                    tap_keys(mixer, processors, buffers, index);
                     mixer.route_stage(buffers, stage);
                     continue;
                 }
@@ -894,16 +959,29 @@ impl SongAudioEngine {
                         .par_iter_mut()
                         .zip(instruments.par_iter_mut())
                         .zip(buffers.par_iter_mut())
+                        .zip(quiet.par_iter_mut())
+                        .zip(active.par_iter().map(|on| *on))
                         .enumerate()
                         .filter(|(index, _)| stages[*index] == stage)
-                        .try_for_each(|(_, ((audio, instruments), buffer))| {
-                            process_rack(
+                        .try_for_each(|(_, ((((audio, instruments), buffer), quiet), active))| {
+                            let in_peak = peak(&buffer.left, &buffer.right);
+                            if rack_rests(active, in_peak, *quiet, hold) {
+                                return Ok(());
+                            }
+                            let result = process_rack(
                                 audio,
                                 instruments,
                                 &mut buffer.left,
                                 &mut buffer.right,
                                 context,
-                            )
+                            );
+                            let out_peak = peak(&buffer.left, &buffer.right);
+                            if !active && in_peak < QUIET_PEAK && out_peak < QUIET_PEAK {
+                                *quiet += frames as u64;
+                            } else {
+                                *quiet = 0;
+                            }
+                            result
                         })
                 });
                 if result.is_err() {
@@ -918,20 +996,45 @@ impl SongAudioEngine {
         }
         // As `Mixer::mix`, each channel's rack output keying the channels it keys before its strip.
         let audio = self.audio.channels_mut();
-        let (instruments, buffers) = (&mut self.instruments, &mut self.buffers);
+        let (instruments, buffers, held, sustained, held_keys, quiet) = (
+            &mut self.instruments,
+            &mut self.buffers,
+            &self.held,
+            &self.sustained,
+            &self.held_keys,
+            &mut self.quiet,
+        );
         for &index in self.mixer.order() {
-            let buffer = &mut buffers[index];
-            let (left, right) = (&mut buffer.left, &mut buffer.right);
-            if process_rack(
-                &mut audio[index],
-                &mut instruments[index],
-                left,
-                right,
-                context,
-            )
-            .is_err()
-            {
-                return false;
+            // A channel that has been silent long enough sleeps through the segment: its
+            // buffer already holds the silence a running rack would output, and routing it
+            // on adds that silence, so nothing downstream can hear the difference.
+            let in_peak = peak(&buffers[index].left, &buffers[index].right);
+            let active = channel_active(
+                &held[index],
+                &sustained[index],
+                held_keys[index],
+                &instruments[index],
+            );
+            if !rack_rests(active, in_peak, quiet[index], hold) {
+                let buffer = &mut buffers[index];
+                let (left, right) = (&mut buffer.left, &mut buffer.right);
+                if process_rack(
+                    &mut audio[index],
+                    &mut instruments[index],
+                    left,
+                    right,
+                    context,
+                )
+                .is_err()
+                {
+                    return false;
+                }
+                let out_peak = peak(&buffers[index].left, &buffers[index].right);
+                if !active && in_peak < QUIET_PEAK && out_peak < QUIET_PEAK {
+                    quiet[index] += frames as u64;
+                } else {
+                    quiet[index] = 0;
+                }
             }
             tap_keys(&self.mixer, audio, buffers, index);
             self.mixer.route_channel(buffers, index);
@@ -1132,7 +1235,8 @@ impl AudioRenderer for SongAudioEngine {
 
     /// A tempo change without a rebuild (a tempo drag): from the next frame the transport runs at `bpm`, at the same
     /// beat. The prepared events, param timelines, loop and audio clip spans stay timed at the build's tempo and keep
-    /// their beats, as the transport's frames go by faster or slower; a running count-in keeps its beats; the
+    /// their beats, as the transport's frames go by faster or slower (a SYNC clip's sample resamples with them,
+    /// [`audio_clips::Clips::render`]); a running count-in keeps its beats; the
     /// instruments, the effects and the live keys' note effects take the tempo ([`live`]: an Arpeggiator's steps follow
     /// it, a free rate keeping its milliseconds, and Note Echo times what it makes from then on at it). During a drag
     /// The note effects' step interval is not recomputed: their prepared output is one of those compiled lists, so it
@@ -1158,6 +1262,13 @@ impl AudioRenderer for SongAudioEngine {
     fn preview(&mut self, sample: Option<(Arc<SampleData>, usize)>) {
         let rate = self.sample_rate;
         self.preview = sample.map(|(data, from)| preview::Preview::new(data, from, rate));
+    }
+
+    /// As [`Self::preview`], a count only.
+    fn preview_more(&mut self, data: Arc<SampleData>, more: bool) {
+        if let Some(preview) = &mut self.preview {
+            preview.grow(data, more);
+        }
     }
 
     fn set_live_lane(&mut self, channel: usize, notes: bool) {
@@ -1299,15 +1410,26 @@ impl AudioRenderer for SongAudioEngine {
     }
 }
 
-#[cfg(all(test, desktop))]
+#[cfg(all(test, multi_core))]
 mod parallel_tests {
     use super::*;
     use crate::song::{ChannelKind, SendState, Song, SynthKind};
 
     #[test]
     fn parallel_racks_match_sequential_through_sends_and_live_toggle() {
-        if !prepare_multi_core() {
+        // Honeydew change (#145, #156): Android has the workers too, not only the desktop.
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(prepare_multi_core(), cores >= 2);
+        if cores < 2 {
             return; // A single-core host keeps the sequential renderer.
+        }
+        // There the workers run at nice −19.
+        #[cfg(target_os = "android")]
+        {
+            // SAFETY: a plain system call on the calling worker.
+            let nice = (parallel::pool().unwrap())
+                .broadcast(|_| unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) });
+            assert!(nice.iter().all(|&n| n == -19), "{nice:?}");
         }
         let mut song = Song::default();
         song.add_channel(ChannelKind::EffectTrack);
@@ -1349,6 +1471,56 @@ mod parallel_tests {
         serial.render(&mut expected, 2);
         parallel.render(&mut actual, 2);
         assert_eq!(actual, expected);
+    }
+
+    /// A big song's CPU time per 512-frame block (10.7 ms at 48 kHz), sequential and multi-core: our demo with its
+    /// drums, bass, keys and lead stacked `HONEYDEW_BENCH_COPIES` (default 8) times, played from the start.
+    /// `cargo test --release --lib bench_stacked_demo -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_stacked_demo() {
+        let copies = std::env::var("HONEYDEW_BENCH_COPIES").map_or(8, |n| n.parse().unwrap());
+        let mut song = crate::flm::read(&crate::content::demo_songs().remove(0).1).unwrap();
+        for index in (1..song.channels.len()).rev() {
+            if matches!(
+                song.channels[index].kind,
+                ChannelKind::Synth(_) | ChannelKind::Drums
+            ) {
+                for _ in 1..copies {
+                    song.clone_channel(index);
+                }
+            }
+        }
+        if let Ok(path) = std::env::var("HONEYDEW_BENCH_SAVE") {
+            std::fs::write(path, crate::flm::write(&song).unwrap()).unwrap(); // To play it in the app.
+        }
+        let mut cache = SampleCache::default();
+        cache.load(&song, &|_| None);
+        for multi_core in [false, true] {
+            let mut engine = SongAudioEngine::with_samples(&song, 48_000.0, &cache).unwrap();
+            engine.set_multi_core(multi_core && prepare_multi_core());
+            engine.play();
+            let mut block = vec![0.0; 512 * 2];
+            // 3000 blocks: 32 s of the 35.6 s song, its intro, main part and break.
+            let mut ms: Vec<f64> = (0..3000)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    engine.render(&mut block, 2);
+                    start.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            let mean = ms.iter().sum::<f64>() / ms.len() as f64;
+            ms.sort_by(f64::total_cmp);
+            let at = |q: f64| ms[((ms.len() - 1) as f64 * q) as usize];
+            println!(
+                "{} channels, multi-core {multi_core}: mean {mean:.3} ms, median {:.3}, p95 {:.3}, p99 {:.3}, max {:.3}",
+                song.channels.len(),
+                at(0.5),
+                at(0.95),
+                at(0.99),
+                at(1.0),
+            );
+        }
     }
 }
 
@@ -1394,6 +1566,45 @@ impl SongAudioEngine {
         } else {
             0
         }
+    }
+
+    /// Output frames until the transport, playing on from where it is, reaches tick `tick`: at the live tempo, then at
+    /// each tempo the master's tempo automation sets on the way (Honeydew change, #126: an export's range plays as long
+    /// as playback does). Infinite for a tick past any frame.
+    // ponytail: a Modulator on the tempo is not counted; walk its curve too if one ever drives it.
+    pub fn frames_to_tick(&self, tick: u64) -> f64 {
+        let beat = tick as f64 / f64::from(PPQ);
+        let Ok(end) = beat_frame(beat, self.sample_rate, self.built_bpm) else {
+            return f64::INFINITY;
+        };
+        let built = f64::from(self.built_bpm);
+        let (mut at, mut bpm, mut frames) = (
+            self.frame as f64 + self.phase,
+            f64::from(self.tempo_bpm),
+            0.0,
+        );
+        let tempos = (self.actions[self.action_index..].iter()).filter_map(|event| match event {
+            ScheduledAction {
+                frame,
+                channel: 0,
+                action:
+                    Action::Param {
+                        instance_id: 0,
+                        index: TEMPO_PARAM,
+                        value,
+                    },
+            } => Some((*frame, f64::from(automated_tempo(*value) as f32))),
+            _ => None,
+        });
+        for (frame, tempo) in tempos.take_while(|&(frame, _)| frame < end) {
+            let frame = frame as f64;
+            if frame > at {
+                frames += (frame - at) * built / bpm;
+                at = frame;
+            }
+            bpm = tempo;
+        }
+        frames + (end as f64 - at).max(0.0) * built / bpm
     }
 
     /// Moves the transport on by `frames` output frames.
@@ -1592,7 +1803,7 @@ impl SongAudioEngine {
             self.note_off_params_to_initial();
             self.cover_replays += 1;
             self.cover_to(self.action_index);
-            self.release_uncovered(true);
+            self.release_uncovered(true, true);
         }
         self.restore_params(frame, true);
         self.relaunch_clips();
@@ -1626,7 +1837,7 @@ impl SongAudioEngine {
     fn release_held(&mut self) {
         let (keys, pads, input) = (&mut self.cover, &mut self.cover_pads, &mut self.cover_keys);
         cover(&[], &self.instruments, keys, pads, input);
-        self.release_uncovered(false);
+        self.release_uncovered(false, true);
     }
 
     /// Each key and pad the sequencer holds that the re-sync's cover does not cover gets its note-off (through the
@@ -1636,8 +1847,8 @@ impl SongAudioEngine {
     /// plays it; its own note-on and note-off count it, so the old hold ends here. Caveat: an instrument whose note-off
     /// releases one press of a key (the DW Sampler in Mono, which goes back to the key's earlier press still held)
     /// keeps the old voice past that note's note-off, until the key's next release; in Poly a note-off releases every
-    /// voice of its key.
-    fn release_uncovered(&mut self, now: bool) {
+    /// voice of its key. `pads`: the held pads too (a hit with no note-off holds its pad past its cover).
+    fn release_uncovered(&mut self, now: bool, pads: bool) {
         for channel in 0..self.held.len() {
             let mut uncovered = self.held_keys[channel] & !self.cover_keys[channel];
             for key in 0..=127 {
@@ -1675,7 +1886,7 @@ impl SongAudioEngine {
                     self.held[channel][row][k] = held.min(covered);
                 }
             }
-            for pad in 0..self.held_pads[channel].len() {
+            for pad in (0..self.held_pads[channel].len()).filter(|_| pads) {
                 let (held, covered) = (self.held_pads[channel][pad], self.cover_pads[channel][pad]);
                 let starts = |action| {
                     matches!(action, Action::Hit { pad: p, held: true, .. }
@@ -1790,15 +2001,20 @@ impl SongAudioEngine {
     /// position re-sync at the start, which finds nothing left to release: a note spanning the start stays silent, one
     /// starting on it plays. At a live tempo the transport goes past the end by up to an output frame's worth of
     /// frames, which it carries on from the start; the actions it passes there play next. A transport further past the
-    /// end (a seek, a loop moved before it) starts at the start.
+    /// end (a seek, a loop moved before it) starts at the start. So does one before the loop's start (PR #87: a Play or
+    /// a seek there, a loop drawn after it): whenever the transport is outside the loop, it goes back into it at once.
     fn wrap_at_loop_end(&mut self) {
         let Some((start, end)) = self.wrap_range() else {
             return;
         };
-        if self.frame < end {
+        let before = self.loop_frames.is_some() && self.frame < start;
+        if self.frame < end && !before {
             return;
         }
-        let over = (self.frame - end) as f64 + self.phase;
+        let over = match before {
+            true => f64::INFINITY,
+            false => (self.frame - end) as f64 + self.phase,
+        };
         self.release_held();
         for clips in self.clips.iter_mut().flatten() {
             clips.sampler.all_notes_off();
@@ -2125,6 +2341,36 @@ mod tests {
         assert_eq!(engine.cover_replays, 0);
         engine.seek(u64::from(PPQ));
         assert_eq!(engine.cover_replays, 1);
+    }
+
+    /// A playing transport outside the play loop goes back into it at once, from before its start (Play or a seek
+    /// there, which used to play the gap up to it first) as from past its end; stopped, it stays where it is.
+    #[test]
+    fn a_playing_transport_outside_the_loop_goes_back_to_its_start() {
+        let mut song = Song {
+            tempo_bpm: 120.0,
+            play_loop: Some((2 * PPQ, 4 * PPQ)),
+            ..Song::default()
+        };
+        song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+        let mut engine = SongAudioEngine::new(&song, 48_000.0).unwrap();
+        let start = beat_frame(2.0, 48_000.0, engine.built_bpm).unwrap();
+        let mut output = vec![0.0; 64 * 2];
+        engine.render(&mut output, 2);
+        assert_eq!(engine.frame, 0, "stopped, it stays");
+        engine.play();
+        engine.render(&mut output, 2);
+        assert_eq!(engine.frame, start + 64, "Play before the loop");
+        for (tick, why) in [(PPQ, "a seek before it"), (5 * PPQ, "a seek past it")] {
+            engine.seek(u64::from(tick));
+            engine.render(&mut output, 2);
+            assert_eq!(engine.frame, start + 64, "{why}");
+        }
+        // Inside it, it plays on.
+        engine.seek(u64::from(3 * PPQ));
+        let at = engine.frame;
+        engine.render(&mut output, 2);
+        assert_eq!(engine.frame, at + 64);
     }
 
     /// Issue #33: an instrument that takes the sustain pedal itself (a plugin) gets CC #64 as it moves, a half-pedal
@@ -2888,6 +3134,64 @@ mod tests {
         // Over the wrap at beat 2, to beat 0.25: back to the saved value, and nothing else.
         engine.render(&mut vec![0.0; 18_000 * 2], 2);
         assert_eq!(*set.lock().unwrap(), [(9, saved)]);
+    }
+
+    /// A channel silent long enough sleeps: its rack stops being processed until a note wakes
+    /// it, and its output stays silence throughout.
+    #[test]
+    fn a_long_silent_channels_rack_sleeps_until_it_sounds() {
+        use std::sync::Mutex;
+
+        /// Counts its process calls; sounds only while a note holds it.
+        struct Probe(Arc<Mutex<(usize, bool)>>);
+        impl Instrument for Probe {
+            fn set_parameter(&mut self, _: usize, _: f32) {}
+            fn note_on(&mut self, _: u8, _: f32, _: f32) {
+                self.0.lock().unwrap().1 = true;
+            }
+            fn note_off(&mut self, _: u8) {
+                self.0.lock().unwrap().1 = false;
+            }
+            fn all_notes_off(&mut self) {}
+            fn reset(&mut self) {}
+            fn process(&mut self, left: &mut [f32], right: &mut [f32], _: ProcessContext) {
+                let mut state = self.0.lock().unwrap();
+                state.0 += 1;
+                if state.1 {
+                    left.fill(0.25);
+                    right.fill(0.25);
+                }
+            }
+            fn active(&self) -> bool {
+                self.0.lock().unwrap().1
+            }
+        }
+        let mut song = Song::default();
+        song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+        let mut engine = SongAudioEngine::new(&song, 48_000.0).unwrap();
+        let state = Arc::new(Mutex::new((0usize, false)));
+        engine.instruments[1][0].1.instrument = Box::new(Probe(state.clone()));
+        engine.play();
+        let mut output = vec![0.0; 1024 * 2];
+        // Three seconds of silence: the rack runs while the channel proves itself quiet
+        // (two seconds), then sleeps — its process count stops growing.
+        for _ in 0..141 {
+            engine.render(&mut output, 2);
+        }
+        assert!(output.iter().all(|&sample| sample == 0.0));
+        let slept_at = state.lock().unwrap().0;
+        assert!(slept_at > 0);
+        for _ in 0..47 {
+            engine.render(&mut output, 2);
+        }
+        assert_eq!(state.lock().unwrap().0, slept_at);
+        assert!(engine.quiet[1] >= (48_000.0 * 2.0) as u64);
+        // A note wakes it at once, and it sounds.
+        engine.note_on(1, 60, 0.8);
+        engine.render(&mut output, 2);
+        assert!(state.lock().unwrap().0 > slept_at);
+        assert!(output.iter().any(|&sample| sample.abs() > 0.1));
+        assert_eq!(engine.quiet[1], 0);
     }
 
     /// A param set that moves another of its effect (Tremolo, ID 46: Max below Min lowers Min) leaves what the effect
