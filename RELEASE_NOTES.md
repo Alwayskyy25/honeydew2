@@ -14,6 +14,8 @@ Honeydew 0.5.6 fixes Citrus volume envelopes silencing operators, adds built-in 
 - DW Sampler. A sampler whose sample is missing now shows "Sample not found or corrupted :(" in its panel, like FL Studio Mobile, instead of controls that play nothing.
 - Loading. Opening a song now shows a "Loading..." screen until the song is ready, like FL Studio Mobile.
 - Samples. A sample that is not where a song says is now found by name anywhere in the library and put in, like FL Studio Mobile, instead of being reported missing.
+- Samples. A .wav file that holds an Ogg Vorbis stream (the old vorbis.acm kind) now loads like the .ogg it really is, instead of being rejected.
+- Playlist. An audio clip whose sample the song names "<empty>" now shows the sample's file name instead.
 - Playlist. In an empty song the add-channel + now sits below the master row, like FL Studio Mobile, instead of in the middle of the screen.
 - Lemon Sampler. Releasing a key now silences the sampler even with the volume envelope off — a one-shot sample no longer plays to its end after the key is released, like FL Studio Mobile.
 - Menu. On a phone-width panel the Project, Settings and Updates pages now keep FL Studio Mobile's clear space on both sides of their content, instead of running almost to the panel's edges; the Songs page is unchanged.

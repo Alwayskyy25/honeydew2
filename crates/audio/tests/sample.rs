@@ -972,6 +972,21 @@ fn mp3_and_ogg_vorbis_decode_in_time_and_in_tune() {
 }
 
 #[test]
+fn ogg_vorbis_in_a_wav_wrapper_decodes_as_the_plain_ogg_does() {
+    // The old `vorbis.acm` files (Rizky's sax sample, 2026-11-30): a RIFF whose fmt tag is 0x674F and
+    // whose data chunk is a whole Ogg stream. The WAV reader rejects the tag; the Ogg reader takes it.
+    let wrapped = wav(fmt(0x674F, 2, 44_100, 16), VORBIS_SINE);
+    let sample = decode(&wrapped).unwrap();
+    assert_eq!((sample.sample_rate, sample.frames()), (44_100, 4410));
+    let plain = decode(VORBIS_SINE).unwrap();
+    assert_eq!(sample.left, plain.left);
+    assert_eq!(sample.right, plain.right);
+    // A data chunk with no Ogg stream in it keeps the WAV reader's verdict.
+    let pcm_tag_only = wav(fmt(0x674F, 2, 44_100, 16), &[0; 64]);
+    assert!(decode(&pcm_tag_only).is_err());
+}
+
+#[test]
 fn ogg_flac_decodes_as_the_native_stream_does() {
     assert_eq!(decode(OGG_FLAC_SINE).unwrap(), decode(FLAC_SINE).unwrap());
 }

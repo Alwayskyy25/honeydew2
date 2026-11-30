@@ -37,6 +37,7 @@ use honeydew_audio::sample_edit::speed_ratio;
 use honeydew_audio::slicer;
 
 use crate::app::note_record;
+use crate::flm::chunk::ContentPath;
 use crate::metrics::{FontSize, Metrics};
 use crate::project_files::ProjectFiles;
 use crate::sample_cache::{self, SampleCache, Waveform};
@@ -2301,16 +2302,54 @@ fn paint_live(
 /// audio lane's clip its sample's name (MAIN@12, the file name); the channel name for any other lane, or when those
 /// are empty.
 fn clip_name<'a>(channel: &'a Channel, lane: &'a Lane, clip: &'a Clip) -> &'a str {
-    let sample = || clip.file.sample.as_deref().map_or("", |s| s.name.as_str());
+    if lane.kind == LaneKind::Audio {
+        // FL Studio Mobile stores "<empty>" as the name of a sample the song does not name
+        // (Rizky, 2026-11-30): the sample's file name says what the clip is, so it stands in
+        // for a stored name that is empty or "<empty>", in the sample's name's place.
+        let slot = clip.file.sample.as_deref();
+        let named = slot.map_or("", |slot| slot.name.as_str());
+        let usable = |name: &'a str| !name.is_empty() && name != "<empty>";
+        if usable(named) {
+            return named;
+        }
+        if let Some(stem) = slot
+            .and_then(|slot| slot.file.path.as_ref())
+            .map(path_stem)
+            .filter(|stem| usable(stem))
+        {
+            return stem;
+        }
+        if usable(&channel.name) {
+            return &channel.name;
+        }
+        return if named.is_empty() {
+            &channel.name
+        } else {
+            named
+        };
+    }
     let names = match lane.kind {
         LaneKind::Automation => [lane.file.custom_label.as_str(), lane.label.as_str()],
-        LaneKind::Audio => [sample(), ""],
         _ => ["", ""],
     };
     names
         .into_iter()
         .find(|n| !n.is_empty())
         .unwrap_or(&channel.name)
+}
+
+/// A content path's file name without its folder or extension, as a sample's display name is
+/// (`My Samples/Kick 01.wav` → `Kick 01`): a slice of the path as stored, so it borrows.
+fn path_stem(path: &ContentPath) -> &str {
+    let text = match path {
+        ContentPath::Shorthand { relative, .. } => relative.as_str(),
+        ContentPath::Plain(text) => text.as_str(),
+    };
+    let file = text.rsplit(['/', '\\']).next().unwrap_or("");
+    match file.rfind('.') {
+        Some(at) if at > 0 => &file[..at],
+        _ => file,
+    }
 }
 
 /// An audio clip's sample with its summary ([`SampleCache::waveform`]), decoded on first sight as the audio editor's
@@ -5061,6 +5100,35 @@ mod tests {
         let clip = &mut lane.clips[0];
         clip.loop_len_beats = 1e-9;
         assert!(!loops(clip));
+    }
+
+    #[test]
+    fn an_audio_clip_the_song_names_empty_shows_its_samples_file_name() {
+        // FL Studio Mobile stores "<empty>" as the name of a sample the song does not name
+        // (Rizky, 2026-11-30): the clip shows the sample's file name instead.
+        let mut song = Song::default();
+        song.channels[0].name = "<empty>".into();
+        let mut lane = Lane::new(LaneKind::Audio);
+        let clip = lane.add_clip(0, 2.0);
+        clip.file.sample = Some(Box::new(crate::song::SamplerSlot {
+            name: "<empty>".into(),
+            file: crate::song::SlotFileState {
+                path: Some(crate::flm::chunk::ContentPath::Shorthand {
+                    root: crate::flm::chunk::ContentRoot::User,
+                    relative: "My Samples/05_TSAX_LONG_C2.wav".into(),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let channel = &song.channels[0];
+        assert_eq!(clip_name(channel, &lane, &lane.clips[0]), "05_TSAX_LONG_C2");
+        // A name the song does give still wins over the file's.
+        lane.clips[0].file.sample.as_deref_mut().unwrap().name = "Sax".into();
+        assert_eq!(clip_name(channel, &lane, &lane.clips[0]), "Sax");
+        // And a clip with nothing better to show keeps the stored "<empty>".
+        lane.clips[0].file.sample = None;
+        assert_eq!(clip_name(channel, &lane, &lane.clips[0]), "<empty>");
     }
 
     #[test]

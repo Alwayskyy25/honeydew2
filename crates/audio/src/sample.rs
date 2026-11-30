@@ -4,7 +4,8 @@
 //! assets are FLAC streams. Sniffing loads the same files as picking a reader by extension with a WAV → MP3 → FLAC →
 //! OGG fallback would, given that each reader accepts only its own magic, after leading ID3v2 tags: `RIFF…WAVE`, then
 //! `fLaC`, then `OggS` (Vorbis or FLAC inside), and MP3, which
-//! has no reliable magic, takes everything else. A RIFF the WAV reader rejects goes on to MP3 (MP3 in WAV). WAV chunks,
+//! has no reliable magic, takes everything else. A RIFF the WAV reader rejects goes on to the stream its data
+//! chunk holds, if it holds one (Ogg Vorbis in WAV, the old `vorbis.acm` files), and to MP3 (MP3 in WAV). WAV chunks,
 //! FLAC's `FLSM` metadata block and Ogg pages (RFC 3533) are parsed by hand; FLAC, MP3 and Vorbis
 //! packets go to symphonia. Samples stay f32 at the native rate, never normalised. Input is hostile: every length is
 //! checked, symphonia never sees a metadata block or a setup header that would make it allocate from an unchecked
@@ -196,10 +197,16 @@ fn decode_run(bytes: &[u8], run: &mut Run<'_>) -> Result<SampleData, DecodeError
     let bytes = without_id3v2(bytes);
     let mp3 = |run: &mut Run<'_>| guarded("MP3 decoder panicked", || decode_mp3(bytes, run));
     match (bytes.get(..4), bytes.get(8..12)) {
-        // A RIFF the WAV reader rejects (MP3 in WAV is format tag 0x55) goes on to the MP3 reader. If that finds
-        // nothing either, the WAV reader's error stands.
+        // A RIFF the WAV reader rejects goes on to the readers of what its data chunk holds: an Ogg stream
+        // (Ogg Vorbis in WAV is format tag 0x674F, the old `vorbis.acm` files — Rizky's sax sample, 2026-11-30)
+        // to the Ogg reader, MP3 in WAV (format tag 0x55) to the MP3 reader. If neither finds anything, the
+        // WAV reader's error stands.
         (Some(b"RIFF"), Some(b"WAVE")) => match decode_wav(&bytes[12..], run) {
             Err(error @ (DecodeError::Unsupported | DecodeError::Malformed(_))) => {
+                if let Some(ogg) = ogg_in_wav(&bytes[12..]) {
+                    return guarded("Ogg decoder panicked", || decode_ogg(ogg, run))
+                        .map_err(|_| error);
+                }
                 mp3(run).map_err(|_| error)
             }
             result => result,
@@ -289,6 +296,15 @@ const KSDATAFORMAT_GUID_TAIL: [u8; 14] = [
 
 /// Walks the chunks to the end of the bytes (the RIFF size is ignored). A chunk cut short by the end of the file,
 /// `data` included, keeps what is there.
+/// The Ogg stream a WAV wrapper's `data` chunk holds, where it holds one (Ogg Vorbis in WAV): from the
+/// first `OggS` in the chunk on. `None` when the chunk holds anything else, as a PCM or MP3 data chunk does
+/// (a stray `OggS` in PCM bytes is possible in principle; the Ogg reader then fails and the WAV error stands).
+fn ogg_in_wav(chunks: &[u8]) -> Option<&[u8]> {
+    let (_, data) = riff_chunks(chunks).find(|(id, _)| *id == b"data")?;
+    let at = data.windows(4).position(|window| window == b"OggS")?;
+    Some(&data[at..])
+}
+
 fn decode_wav(chunks: &[u8], run: &mut Run<'_>) -> Result<SampleData, DecodeError> {
     let (mut fmt, mut data, mut meta) = (None, None, SampleMeta::default());
     for (id, body) in riff_chunks(chunks) {
