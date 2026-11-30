@@ -1230,14 +1230,14 @@ impl EqState {
                         hz,
                         q,
                         left_gain,
-                        sample_rate * 2.0,
+                        sample_rate,
                     );
                     self.bands[i][1].set_parametric_response(
                         response,
                         hz,
                         q,
                         right_gain,
-                        sample_rate * 2.0,
+                        sample_rate,
                     );
                 }
                 EqKind::Tuned => {

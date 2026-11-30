@@ -438,12 +438,27 @@ impl Drag {
         (self.clips.iter()).all(|&(r, _, last)| find(song, r).is_some_and(|c| Span::of(c) == last))
     }
 
+    /// The scale this drag has reached on clip `r` while it is a third-handle (Scale) drag: the factor the
+    /// sample's stretch will be multiplied by at the drag's end (`scale_sample`), so the waveform can be
+    /// drawn with it live, as FL Studio Mobile draws it, instead of only snapping to it on release. 1 for
+    /// any other drag or clip.
+    fn preview_scale(&self, r: ClipRef) -> f64 {
+        if self.part == Part::Scale
+            && let [(target, orig, last)] = &self.clips[..]
+            && *target == r
+            && orig.visible > 0.0
+        {
+            return last.visible / orig.visible;
+        }
+        1.0
+    }
+
     /// The drag's end: the third handle scales the clip's sample with it.
     fn scale_sample(&self, song: &mut Song, samples: &mut SampleCache, files: &ProjectFiles) {
         if let (Part::Scale, [(r, orig, last)]) = (self.part, &self.clips[..]) {
             let tempo = song.tempo_bpm;
             let sample = find(song, *r)
-                .and_then(|c| audio_wave(samples, files, c, tempo))
+                .and_then(|c| audio_wave(samples, files, c, tempo, 1.0))
                 .map(|(source, _)| (source.data.frames(), source.data.sample_rate));
             if let Some(sample) = sample {
                 stretch_clip(song, *r, sample, last.visible / orig.visible);
@@ -613,7 +628,8 @@ impl Clips {
             if let Some(clip) = find(app.song, r).filter(|_| !takes.iter().any(live)) {
                 let silent =
                     preview.is_some_and(|k| (k.channel, k.lane, k.id) != (r.channel, r.lane, r.id));
-                let wave = audio_wave(&mut app.audio.samples, app.files, clip, tempo);
+                let scale = self.drag.as_ref().map_or(1.0, |d| d.preview_scale(r));
+                let wave = audio_wave(&mut app.audio.samples, app.files, clip, tempo, scale);
                 let channel = &app.song.channels[r.channel];
                 let pick = self.pick.filter(|p| p.0 == r).map_or(0, |p| p.1);
                 let look = Look {
@@ -1680,7 +1696,7 @@ impl Clips {
             return false;
         };
         let tempo = app.song.tempo_bpm;
-        let mut sample = || audio_wave(&mut app.audio.samples, app.files, clip, tempo);
+        let mut sample = || audio_wave(&mut app.audio.samples, app.files, clip, tempo, 1.0);
         let bpm = match self.page {
             MorePage::Tempo(bpm) => bpm,
             _ => tempo,
@@ -1988,7 +2004,8 @@ pub(crate) fn paint_handle(
 /// The third handle's scale of an audio clip by `k`, its sample `frames` long at `rate` (as the audio editor's stretch
 /// handle, `Action::Stretch`): the sample's length L, its STR1 stretch × its length at the song tempo, becomes k·L
 /// (clamped as the editor clamps it), with the STR1 ratio for that and SYNC on; the clip keeps the visible length the
-/// drag gave it. Whether the song changed.
+/// drag gave it, and its content offset scales by the same factor the length actually grew by, so a clip cut into
+/// the sample keeps the part it framed. Whether the song changed.
 fn stretch_clip(song: &mut Song, r: ClipRef, (frames, rate): (usize, u32), k: f64) -> bool {
     let tempo = song.tempo_bpm;
     let Some(clip) = find(song, r) else {
@@ -2009,6 +2026,12 @@ fn stretch_clip(song: &mut Song, r: ClipRef, (frames, rate): (usize, u32), k: f6
     let changed = audio_editor::apply(song, (r.channel, r.lane, r.id), &stretched);
     if let Some(clip) = find_mut(song, r) {
         clip.visible_len_beats = visible;
+        // The content axis grew by len/(stretch·src) (the clamp included): the offset, in content beats,
+        // grows with it, wrapped into the loop the stretch left.
+        let axis = len / (stretch * src);
+        if axis != 1.0 && clip.offset_beats != 0.0 {
+            clip.offset_beats = wrap(clip.offset_beats * axis, clip.loop_len_beats);
+        }
     }
     changed
 }
@@ -2353,13 +2376,15 @@ fn path_stem(path: &ContentPath) -> &str {
 }
 
 /// An audio clip's sample with its summary ([`SampleCache::waveform`]), decoded on first sight as the audio editor's
-/// is, and where it sits on the content time axis (the editor's [`Wave`]: Speed, a SYNC stretch, REV). `None` for a
-/// clip without a sample, a sample that is missing, or one with no playable rate.
+/// is, and where it sits on the content time axis (the editor's [`Wave`]: Speed, a SYNC stretch, REV). `scale` is a
+/// live preview multiplier on the stretch (a Scale drag in flight, [`Drag::preview_scale`]); 1 outside one. `None`
+/// for a clip without a sample, a sample that is missing, or one with no playable rate.
 fn audio_wave(
     samples: &mut SampleCache,
     files: &ProjectFiles,
     clip: &Clip,
     tempo: f64,
+    scale: f64,
 ) -> Option<(Waveform, Wave)> {
     let slot = clip.file.sample.as_deref()?;
     let source = samples.waveform(slot, &sample_cache::reader(files))?;
@@ -2369,7 +2394,7 @@ fn audio_wave(
         rate,
         tempo,
         slot.params[SPEED],
-        stretch_of(slot),
+        stretch_of(slot) * scale,
         slot.file.reverse,
     );
     (wave.per_beat > 0.0 && wave.per_beat.is_finite()).then_some((source, wave))
@@ -5587,6 +5612,80 @@ mod tests {
         assert_eq!(
             (clip.file.source_len_beats, clip.visible_len_beats),
             (3.0, 1.5)
+        );
+    }
+
+    #[test]
+    fn the_third_handle_keeps_a_cut_clips_framed_part() {
+        // The third-handle test's sample (4 beats at 120 BPM), but the clip is cut one beat in: offset 1,
+        // visible 3 of the 4-beat loop. Its drag scales it by 1.5 (the drag has set the visible length to
+        // 4.5): the offset scales by the same factor, so the clip still frames source beats 1..4 — the
+        // part it was cut to — only slower.
+        let (mut song, _) = three_tracks();
+        song.tempo_bpm = 120.0;
+        let clip = song.channels[2].lanes[0].add_clip(0, 4.0);
+        clip.file.sample = Some(Box::default());
+        clip.offset_beats = 1.0;
+        clip.visible_len_beats = 4.5;
+        let r = ClipRef {
+            channel: 2,
+            lane: 0,
+            id: 1,
+        };
+        assert!(stretch_clip(&mut song, r, (88_200, 44_100), 1.5));
+        let clip = &song.channels[2].lanes[0].clips[0];
+        let slot = clip.file.sample.as_deref().unwrap();
+        assert_eq!(slot.file.stretch_ratio, 1.5);
+        assert_eq!(clip.offset_beats, 1.5);
+        let stretch = stretch_of(slot);
+        assert_eq!(clip.offset_beats / stretch, 1.0);
+        assert_eq!((clip.offset_beats + clip.visible_len_beats) / stretch, 4.0);
+    }
+
+    #[test]
+    fn a_scale_drags_preview_factor_is_its_visible_ratio() {
+        let r = ClipRef {
+            channel: 2,
+            lane: 0,
+            id: 1,
+        };
+        let span = |visible: f64| Span {
+            start: 0,
+            visible,
+            offset: 0.0,
+        };
+        let drag = |part, clips| Drag {
+            part,
+            clips,
+            from: 0.0,
+            edited: false,
+            y: 0.0,
+            rows_down: 0,
+            visit: None,
+            before: None,
+        };
+        let scaling = drag(Part::Scale, vec![(r, span(4.0), span(6.0))]);
+        assert_eq!(scaling.preview_scale(r), 1.5);
+        // Another clip, an end drag and a multi-clip drag all preview at 1 (no live stretch).
+        assert_eq!(
+            scaling.preview_scale(ClipRef {
+                channel: 2,
+                lane: 0,
+                id: 2
+            }),
+            1.0
+        );
+        assert_eq!(
+            drag(Part::End, vec![(r, span(4.0), span(6.0))]).preview_scale(r),
+            1.0
+        );
+        assert_eq!(
+            drag(
+                Part::Scale,
+                vec![(r, span(4.0), span(6.0)), (r, span(4.0), span(6.0))]
+            )
+            .preview_scale(r),
+            1.0
         );
     }
 

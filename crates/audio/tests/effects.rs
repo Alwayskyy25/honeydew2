@@ -208,6 +208,46 @@ fn flat_equalizers_leave_audio_unchanged() {
 }
 
 #[test]
+fn equalizer_bands_realise_their_designed_gain_and_frequency() {
+    // A sine at a band's frequency, measured once the transient settles, must come out at the
+    // band's designed gain: a +6 dB band (normalised 0.75 on the -12..=12 dB scale) multiplies
+    // by 10^(6/20) ~= 1.995, not by twice that in dB. The parametric band must also peak at its
+    // designed frequency (0.47014937 -> 2^(5 + 9.25v) = 652 Hz), not an octave below it.
+    fn sine_amplitude(id: u16, params: &[(usize, f32)], hz: f32) -> f32 {
+        let mut effect = AudioEffect::new(id, CTX.sample_rate).unwrap();
+        settle_common(&mut effect);
+        for (index, value) in params {
+            effect.set_parameter(*index, *value).unwrap();
+        }
+        let frames = 48_000;
+        let mut left: Vec<f32> = (0..frames)
+            .map(|i| (2.0 * std::f32::consts::PI * hz * i as f32 / CTX.sample_rate).sin())
+            .collect();
+        let mut right = left.clone();
+        effect.process(&mut left, &mut right, CTX).unwrap();
+        left[frames * 3 / 4..]
+            .iter()
+            .fold(0.0_f32, |m, s| m.max(s.abs()))
+    }
+    let graphic = sine_amplitude(7, &[(4, 0.75)], 750.0);
+    assert!(
+        (graphic - 1.995).abs() < 0.1,
+        "graphic 750 Hz +6 dB band gave {graphic}"
+    );
+    let band = [(1, 0.75), (2, 0.47014937), (3, 0.5)];
+    let at_design = sine_amplitude(3, &band, 652.0);
+    assert!(
+        (at_design - 1.995).abs() < 0.15,
+        "parametric +6 dB band at its 652 Hz design frequency gave {at_design}"
+    );
+    let octave_below = sine_amplitude(3, &band, 326.0);
+    assert!(
+        octave_below < at_design - 0.1,
+        "parametric band must not peak an octave low: {octave_below} at 326 Hz vs {at_design} at 652 Hz"
+    );
+}
+
+#[test]
 fn parametric_equalizer_can_target_only_the_left_channel() {
     let mut effect = AudioEffect::new(3, CTX.sample_rate).unwrap();
     settle_common(&mut effect);

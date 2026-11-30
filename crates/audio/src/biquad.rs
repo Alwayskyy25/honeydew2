@@ -64,7 +64,7 @@ impl Biquad {
             self.a2 = 0.0;
             return;
         }
-        let a = 10.0_f32.powf(gain_db * 0.05);
+        let a = 10.0_f32.powf(gain_db * 0.025);
         let omega = (frequency * std::f32::consts::TAU.next_down() / sample_rate).clamp(0.0, 3.0);
         let (sin, cos) = omega.sin_cos();
         let alpha = sin * (0.346_573_6 * bandwidth * omega / sin).sinh();

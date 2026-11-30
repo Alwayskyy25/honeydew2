@@ -29,3 +29,5 @@ Honeydew 0.5.6 fixes Citrus volume envelopes silencing operators, adds built-in 
 - Drum editor. Each pad strip now shows a level meter under its Level slider that moves while the drum sounds, like FL Studio Mobile.
 - Playback. A channel that has been silent for two seconds now sleeps — its instruments and effects stop running until it sounds again — so large projects use far less CPU.
 - DW Sampler. Playback now interpolates cubically, like the SoundFont Player's high quality, so a sample pitched down keeps its character instead of rippling.
+- Equalizer. The Graphic EQ, the parametric Equalizer and the Waveshaper's EQ now apply the gain their bands are set to — every band used to sound twice as strong in dB — and the parametric Equalizer's bands now sit at the frequency their knobs show, instead of an octave below it.
+- Playlist. An audio clip's waveform now stretches live while its stretch handle is dragged, like FL Studio Mobile, instead of only when the handle is released; and stretching a trimmed clip keeps the part it was trimmed to, instead of bringing the trimmed-off audio back.
