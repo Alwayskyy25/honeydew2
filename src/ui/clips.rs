@@ -1,9 +1,10 @@
 //! Playlist clips. Each track row shows its lane's clips as [`paint_clip`] draws them, rounded boxes: the current clip
 //! has the light outline. The selection (one clip, or a marquee's group) is one pulsing `text` box with its capsule
 //! handles (start, end, and a bar under an audio clip that does not loop, [`paint_handle`]) and the floating `Copy`,
-//! `Delete`, `Snap`, `Edit`, `More...` above it. Dragging a clip moves it, dragging a handle resizes it (each clip of a
+//! `Duplicate`, `Delete`, `Snap`, `Edit`, `More...` above it: `Copy` fills the clipboard, `Duplicate` (#68)
+//! puts a copy right after the selection. Dragging a clip moves it, dragging a handle resizes it (each clip of a
 //! group). Positions snap to the ruler's Snap unit (its mode, Auto by the zoom); with Snap off, drags go to whole ticks
-//! while the insert menu, `Copy` and `Snap` keep the mode's unit. Clips drag between tracks of any channel by lane
+//! while the insert menu, `Duplicate` and `Snap` keep the mode's unit. Clips drag between tracks of any channel by lane
 //! kind ([`Clips::drag_rows`]).
 //!
 //! Gestures, each decided from its touch-down by the shared law ([`gesture::is_long`], [`gesture::left_calm`]):
@@ -32,8 +33,11 @@ use eframe::egui::{
     pos2, vec2,
 };
 use honeydew_audio::drums::SPEED;
+use honeydew_audio::sample_edit::speed_ratio;
+use honeydew_audio::slicer;
 
 use crate::app::note_record;
+use crate::flm::chunk::ContentPath;
 use crate::metrics::{FontSize, Metrics};
 use crate::project_files::ProjectFiles;
 use crate::sample_cache::{self, SampleCache, Waveform};
@@ -50,11 +54,12 @@ use crate::ui::buttons::bubble_button;
 use crate::ui::edit_keys::{self, EditKey};
 use crate::ui::graph_lane::{grow, press_growth};
 use crate::ui::insert::{self, Tap};
-use crate::ui::main_screen::track_rows;
+use crate::ui::main_screen::{COLLAPSED_ROW, TrackRow, track_rows};
 use crate::ui::piano_roll::notes::{Snap, auto_grid};
 use crate::ui::popup::{self, PopupItem};
 use crate::ui::preview::ClipKey;
 use crate::ui::step_seq::pop_in;
+use crate::ui::tempo::{step_bpm, transport_bpm_text};
 use crate::ui::views::{AppCtx, Nav, Overlay, message};
 use crate::ui::widgets::truncated;
 use crate::ui::{UiCtx, gesture, primary_down_live};
@@ -311,6 +316,8 @@ pub struct Clips {
     drag: Option<Drag>,
     /// The `More...` dropdown is open, centred here.
     more: Option<Pos2>,
+    /// The page it shows: `Chop...` and `Match tempo...` turn it into theirs.
+    page: MorePage,
     /// The floating buttons over the selected clip.
     pub(crate) row: FloatingRow,
     /// The selection fill's phase p, a drawn frame's step on per frame the selection shows.
@@ -449,14 +456,16 @@ impl Drag {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClipOp {
     Copy,
+    Duplicate,
     Delete,
     Snap,
     Edit,
     More,
 }
 
-const OPS: [(ClipOp, &str); 5] = [
+const OPS: [(ClipOp, &str); 6] = [
     (ClipOp::Copy, "Copy"),
+    (ClipOp::Duplicate, "Duplicate"),
     (ClipOp::Delete, "Delete"),
     (ClipOp::Snap, "Snap"),
     (ClipOp::Edit, "Edit"),
@@ -470,7 +479,7 @@ impl Clips {
     /// ([`paint_take`]), a notes or drums take's clip with its notes as they record ([`paint_live`], Honeydew's own).
     /// Song edits are reported through `app.song_edited`; a clip's `Edit`, or a double tap on it, returns its editor's
     /// navigation, as does `New Clip` on an audio track (the sample picker). The insert menu,
-    /// `Copy` and `Snap` round to `snap`'s unit (round(beat/unit)·unit), and drags too while it is on (whole ticks
+    /// `Duplicate` and `Snap` round to `snap`'s unit (round(beat/unit)·unit), and drags too while it is on (whole ticks
     /// while off).
     #[allow(clippy::too_many_arguments)]
     pub fn show(
@@ -1016,7 +1025,7 @@ impl Clips {
     /// The keymap's editing actions while the playlist holds the keyboard (`ui/edit_keys.rs`), on the selected clip or
     /// the group as the floating row's: `copy` puts them on the clip clipboard, `cut` too, `cut` and `delete` remove
     /// them, `paste` adds the clipboard at the grid cursor ([`paste_clips`]), `open` selects the clip at the cursor
-    /// (`Select clip`, no edit) or else is `Add clip` there (`New Clip`'s rule, note and drum tracks only),
+    /// (`Select clip`, no edit) or else is `Add clip` there (`New Clip`'s rule, note, drum and automation tracks),
     /// `close` deselects; `selectAll` is the piano roll's only. Each edit is one final edit; each action hides the
     /// floating row and the insert menu. Called after the playlist's popups, which take Escape first; nothing during a
     /// touch. `snap` is the grid in ticks.
@@ -1059,7 +1068,7 @@ impl Clips {
             }
             EditKey::Open => {
                 let bar = app.song.time_sig.bar_beats();
-                let takes = |l: &Lane| matches!(l.kind, LaneKind::Notes | LaneKind::Drums);
+                let takes = |l: &Lane| l.kind != LaneKind::Audio;
                 // `Select clip` on a clip at the cursor, else `Add clip`.
                 let spans = |c: &&Clip| f64::from(c.start_tick) <= tick && tick < end_tick(c);
                 let on = (app.song.channels.get(channel))
@@ -1207,7 +1216,9 @@ impl Clips {
     /// The insert menu while it shows ([`insert::show`]): `New Clip` and `Paste` over its track's row at its snapped
     /// tick, the insert cursor across the row. `New Clip` adds a one-bar clip there on a note or drum track
     /// ([`add_clip`]), the current, selected clip; on an audio track it opens the sample picker, whose first pick makes
-    /// the clip there. An automation track takes no new clip, so there it is dimmed. `Paste` pastes the clip clipboard
+    /// the clip there. Honeydew change (GitHub #124): an automation track, as an effect track's or the
+    /// master's, takes one too, an empty one-bar clip driving the track's target (there the channel's Level), where the
+    /// original dims `New Clip`. `Paste` pastes the clip clipboard
     /// there ([`paste_clips`]), selecting the copies; it is dimmed while the clipboard is empty. Any other press hides
     /// the menu, as does a track that went. Returns whether this frame's press is on it, and the picker to open.
     #[allow(clippy::too_many_arguments)]
@@ -1231,11 +1242,7 @@ impl Clips {
         let kind = (app.song.channels.get(channel))
             .and_then(|c| c.lanes.get(lane))
             .map(|l| l.kind);
-        let new = matches!(
-            kind,
-            Some(LaneKind::Notes | LaneKind::Drums | LaneKind::Audio)
-        );
-        let items = [("New Clip", new), ("Paste", !self.clipboard.is_empty())];
+        let items = [("New Clip", true), ("Paste", !self.clipboard.is_empty())];
         let at = (axis.x(tick), row.y_range(), row.y_range());
         let tap = insert::show(ui, &app.cx, Id::new("clip_insert"), grid, at, &items);
         let mut nav = None;
@@ -1568,8 +1575,8 @@ impl Clips {
         let targets = self.targets();
         let &first = targets.first()?;
         match OPS[i].0 {
-            ClipOp::Copy => {
-                self.copy_selection(app.song);
+            ClipOp::Copy => self.copy_selection(app.song),
+            ClipOp::Duplicate => {
                 let copies = copy_clips(app.song, &targets, snap);
                 self.set_selection(copies);
                 app.song_edited(true);
@@ -1590,7 +1597,7 @@ impl Clips {
             }
             // The group's `Edit` opens its first clip's editor.
             ClipOp::Edit => return Some(first.edit()),
-            ClipOp::More => self.more = Some(center),
+            ClipOp::More => (self.more, self.page) = (Some(center), MorePage::Main),
         }
         None
     }
@@ -1605,10 +1612,17 @@ impl Clips {
         };
         let playhead = app.snapshot.map_or(0, |s| s.transport_tick);
         let clips: Vec<&Clip> = targets.iter().filter_map(|&r| find(app.song, r)).collect();
-        let items = more_items(&clips, playhead);
+        let (name, items) = match self.page {
+            MorePage::Main => (
+                "clip_more",
+                more_items(&clips, playhead, can_combine(app.song, &targets)),
+            ),
+            MorePage::Chop => ("clip_chop", chop_items()),
+            MorePage::Tempo(bpm) => ("clip_tempo", tempo_items(bpm, app.song.tempo_bpm)),
+        };
         let result = popup::show(
             ui.ctx(),
-            Id::new("clip_more"),
+            Id::new(name),
             center,
             app.regions.screen,
             &items,
@@ -1620,7 +1634,7 @@ impl Clips {
             ui.ctx().request_repaint();
         }
         let mut edited = false;
-        for r in targets {
+        for &r in &targets {
             let Some(lane) = lane_mut(app.song, r.channel, r.lane) else {
                 continue;
             };
@@ -1637,11 +1651,85 @@ impl Clips {
                 _ => false,
             };
         }
+        if result.selected == Some(MoreOp::Combine) {
+            let combined = combine(app.song, &targets);
+            edited = !combined.is_empty();
+            if edited {
+                self.set_selection(combined);
+            }
+        }
+        edited |= self.audio_page(app, first, center, result.selected);
         if edited {
             app.song_edited(true);
         }
         (result.selected == Some(MoreOp::ReplaceSample))
             .then(|| Nav::Open(Overlay::ReplaceSamplePicker(first.into())))
+    }
+
+    /// The audio clip `r`'s `More...` picks (#91): `Chop...` and `Match tempo...` show their pages in
+    /// place of the menu at `center` (the sample's tempo detected, [`slicer::tempo`], else the song's); a step moves
+    /// that tempo; a chop or the match edits the clip, the chop's pieces then selected. Whether the song changed.
+    fn audio_page(
+        &mut self,
+        app: &mut AppCtx,
+        r: ClipRef,
+        center: Pos2,
+        op: Option<MoreOp>,
+    ) -> bool {
+        let (Some(op), Some(clip)) = (op, find(app.song, r)) else {
+            return false;
+        };
+        let tempo = app.song.tempo_bpm;
+        let mut sample = || audio_wave(&mut app.audio.samples, app.files, clip, tempo);
+        let bpm = match self.page {
+            MorePage::Tempo(bpm) => bpm,
+            _ => tempo,
+        };
+        // The tempo dial's range, as its steps keep to.
+        let (lo, hi) = crate::ui::main_menu::TEMPO_RANGE;
+        self.page = match op {
+            MoreOp::Chop => MorePage::Chop,
+            MoreOp::MatchTempo => MorePage::Tempo(
+                (sample())
+                    .and_then(|(s, _)| slicer::tempo(&s.data))
+                    .unwrap_or(tempo),
+            ),
+            MoreOp::TempoStep(step) => MorePage::Tempo(step_bpm(bpm, f64::from(step))),
+            MoreOp::TempoHalf => MorePage::Tempo((bpm / 2.0).max(lo)),
+            MoreOp::TempoDouble => MorePage::Tempo((bpm * 2.0).min(hi)),
+            MoreOp::TempoMatch => {
+                let Some((s, _)) = sample() else {
+                    return false;
+                };
+                return match_tempo(app.song, r, (s.data.frames(), s.data.sample_rate), bpm);
+            }
+            MoreOp::ChopEvery(_) | MoreOp::ChopTransients => {
+                let ticks = match op {
+                    MoreOp::ChopEvery(n) => every_ticks(clip, 1.0 / f64::from(n)),
+                    _ => {
+                        let Some((s, wave)) = sample() else {
+                            return false;
+                        };
+                        // A reversed sample's frames play mirrored.
+                        let at = |f: usize| if wave.reversed { wave.frames - f } else { f };
+                        let beats: Vec<f64> = (slicer::detect(&s.data, TRANSIENTS).iter())
+                            .map(|&f| at(f) as f64 / wave.per_beat)
+                            .collect();
+                        play_ticks(clip, &beats)
+                    }
+                };
+                let Some(lane) = lane_mut(app.song, r.channel, r.lane) else {
+                    return false;
+                };
+                let pieces = chop(lane, r.id, ticks);
+                let changed = pieces.len() > 1;
+                self.set_selection(pieces.into_iter().map(|id| ClipRef { id, ..r }).collect());
+                return changed;
+            }
+            _ => return false,
+        };
+        self.more = Some(center);
+        false
     }
 }
 
@@ -1653,19 +1741,26 @@ fn list_top(song: &Song, rows: &[(usize, usize, Rect)], px: f32, show_hidden: bo
     let Some(&(channel, lane, first)) = rows.first() else {
         return 0.0;
     };
-    let above = (track_rows(song, show_hidden).iter())
+    let above: f32 = (track_rows(song, show_hidden).iter())
         .take_while(|t| (t.channel, t.lane) != (channel, lane))
-        .count();
-    first.top() - above as f32 * pitch(rows, px)
+        .map(TrackRow::rows)
+        .sum();
+    first.top() - above * pitch(song, rows, px)
 }
 
-/// The rows' pitch: the lane rects leave out the device pixel `px` of gap under each row.
-fn pitch(rows: &[(usize, usize, Rect)], px: f32) -> f32 {
-    match rows {
-        [a, b, ..] => b.2.top() - a.2.top(),
-        [a] => a.2.height() + px,
-        [] => 0.0,
-    }
+/// A full row's pitch: the lane rects leave out the device pixel `px` of gap under each row, and a collapsed track's is
+/// [`COLLAPSED_ROW`] of a row (#83).
+fn pitch(song: &Song, rows: &[(usize, usize, Rect)], px: f32) -> f32 {
+    let Some(&(channel, lane, rect)) = rows.first() else {
+        return 0.0;
+    };
+    let lane = song.channels.get(channel).and_then(|c| c.lanes.get(lane));
+    let share = if lane.is_some_and(|l| l.collapsed) {
+        COLLAPSED_ROW
+    } else {
+        1.0
+    };
+    (rect.height() + px) / share
 }
 
 /// The selection box of the clips `sel`: their earliest start to their latest end, from the top of the first selected
@@ -1680,14 +1775,14 @@ fn selection_box(
     show_hidden: bool,
 ) -> Option<Rect> {
     let tracks = track_rows(song, show_hidden);
-    let (top, pitch) = (list_top(song, rows, px, show_hidden), pitch(rows, px));
+    let (top, pitch) = (list_top(song, rows, px, show_hidden), pitch(song, rows, px));
     (sel.iter())
         .filter_map(|&r| {
             let clip = find(song, r)?;
             let i = (tracks.iter()).position(|t| (t.channel, t.lane) == (r.channel, r.lane))?;
-            let y = top + i as f32 * pitch;
+            let y = top + tracks[..i].iter().map(TrackRow::rows).sum::<f32>() * pitch;
             let x = axis.x(f64::from(clip.start_tick))..=axis.x(end_tick(clip));
-            Some(Rect::from_x_y_ranges(x, y..=y + pitch))
+            Some(Rect::from_x_y_ranges(x, y..=y + tracks[i].rows() * pitch))
         })
         .reduce(Rect::union)
         .filter(|_| !rows.is_empty())
@@ -2016,7 +2111,8 @@ impl Look {
 /// 5. its loop repeats ([`repeats`]): a `background` triangle pointing down at each one's start from the second on,
 ///    and the miniature of the notes ([`notes`]), automation ([`automation`]) or sample (`wave`, [`waveform`]) in the
 ///    content rect, 0.7 U below the box's top to 6t above its bottom, in the tint ([`tint`]): notes by velocity, the
-///    rest at [`CURVE_TINT`], a dimmed repeat ([`Look::dims`]) at 0. A loop narrower than a pixel draws no repeats.
+///    rest at [`CURVE_TINT`], a dimmed repeat ([`Look::dims`]) at 0. A loop narrower than a pixel draws no repeats, and
+///    a collapsed track's clip none (#83): its name alone.
 #[allow(clippy::too_many_arguments)]
 fn paint_clip(
     painter: &Painter,
@@ -2062,6 +2158,9 @@ fn paint_clip(
             content.to_color32(),
             NAME_K,
         );
+    }
+    if lane.collapsed {
+        return;
     }
 
     let seen = body.clip_rect();
@@ -2203,16 +2302,54 @@ fn paint_live(
 /// audio lane's clip its sample's name (MAIN@12, the file name); the channel name for any other lane, or when those
 /// are empty.
 fn clip_name<'a>(channel: &'a Channel, lane: &'a Lane, clip: &'a Clip) -> &'a str {
-    let sample = || clip.file.sample.as_deref().map_or("", |s| s.name.as_str());
+    if lane.kind == LaneKind::Audio {
+        // FL Studio Mobile stores "<empty>" as the name of a sample the song does not name
+        // (Rizky, 2026-11-30): the sample's file name says what the clip is, so it stands in
+        // for a stored name that is empty or "<empty>", in the sample's name's place.
+        let slot = clip.file.sample.as_deref();
+        let named = slot.map_or("", |slot| slot.name.as_str());
+        let usable = |name: &'a str| !name.is_empty() && name != "<empty>";
+        if usable(named) {
+            return named;
+        }
+        if let Some(stem) = slot
+            .and_then(|slot| slot.file.path.as_ref())
+            .map(path_stem)
+            .filter(|stem| usable(stem))
+        {
+            return stem;
+        }
+        if usable(&channel.name) {
+            return &channel.name;
+        }
+        return if named.is_empty() {
+            &channel.name
+        } else {
+            named
+        };
+    }
     let names = match lane.kind {
         LaneKind::Automation => [lane.file.custom_label.as_str(), lane.label.as_str()],
-        LaneKind::Audio => [sample(), ""],
         _ => ["", ""],
     };
     names
         .into_iter()
         .find(|n| !n.is_empty())
         .unwrap_or(&channel.name)
+}
+
+/// A content path's file name without its folder or extension, as a sample's display name is
+/// (`My Samples/Kick 01.wav` → `Kick 01`): a slice of the path as stored, so it borrows.
+fn path_stem(path: &ContentPath) -> &str {
+    let text = match path {
+        ContentPath::Shorthand { relative, .. } => relative.as_str(),
+        ContentPath::Plain(text) => text.as_str(),
+    };
+    let file = text.rsplit(['/', '\\']).next().unwrap_or("");
+    match file.rfind('.') {
+        Some(at) if at > 0 => &file[..at],
+        _ => file,
+    }
 }
 
 /// An audio clip's sample with its summary ([`SampleCache::waveform`]), decoded on first sight as the audio editor's
@@ -2278,15 +2415,30 @@ fn waveform(
         let x0 = (axis.x(a) / px).floor() * px;
         let width = ((axis.x(b) - x0) / px).ceil() as usize;
         let left = (axis.tick(x0) - at) / ppq;
-        let mut mesh = Mesh::default();
-        for ((samples, summary), &row) in source.channels().zip(&rows) {
-            let cols = columns(samples, summary, wave, left, beats_per_px, width);
-            for (i, peak) in cols.into_iter().enumerate() {
-                add_column(&mut mesh, x0 + i as f32 * px, peak, row, px, ink);
-            }
-        }
-        painter.add(mesh);
+        let span = ((left, beats_per_px), (x0, width));
+        painter.add(wave_mesh(source, wave, &rows, span, px, ink));
     }
+}
+
+/// The waveform's columns: `width` device-pixel columns (`px` wide) from `x0`, the first at content beat `left` and
+/// each `beats_per_px` on, of every channel ([`columns`]) about its row of `rows` ([`wave_rows`]), in `ink`. The sample
+/// strip draws its whole file with them too (Honeydew change, #124).
+pub(crate) fn wave_mesh(
+    source: &Waveform,
+    wave: Wave,
+    rows: &[(f32, f32)],
+    ((left, beats_per_px), (x0, width)): ((f64, f64), (f32, usize)),
+    px: f32,
+    ink: Color32,
+) -> Mesh {
+    let mut mesh = Mesh::default();
+    for ((samples, summary), &row) in source.channels().zip(rows) {
+        let cols = columns(samples, summary, wave, left, beats_per_px, width);
+        for (i, peak) in cols.into_iter().enumerate() {
+            add_column(&mut mesh, x0 + i as f32 * px, peak, row, px, ink);
+        }
+    }
+    mesh
 }
 
 /// `a` moved `t` of the way toward `b`, opaque.
@@ -2298,7 +2450,7 @@ pub(crate) fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
 /// The content colour of a clip in `color` and its miniature's tint stops at 0, [`TINT_MID`] and 1: the channel colour
 /// × playlistTrackNoteBrightness (÷ on a theme with a dark text colour); then the background mixed 75 % (25 % on a
 /// light theme) toward it, itself, and itself 40 % toward the text colour. Stop 0's alpha is left opaque.
-fn tint(theme: &Theme, color: Rgba) -> (Rgba, [Rgba; 3]) {
+pub(crate) fn tint(theme: &Theme, color: Rgba) -> (Rgba, [Rgba; 3]) {
     let (colors, b) = (&theme.colors, theme.options.playlist_track_note_brightness);
     let max = |c: Rgba| c.r.max(c.g).max(c.b);
     let lightness = |c: Rgba| (max(c) + c.r.min(c.g).min(c.b)) / 2.0;
@@ -2809,6 +2961,101 @@ pub fn unlink_loop(clip: &mut Clip) -> bool {
     true
 }
 
+/// `Combine`'s tracks: each notes track holding two or more of `clips`, with their ids, the earliest clip's first. A
+/// track whose merged clip would not fit what a file holds (as [`can_unlink`]: content positions within u32 ticks, at
+/// most [`MAX_UNLINKED`] plays) is left out.
+fn combine_groups(song: &Song, clips: &[ClipRef]) -> Vec<(usize, usize, Vec<u32>)> {
+    let mut groups: Vec<(usize, usize, Vec<u32>)> = Vec::new();
+    for &r in clips {
+        let notes = song
+            .channels
+            .get(r.channel)
+            .and_then(|c| c.lanes.get(r.lane));
+        if notes.is_none_or(|l| l.kind != LaneKind::Notes) || find(song, r).is_none() {
+            continue;
+        }
+        match groups
+            .iter_mut()
+            .find(|g| (g.0, g.1) == (r.channel, r.lane))
+        {
+            Some(group) if !group.2.contains(&r.id) => group.2.push(r.id),
+            Some(_) => {}
+            None => groups.push((r.channel, r.lane, vec![r.id])),
+        }
+    }
+    groups.retain_mut(|(channel, lane, ids)| {
+        let clip = |id: &u32| {
+            let r = ClipRef {
+                channel: *channel,
+                lane: *lane,
+                id: *id,
+            };
+            find(song, r).expect("checked above")
+        };
+        ids.sort_by_key(|id| clip(id).start_tick);
+        let start = f64::from(clip(&ids[0]).start_tick);
+        let end = ids
+            .iter()
+            .map(|id| end_tick(clip(id)))
+            .fold(start, f64::max);
+        let plays: f64 = (ids.iter().map(clip))
+            .filter_map(|c| {
+                let passes = (c.visible_ticks() / c.loop_ticks()?).ceil() + 1.0;
+                Some(passes * c.events.len() as f64)
+            })
+            .sum();
+        ids.len() > 1 && end - start <= f64::from(u32::MAX) && plays <= MAX_UNLINKED as f64
+    });
+    groups
+}
+
+/// `Combine` applies: some notes track holds two or more of `clips` ([`combine_groups`]).
+pub fn can_combine(song: &Song, clips: &[ClipRef]) -> bool {
+    !combine_groups(song, clips).is_empty()
+}
+
+/// `Combine`: on each notes track holding two or more of `clips`, those clips become one: the earliest (its id, name
+/// and flags) from the earliest start to the latest end, every note playing where it played (each clip's passes
+/// written out, as `Unlink loop` does), one pass as long as the clip. Returns the combined clips.
+pub fn combine(song: &mut Song, clips: &[ClipRef]) -> Vec<ClipRef> {
+    let mut combined = Vec::new();
+    for (channel, lane, ids) in combine_groups(song, clips) {
+        let Some(lane_ref) = lane_mut(song, channel, lane) else {
+            continue;
+        };
+        let first = ids[0];
+        let start = (lane_ref.clips.iter().find(|c| c.id == first)).map_or(0, |c| c.start_tick);
+        let mut end = f64::from(start);
+        let mut events = Vec::new();
+        for clip in lane_ref.clips.iter().filter(|c| ids.contains(&c.id)) {
+            end = end.max(end_tick(clip));
+            let plays =
+                clip.events_in_song_range(u64::from(clip.start_tick), end_tick(clip).ceil() as u64);
+            events.extend(plays.map(|(tick, e)| at_pos(*e, (tick - u64::from(start)) as u32)));
+        }
+        events.sort_by_key(Event::pos);
+        lane_ref
+            .clips
+            .retain(|c| c.id == first || !ids.contains(&c.id));
+        let Some(clip) = lane_ref.clips.iter_mut().find(|c| c.id == first) else {
+            continue;
+        };
+        let visible = (end - f64::from(start)) / f64::from(PPQ);
+        (
+            clip.events,
+            clip.loop_len_beats,
+            clip.visible_len_beats,
+            clip.offset_beats,
+        ) = (events, visible, visible, 0.0);
+        combined.push(ClipRef {
+            channel,
+            lane,
+            id: first,
+        });
+    }
+    combined
+}
+
 /// `event` moved to content position `at`.
 pub fn at_pos(mut event: Event, at: u32) -> Event {
     match &mut event {
@@ -2829,12 +3076,162 @@ pub enum MoreOp {
     Mute,
     Unmute,
     ReplaceSample,
+    /// #91: `Match tempo...` and `Chop...` open their pages.
+    MatchTempo,
+    Chop,
+    /// The chop page: every 1/n beat, or at the sample's transients.
+    ChopEvery(u8),
+    ChopTransients,
+    /// The sample-tempo page: a step of ±1 or ±10 BPM, half, double, and the match.
+    TempoStep(i8),
+    TempoHalf,
+    TempoDouble,
+    TempoMatch,
 }
 
-/// The `More...` dropdown for the selected clip, one column, with the playhead at song tick `playhead`. Issue
-/// #64: one audio clip with a sample also lists `Replace sample...` last, which opens
-/// the sample picker for every clip playing that sample ([`crate::ui::views::sample_picker::show_replace`]).
-pub fn more_items(clips: &[&Clip], playhead: u64) -> Vec<PopupItem<MoreOp>> {
+/// What the `More...` dropdown shows: its menu, or the page a menu item opened in its place.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum MorePage {
+    #[default]
+    Main,
+    Chop,
+    /// The sample-tempo page at this BPM.
+    Tempo(f64),
+}
+
+/// The chop page: `Every` 1/6 … 1 beat, `At` the sample's transients.
+fn chop_items() -> Vec<PopupItem<MoreOp>> {
+    let every = [6, 4, 3, 2, 1].into_iter().enumerate().map(|(i, n)| {
+        let label = if n == 1 {
+            "1 beat".into()
+        } else {
+            format!("1/{n} beat")
+        };
+        PopupItem::new(MoreOp::ChopEvery(n), 0, i + 1, label)
+    });
+    [
+        PopupItem::header(0, 0, "Every"),
+        PopupItem::header(1, 0, "At"),
+    ]
+    .into_iter()
+    .chain(every)
+    .chain([PopupItem::new(MoreOp::ChopTransients, 1, 1, "Transients")])
+    .collect()
+}
+
+/// The sample-tempo page at `bpm`: the tempo as its header, the steps (which keep the page open) and the match to the
+/// song's `tempo`.
+fn tempo_items(bpm: f64, tempo: f64) -> Vec<PopupItem<MoreOp>> {
+    let steps = [
+        (MoreOp::TempoStep(-1), "-1"),
+        (MoreOp::TempoStep(1), "+1"),
+        (MoreOp::TempoStep(-10), "-10"),
+        (MoreOp::TempoStep(10), "+10"),
+        (MoreOp::TempoHalf, "Half"),
+        (MoreOp::TempoDouble, "Double"),
+    ];
+    let steps = steps
+        .into_iter()
+        .enumerate()
+        .map(|(i, (op, label))| PopupItem {
+            keep_open: true,
+            ..PopupItem::new(op, i % 2, 1 + i / 2, label)
+        });
+    let header = format!("Sample: {} BPM", transport_bpm_text(bpm));
+    std::iter::once(PopupItem::header(0, 0, header))
+        .chain(steps)
+        .chain([PopupItem::new(
+            MoreOp::TempoMatch,
+            0,
+            4,
+            format!("Match to {} BPM", transport_bpm_text(tempo)),
+        )])
+        .collect()
+}
+
+/// `Chop...`'s Sensitivity for `Transients`: the Slicer panel's default.
+const TRANSIENTS: f32 = 0.25;
+/// The most pieces `Chop...` cuts a clip into.
+// ponytail: a fixed cap (each piece is a clip with its own sampler slot); raise it if long samples need finer chops.
+const MAX_CHOPS: usize = 256;
+
+/// `Chop...`'s cuts every `d` beats of clip's content (content beats 0, d, 2d …, the offset taken into account), as
+/// song ticks strictly inside it, rounded to whole ticks, at most [`MAX_CHOPS`].
+fn every_ticks(clip: &Clip, d: f64) -> Vec<u64> {
+    let (start, end, ppq) = (f64::from(clip.start_tick), end_tick(clip), f64::from(PPQ));
+    let first = start + (d - clip.offset_beats.rem_euclid(d)) * ppq;
+    (0..MAX_CHOPS)
+        .map(|k| first + k as f64 * d * ppq)
+        .take_while(|&t| t < end)
+        .map(|t| t.round() as u64)
+        .collect()
+}
+
+/// `Chop...`'s cuts at each play of content beats `beats` (positions in the clip's loop, each pass alike), as song
+/// ticks strictly inside it, rounded to whole ticks, at most [`MAX_CHOPS`] a position.
+fn play_ticks(clip: &Clip, beats: &[f64]) -> Vec<u64> {
+    let Some(lp) = clip.loop_ticks() else {
+        return Vec::new();
+    };
+    let (start, end, ppq) = (f64::from(clip.start_tick), end_tick(clip), f64::from(PPQ));
+    (beats.iter())
+        .flat_map(|&b| {
+            let first = start + ((b - clip.offset_beats) * ppq).rem_euclid(lp);
+            (0..MAX_CHOPS).map(move |k| first + k as f64 * lp)
+        })
+        .filter(|&t| t < end)
+        .map(|t| t.round() as u64)
+        .collect()
+}
+
+/// `Chop...` (#91): splits clip `id` at each of the song `ticks` strictly inside it, as `Slice`
+/// does, so the audio plays where it played; at most [`MAX_CHOPS`] pieces. Returns the pieces' ids left to right, the
+/// clip's own first (only it when nothing was cut).
+pub fn chop(lane: &mut Lane, id: u32, mut ticks: Vec<u64>) -> Vec<u32> {
+    ticks.sort_unstable();
+    ticks.dedup();
+    let mut pieces = vec![id];
+    for at in ticks {
+        if pieces.len() == MAX_CHOPS {
+            break;
+        }
+        let last = pieces[pieces.len() - 1];
+        pieces.extend(slice(lane, last, at));
+    }
+    pieces
+}
+
+/// `Match tempo...`'s match (#91): clip `r`, its sample `frames` long at `rate` and `bpm` at Speed 1
+/// unstretched, plays at the song tempo, its pitch kept: the third handle's stretch ([`stretch_clip`]) by
+/// bpm·speed/(tempo·stretch), so its STR1 ratio becomes bpm·speed/tempo and SYNC goes on. A set visible length and the
+/// content offset scale with the sample, so the clip shows the same audio. Whether the song changed.
+fn match_tempo(song: &mut Song, r: ClipRef, (frames, rate): (usize, u32), bpm: f64) -> bool {
+    let tempo = song.tempo_bpm;
+    let Some((slot, before)) =
+        find(song, r).and_then(|c| Some((c.file.sample.as_deref()?, c.file.source_len_beats)))
+    else {
+        return false;
+    };
+    let k = bpm * speed_ratio(slot.params[SPEED]) / (tempo * stretch_of(slot));
+    if !stretch_clip(song, r, (frames, rate), k) {
+        return false;
+    }
+    if let Some(clip) = find_mut(song, r)
+        && before > 0.0
+    {
+        let f = clip.file.source_len_beats / before;
+        clip.visible_len_beats *= f;
+        clip.offset_beats = wrap(clip.offset_beats * f, clip.loop_len_beats);
+    }
+    true
+}
+
+/// The `More...` dropdown for the selected clip, one column, with the playhead at song tick `playhead`; `combine`:
+/// `Combine` applies ([`can_combine`]). Issue #64: one audio clip with a sample also
+/// lists `Replace sample...` last, which opens the sample picker for every clip playing that sample
+/// ([`crate::ui::views::sample_picker::show_replace`]), then (#91) `Match tempo...` ([`match_tempo`]) and `Chop...`
+/// ([`chop`]).
+pub fn more_items(clips: &[&Clip], playhead: u64, combine: bool) -> Vec<PopupItem<MoreOp>> {
     let any = |f: &dyn Fn(&Clip) -> bool| clips.iter().any(|c| f(c));
     let one = (clips.len() == 1).then(|| clips[0]);
     [
@@ -2844,8 +3241,7 @@ pub fn more_items(clips: &[&Clip], playhead: u64) -> Vec<PopupItem<MoreOp>> {
             "Unlink loop",
             one.is_some_and(can_unlink),
         ),
-        // Not built: it needs a track with two selected note clips merged.
-        (MoreOp::Combine, "Combine", false),
+        (MoreOp::Combine, "Combine", combine),
         (MoreOp::Mute, "Mute", any(&|c| !c.muted)),
         (MoreOp::Unmute, "Unmute", any(&|c| c.muted)),
     ]
@@ -2853,7 +3249,14 @@ pub fn more_items(clips: &[&Clip], playhead: u64) -> Vec<PopupItem<MoreOp>> {
     .chain(
         (one.and_then(|c| c.file.sample.as_deref()))
             .and_then(sample_cache::SampleKey::of_slot)
-            .map(|_| (MoreOp::ReplaceSample, "Replace sample...", true)),
+            .into_iter()
+            .flat_map(|_| {
+                [
+                    (MoreOp::ReplaceSample, "Replace sample...", true),
+                    (MoreOp::MatchTempo, "Match tempo...", true),
+                    (MoreOp::Chop, "Chop...", true),
+                ]
+            }),
     )
     .enumerate()
     .map(|(row, (op, label, enabled))| PopupItem {
@@ -2913,6 +3316,17 @@ impl FloatingRow {
     /// Hides the row until a later gesture re-shows it (the keymap's editing actions, `ui/edit_keys.rs`).
     pub(crate) fn hide(&mut self) {
         self.anchor = None;
+    }
+
+    /// A box's release that selected something: the row shows, anchored at the release `p`, even where the box caught
+    /// a selection with the bounds of the one before (the marquee law; the bounds alone cannot tell).
+    pub(crate) fn boxed(&mut self, p: Pos2) {
+        (self.anchor, self.press) = (Some(p), None);
+    }
+
+    /// A drag of the selection started: hidden, and its release, which is no tap or long press, shows nothing.
+    pub(crate) fn dragged(&mut self) {
+        (self.anchor, self.press) = (None, None);
     }
 
     /// The row as drawn last frame.
@@ -3575,6 +3989,62 @@ mod tests {
         assert!(a.muted && b.muted);
     }
 
+    /// `Chop...` (#91): an audio clip at 512 showing 3 beats from content beat 0.5 of its 4-beat loop. Every 1/2 beat
+    /// cuts it at content beats 1, 1.5 … 3; 1/3 beat at whole ticks nearest content beats 2/3, 1 …; the transients at
+    /// content beats 0.25 and 3 cut each of their plays inside it, the next pass's too once it shows 6 beats. Each
+    /// piece plays where it played: content beat 0 stays at song tick 448 (a loop apart), the pieces end to end, ids
+    /// left to right.
+    #[test]
+    fn chop_cuts_by_division_or_transients_and_every_piece_plays_where_it_played() {
+        let mut lane = Lane::new(LaneKind::Audio);
+        let c = lane.add_clip(512, 4.0);
+        (c.visible_len_beats, c.offset_beats) = (3.0, 0.5);
+        let original = lane.clone();
+        let spans = |lane: &Lane| -> Vec<(u32, u32, f64)> {
+            let ppq = f64::from(PPQ);
+            (lane.clips.iter())
+                .map(|c| {
+                    let origin = f64::from(c.start_tick) - c.offset_beats * ppq;
+                    assert_eq!((origin - 448.0).rem_euclid(512.0), 0.0, "{}", c.id);
+                    (c.id, c.start_tick, end_tick(c))
+                })
+                .collect()
+        };
+        let every = |lane: &mut Lane, d| {
+            let ticks = every_ticks(&lane.clips[0], d);
+            chop(lane, 1, ticks)
+        };
+        assert_eq!(every(&mut lane, 0.5), [1, 2, 3, 4, 5, 6]);
+        let ends: Vec<_> = [512, 576, 640, 704, 768, 832, 896]
+            .windows(2)
+            .map(|w| (w[0], f64::from(w[1])))
+            .collect();
+        let got: Vec<_> = spans(&lane).into_iter().map(|(_, s, e)| (s, e)).collect();
+        assert_eq!(got, ends);
+
+        let mut thirds = original.clone();
+        assert_eq!(every(&mut thirds, 1.0 / 3.0).len(), 10);
+        let starts: Vec<u32> = spans(&thirds).into_iter().map(|(_, s, _)| s).collect();
+        assert_eq!(starts, [512, 533, 576, 619, 661, 704, 747, 789, 832, 875]);
+
+        let mut hits = original.clone();
+        let ticks = play_ticks(&hits.clips[0], &[0.25, 3.0]);
+        assert_eq!(chop(&mut hits, 1, ticks), [1, 2]);
+        assert_eq!(spans(&hits), [(1, 512, 832.0), (2, 832, 896.0)]);
+        let mut long = original.clone();
+        long.clips[0].visible_len_beats = 6.0;
+        let ticks = play_ticks(&long.clips[0], &[0.25, 3.0]);
+        assert_eq!(chop(&mut long, 1, ticks), [1, 2, 3]);
+        assert_eq!(
+            spans(&long),
+            [(1, 512, 832.0), (2, 832, 992.0), (3, 992, 1280.0)]
+        );
+        // Nothing inside: the clip alone, unchanged.
+        let mut none = original.clone();
+        assert_eq!(chop(&mut none, 1, vec![512, 896]), [1]);
+        assert_eq!(none, original);
+    }
+
     #[test]
     fn unlink_loop_writes_every_pass_out_once() {
         let mut c = clip(512, 5.0, 2.0, 1.0);
@@ -3596,7 +4066,7 @@ mod tests {
 
     #[test]
     fn unlink_loop_refuses_more_than_a_file_can_hold() {
-        let unlink_on = |c: &Clip| !more_items(&[c], 0)[1].disabled;
+        let unlink_on = |c: &Clip| !more_items(&[c], 0, false)[1].disabled;
         // A crafted visible length: a billion beats of a one-bar loop, past the u32 ticks a content position has.
         let mut hostile = clip(512, 1e9, 4.0, 0.0);
         hostile.events = vec![note(0, 60)];
@@ -3620,10 +4090,62 @@ mod tests {
         assert_eq!(long.events.len(), 1000);
     }
 
+    /// `Combine` (#68): each notes track with two or more selected clips gets one clip from the earliest start to the
+    /// latest end that plays every note where it played, loops written out; a lone clip and an audio track are left.
+    #[test]
+    fn combine_merges_each_notes_tracks_selected_clips_into_one_playing_the_same() {
+        let mut song = Song::default();
+        song.add_channel(ChannelKind::Synth(crate::song::SynthKind::MiniSynth));
+        song.add_channel(ChannelKind::AudioClip);
+        // Two passes of a one-beat loop, then a later clip starting half a beat into its content, then a third.
+        let mut a = clip(512, 2.0, 1.0, 0.0);
+        a.events = vec![note(0, 60)];
+        let mut b = clip(1024, 1.0, 4.0, 0.5);
+        b.events = vec![note(64, 62), note(128, 64)];
+        let notes = &mut song.channels[1].lanes[0];
+        for (id, mut c) in (1..).zip([a, b, clip(2048, 0.0, 4.0, 0.0)]) {
+            c.id = id;
+            notes.clips.push(c);
+        }
+        notes.last_clip_id = 3;
+        song.channels[2].lanes[0].add_clip(0, 4.0);
+        let refs = |channel, ids: &[u32]| -> Vec<ClipRef> {
+            (ids.iter())
+                .map(|&id| ClipRef {
+                    channel,
+                    lane: 0,
+                    id,
+                })
+                .collect()
+        };
+        let before = plays(&song.channels[1].lanes[0].clips[..2]);
+        assert!(!can_combine(
+            &song,
+            &[refs(1, &[3]), refs(2, &[1])].concat()
+        ));
+        let selected = [refs(1, &[2, 1]), refs(2, &[1])].concat();
+        assert!(can_combine(&song, &selected));
+        assert_eq!(combine(&mut song, &selected), refs(1, &[1]));
+        let clips = &song.channels[1].lanes[0].clips;
+        assert_eq!(clips.iter().map(|c| c.id).collect::<Vec<_>>(), [1, 3]);
+        let c = &clips[0];
+        assert_eq!(
+            (
+                c.start_tick,
+                c.visible_len_beats,
+                c.loop_len_beats,
+                c.offset_beats
+            ),
+            (512, 5.0, 5.0, 0.0)
+        );
+        assert_eq!(plays(&clips[..1]), before);
+        assert_eq!(song.channels[2].lanes[0].clips.len(), 1, "audio untouched");
+    }
+
     #[test]
     fn more_enables_slice_inside_unlink_on_a_loop_and_mute_or_unmute_by_the_flag() {
         let enabled = |c: &Clip, playhead| {
-            more_items(&[c], playhead)
+            more_items(&[c], playhead, false)
                 .iter()
                 .map(|i| (i.label.to_string(), !i.disabled))
                 .collect::<Vec<_>>()
@@ -4366,8 +4888,9 @@ mod tests {
 
     #[test]
     fn a_step_lanes_hits_are_2t_or_a_quarter_beat_wide_keyed_by_pad_and_a_free_grids_by_length() {
-        // Pads 0 and 2: p = 25.6 / 4, y = ⌊147 − (pad + 1)·p⌋. A step lane draws max(2t, ¼ beat): 8 px at 32 points
-        // a beat, 4 px (2t) at 8.
+        // Pads 0 and 2: p = 25.6 / 4, a hit's row foot is ⌊147 − (pad + 1)·p⌋. A step lane draws max(2t, ¼ beat)
+        // wide blocks filling their row (p − t tall, from p − 1.5t above the foot): 8 px at 32 points a beat,
+        // 4 px (2t) at 8. A free grid keeps the t-tall bars at the foot.
         let mut lane = Lane::new(LaneKind::Drums);
         let clip = lane.add_clip(0, 4.0);
         let hit = |pos, pad| Event::Drum {
@@ -4389,7 +4912,12 @@ mod tests {
             let (shapes, b) = paint_all(lane, None, Look::default(), &theme, ALL, axis);
             (shapes.into_iter())
                 .filter_map(|s| match s {
-                    egui::Shape::Rect(r) if r.rect.height() == 2.0 && b.contains_rect(r.rect) => {
+                    egui::Shape::Rect(r)
+                        if r.rect.height() >= 2.0
+                            && r.rect.height() < 25.6
+                            && r.rect.width() <= 8.0
+                            && b.contains_rect(r.rect) =>
+                    {
                         Some(r.rect)
                     }
                     _ => None,
@@ -4572,6 +5100,35 @@ mod tests {
         let clip = &mut lane.clips[0];
         clip.loop_len_beats = 1e-9;
         assert!(!loops(clip));
+    }
+
+    #[test]
+    fn an_audio_clip_the_song_names_empty_shows_its_samples_file_name() {
+        // FL Studio Mobile stores "<empty>" as the name of a sample the song does not name
+        // (Rizky, 2026-11-30): the clip shows the sample's file name instead.
+        let mut song = Song::default();
+        song.channels[0].name = "<empty>".into();
+        let mut lane = Lane::new(LaneKind::Audio);
+        let clip = lane.add_clip(0, 2.0);
+        clip.file.sample = Some(Box::new(crate::song::SamplerSlot {
+            name: "<empty>".into(),
+            file: crate::song::SlotFileState {
+                path: Some(crate::flm::chunk::ContentPath::Shorthand {
+                    root: crate::flm::chunk::ContentRoot::User,
+                    relative: "My Samples/05_TSAX_LONG_C2.wav".into(),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let channel = &song.channels[0];
+        assert_eq!(clip_name(channel, &lane, &lane.clips[0]), "05_TSAX_LONG_C2");
+        // A name the song does give still wins over the file's.
+        lane.clips[0].file.sample.as_deref_mut().unwrap().name = "Sax".into();
+        assert_eq!(clip_name(channel, &lane, &lane.clips[0]), "Sax");
+        // And a clip with nothing better to show keeps the stored "<empty>".
+        lane.clips[0].file.sample = None;
+        assert_eq!(clip_name(channel, &lane, &lane.clips[0]), "<empty>");
     }
 
     #[test]
@@ -5021,6 +5578,16 @@ mod tests {
             .as_deref()
             .unwrap();
         assert_eq!(slot.file.stretch_ratio, 3.0);
+        // `Match tempo...` (#91): at 90 BPM the sample holds 3 beats, so at the song's 120 it plays in 3: ratio
+        // 90/120, from the stretched 12 beats to 3, and the visible length goes with it, a quarter of its 6.
+        assert!(match_tempo(&mut song, r, (88_200, 44_100), 90.0));
+        let clip = &song.channels[2].lanes[0].clips[0];
+        let slot = clip.file.sample.as_deref().unwrap();
+        assert_eq!((slot.file.stretch_mode, slot.file.stretch_ratio), (1, 0.75));
+        assert_eq!(
+            (clip.file.source_len_beats, clip.visible_len_beats),
+            (3.0, 1.5)
+        );
     }
 
     #[test]

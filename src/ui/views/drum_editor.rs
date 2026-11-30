@@ -20,7 +20,9 @@
 //! The rows are the kit's pads, through [`DrumKit::slot_on_pad`]. Steps, swing and the row menu edit the song through
 //! the funnel; the strips write their slot fields and send them live, or have the engine rebuilt, with no undo step
 //! (pad params are rack state); the pads play their slots' effective notes ([`DrumKit::pad_note`]), a tap for at least
-//! [`TAP_GATE`].
+//! [`TAP_GATE`]. The editor sounds a pad the same way (GitHub #71, after the piano roll's new note)
+//! when a gesture in it makes the pad's row current (a header's tap, its row menu) or a tap adds the pad's hit;
+//! nothing for REC.
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -52,7 +54,7 @@ const PAGES: [&str; 4] = ["Mixer", "Sample", "Envelope", "Seq"];
 const PAD_VELOCITY: f32 = 1.0;
 
 impl DrumPads for DrumKit {
-    /// Slot `i` is row (pad index) `i`.
+    /// Slot `i` is row `i`.
     fn count(&self) -> usize {
         self.slots.len()
     }
@@ -88,7 +90,16 @@ fn edit_kit(kit: &mut DrumKit, action: &StepAction) {
             }
         }
         StepAction::Delete { pad } if usize::from(*pad) < kit.slots.len() => {
-            kit.slots.remove(usize::from(*pad));
+            let removed = kit.slots.remove(usize::from(*pad));
+            // The slots on the pads above the removed slot's move down a pad, as they did when a pad
+            // index was a slot's position.
+            if removed.file.pad_index >= 0.0 {
+                for slot in &mut kit.slots {
+                    if slot.file.pad_index > removed.file.pad_index {
+                        slot.file.pad_index -= 1.0;
+                    }
+                }
+            }
             pads_deleted(&mut kit.file.pads, *pad);
         }
         // `Set Name`: the custom pad name, MAIN@1051 ("" removes it); MAIN@12 stays.
@@ -261,10 +272,20 @@ pub fn show(state: &mut State, ui: &mut egui::Ui, app: &mut AppCtx, channel: usi
     (step_view.playing, grid.playing) = (app.playing, app.playing);
     (step_view.armed, grid.armed) = (app.armed, app.armed);
     (step_view.previewing, grid.previewing) = (app.previewing, app.previewing);
-    let levels = slot_peaks(ui.ctx(), app, channel, kit);
+    let levels = slot_peaks(app, channel, kit);
     grid.levels.clone_from(&levels);
-    step_view.levels = levels;
+    step_view.levels = levels.clone();
+    // The strips below draw each row's meter under its Level slider: the views leave theirs out.
+    (step_view.strip_meters, grid.strip_meters) = (true, true);
     step_view.follow = app.settings.continuous_scroll;
+    let row = |state: &State| {
+        if steps {
+            state.step.selected
+        } else {
+            state.grid.current
+        }
+    };
+    let was = row(state);
     let step = if steps {
         state.step.show(&mut ui, &app.cx, app.song, channel, kit)
     } else {
@@ -276,6 +297,18 @@ pub fn show(state: &mut State, ui: &mut egui::Ui, app: &mut AppCtx, channel: usi
         app.settings.grid_size = state.grid.snap.size;
         shown
     };
+    // A row made current in the view (a header's touch) sounds its pad; not a row a removal left past the kit.
+    let now = ui.input(|i| i.time);
+    let current = row(state);
+    if current != was && was < kit.slots.len() {
+        audition(
+            &mut state.pads,
+            app.audio,
+            channel,
+            kit.pad_note(current),
+            now,
+        );
+    }
     // The mixer as the shown view laid it out this frame: its room, and the tabs once it is fully out.
     let (mixer_w, c, band, graph) = if steps {
         let s = &state.step;
@@ -284,7 +317,9 @@ pub fn show(state: &mut State, ui: &mut egui::Ui, app: &mut AppCtx, channel: usi
         let g = &state.grid;
         (g.mixer_w, g.fold.c, g.row_band(), g.graph)
     };
-    if let Some(tabs) = tabs(editor, c, m) {
+    let (screen, shift) = (app.regions.screen.right(), app.settings.editor_ribbon_shift);
+    let room = crate::ui::split::ribbon_room(editor, screen, shift, m);
+    if let Some(tabs) = tabs(editor, c, m, room) {
         let mut page = StripPage::ALL
             .iter()
             .position(|&p| p == state.drums.page)
@@ -313,7 +348,8 @@ pub fn show(state: &mut State, ui: &mut egui::Ui, app: &mut AppCtx, channel: usi
             let outer = ui.clip_rect();
             ui.set_clip_rect(outer.intersect(body));
             let drums = &mut state.drums;
-            actions = drums::show_strips(&mut ui, &app.cx, strips, kit, drums, color, &links);
+            actions =
+                drums::show_strips(&mut ui, &app.cx, strips, kit, drums, color, &links, &levels);
             ui.set_clip_rect(outer);
             if let Some(touch) = state.drums.touch.take() {
                 state.touch = Some((channel, touch));
@@ -333,15 +369,21 @@ pub fn show(state: &mut State, ui: &mut egui::Ui, app: &mut AppCtx, channel: usi
                     && let Some(wave) = app.audio.samples.waveform(slot, &read)
                 {
                     let painter = ui.painter_at(spacer);
-                    graph_lane::spacer_wave(&painter, spacer, &wave, slot.file.reverse, color, m);
+                    let colors = &app.cx.theme.colors;
+                    graph_lane::spacer_wave(&painter, spacer, (&wave, slot), (color, colors), m);
                 }
             }
         }
         // Over the strips.
+        let shift = &mut app.settings.graph_tab_shift;
         if steps {
-            state.step.graph_knob(&mut ui, &app.cx, editor, color);
+            state
+                .step
+                .graph_knob(&mut ui, &app.cx, editor, color, shift);
         } else {
-            state.grid.graph_knob(&mut ui, &app.cx, editor, color);
+            state
+                .grid
+                .graph_knob(&mut ui, &app.cx, editor, color, shift);
         }
     }
     state.drawn = true;
@@ -435,11 +477,38 @@ pub fn show(state: &mut State, ui: &mut egui::Ui, app: &mut AppCtx, channel: usi
             clips.map(|c| c.events.len()).sum::<usize>()
         };
         let before = hits(app.song);
+        // A tap's new hit sounds its pad: the step's, or the free grid's one hit that was not in the clip.
+        let tapped = match &action {
+            StepAction::Toggle { pad, .. } => Some(*pad),
+            StepAction::Hits {
+                events,
+                quiet: true,
+                ..
+            } => {
+                let lane = app.song.channels[channel].lanes.get(state.step.lane);
+                let clip =
+                    lane.and_then(|l| l.clips.iter().find(|c| Some(c.id) == state.step.clip));
+                let old = clip.map_or(&[][..], |c| &c.events);
+                events
+                    .iter()
+                    .find(|e| !old.contains(e))
+                    .and_then(|e| match *e {
+                        crate::song::Event::Drum { pad, .. } => Some(pad),
+                        _ => None,
+                    })
+            }
+            _ => None,
+        };
         if steps {
             state.step.apply(app.song, channel, &action);
         } else {
             let at = (state.step.lane, state.step.clip);
             state.grid.apply(app.song, channel, at, &action);
+        }
+        if let Some(pad) = tapped.filter(|_| hits(app.song) > before) {
+            let kit = app.song.channels[channel].drum_kit.as_ref();
+            let key = kit.and_then(|k| k.pad_note(usize::from(pad)));
+            audition(&mut state.pads, app.audio, channel, key, now);
         }
         let kit = app.song.channels[channel]
             .drum_kit
@@ -641,7 +710,7 @@ fn show_pads(pads: &mut Pads, ui: &mut egui::Ui, app: &mut AppCtx, channel: usiz
             .id(("drum pads", channel))
             .max_rect(keyboard),
     );
-    let peaks = slot_peaks(ui.ctx(), app, channel, kit).into_iter();
+    let peaks = slot_peaks(app, channel, kit).into_iter();
     pads.drums.peaks = peaks.map(|[l, r]| l.max(r)).collect();
     let locked = app.settings.lock_pads;
     let actions = drums::show_pads(
@@ -700,13 +769,12 @@ fn show_pads(pads: &mut Pads, ui: &mut egui::Ui, app: &mut AppCtx, channel: usiz
 }
 
 /// Each slot's output peaks (L, R) in `channel`'s `kit`, in slot order, from this frame's meters: the engine keys them
-/// (channel, −slot id). None without a running stream; while there is one, the next frame comes within 50 ms, as for
-/// the rack's meters: the audio moves with no input to repaint for.
-fn slot_peaks(ctx: &egui::Context, app: &AppCtx, channel: usize, kit: &DrumKit) -> Vec<[f32; 2]> {
+/// (channel, −slot id). None without a running stream. The app asks for the frames that show them move (a lit meter's,
+/// and those after a note sent).
+fn slot_peaks(app: &AppCtx, channel: usize, kit: &DrumKit) -> Vec<[f32; 2]> {
     let Some(snapshot) = app.snapshot.filter(|s| !s.stream_failed) else {
         return Vec::new();
     };
-    ctx.request_repaint_after(std::time::Duration::from_millis(50));
     let meters = &snapshot.module_meters;
     let peak = |id: u32| {
         // The engine keys no slot without an id: −0 would be the channel's own meter.
@@ -740,6 +808,21 @@ pub(crate) fn silenced(state: &mut State) {
             pads.hits.push((channel, key, None));
         }
     }
+}
+
+/// Sounds `key` on `channel` as a tapped pad does (a pad's velocity, for [`TAP_GATE`], its note-off at the gate's end in
+/// [`after_chrome`]): a row made current or a tap's new hit in the editor. Not a live key: REC records none of it.
+fn audition(pads: &mut Pads, audio: &mut AudioLink, channel: usize, key: Option<u8>, now: f64) {
+    let Some(key) = key else {
+        return;
+    };
+    end_tap(pads, audio);
+    audio.send(AudioCommand::NoteOn {
+        channel,
+        key,
+        velocity: PAD_VELOCITY,
+    });
+    pads.tap = Some((channel, key, now + TAP_GATE));
 }
 
 /// Stops the tapped pad's note still in its gate, if any.
@@ -808,14 +891,16 @@ fn send_slot_setting(audio: &mut AudioLink, channel: usize, slot: u32, key: u32,
 }
 
 /// The page tabs for the mixer folded out to `c`, in `editor`'s ruler row: (x + 3 U, top, column width − 3 U,
-/// 1.5 U − 1 px), only when it is fully out (c = 1).
-fn tabs(editor: Rect, c: f32, m: &Metrics) -> Option<Rect> {
+/// 1.5 U − 1 px), only when it is fully out (c = 1). They end at `room`, where the close ribbon's touch area starts: on
+/// an editor narrower than about 19.4 U (portrait, or beside the rack) the ribbon would cover `Seq` (GitHub
+/// #71). None without room.
+fn tabs(editor: Rect, c: f32, m: &Metrics, room: f32) -> Option<Rect> {
     let at = editor.min + vec2(m.u(step_seq::HEADER_W), 0.0);
     let size = vec2(
-        m.u(step_seq::MIXER_W),
+        m.u(step_seq::MIXER_W).min(room - at.x),
         crate::ui::timeline::ruler_h(m) - 1.0 / m.ppp(),
     );
-    (c == 1.0).then(|| Rect::from_min_size(at, size))
+    (c == 1.0 && size.x > 0.0).then(|| Rect::from_min_size(at, size))
 }
 
 /// The rows' area in `editor`, between the top strip and the graph lane, if it shows.
@@ -1044,11 +1129,15 @@ mod tests {
             let m = Metrics::from_pixels_per_point(ppp, crate::metrics::DEFAULT_UI_SCALE);
             let editor = Rect::from_min_size(pos2(10.0, 20.0), egui::vec2(1170.0, 349.0));
             for c in [0.0, 0.4, 0.99] {
-                assert_eq!(tabs(editor, c, &m), None, "c = {c}");
+                assert_eq!(tabs(editor, c, &m, f32::INFINITY), None, "c = {c}");
             }
             let h = crate::ui::timeline::ruler_h(&m);
             let want = Rect::from_min_size(pos2(10.0 + 96.0, 20.0), egui::vec2(384.0, h - px));
-            assert_eq!(tabs(editor, 1.0, &m), Some(want));
+            assert_eq!(tabs(editor, 1.0, &m, f32::INFINITY), Some(want));
+            // They end where the close ribbon's touch area starts (GitHub #71), and need some room.
+            let short = tabs(editor, 1.0, &m, want.left() + 300.0);
+            assert_eq!(short, Some(want.with_max_x(want.left() + 300.0)));
+            assert_eq!(tabs(editor, 1.0, &m, want.left()), None);
         }
     }
 

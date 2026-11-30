@@ -32,7 +32,8 @@ use honeydew_audio::three_osc::osc::{CYCLE, MIP_LEVELS, MIP_POINTS, Wave};
 use crate::flm::chunk::{ContentPath, ContentRoot};
 use crate::project_files::content::built_in;
 use crate::project_files::{
-    BUILT_IN, MAX_FILE_BYTES, ProjectFiles, in_library, is_sfz, read_limited, resolve_in,
+    BUILT_IN, ByName, MAX_FILE_BYTES, ProjectFiles, in_library, is_sfz, read_limited,
+    resolve_sample_in,
 };
 use crate::song::{ModuleInstance, SamplerSlot, Song};
 
@@ -440,6 +441,13 @@ impl SampleCache {
         }
     }
 
+    /// `sample`, decoded already (a pick's, whose parts streamed to its preview), as `key`'s, under the budget as a
+    /// decode's: `None`, or one over it, is missing. A load then decodes it no more.
+    pub fn put(&mut self, key: SampleKey, sample: Option<Arc<SampleData>>) {
+        let sample = sample.filter(|s| pcm_bytes(s) <= self.room());
+        self.samples.insert(key, sample);
+    }
+
     /// Decodes `slot`'s sample and renders its `STR1` stretch and pitch ([`Refs::add_slot`]): a picked clip sample, on a
     /// worker's cache.
     pub fn render_slot(&mut self, slot: &SamplerSlot, read: &Reader<'_>) {
@@ -560,11 +568,6 @@ impl SampleCache {
         self.samples.get(key)?.clone()
     }
 
-    /// Whether a load met the sample or DW program `key` and found it missing.
-    pub(crate) fn is_missing(&self, key: &SampleKey) -> bool {
-        matches!(self.samples.get(key), Some(None)) || matches!(self.programs.get(key), Some(None))
-    }
-
     /// Some sample decoded: of a worker's cache, whether a pick will sound.
     pub fn decoded_any(&self) -> bool {
         self.samples.values().any(Option::is_some) || !self.streamed.is_empty()
@@ -626,7 +629,7 @@ impl SampleCache {
     }
 
     /// The samples, DW programs, SoundFonts and Custom shapes that failed, for the load message "Some audio files were
-    /// missing". The song's own: not our stand-in for a missing sampler ([`crate::audio_engine::samples::stand_in`]).
+    /// missing".
     pub fn missing(&self) -> impl Iterator<Item = &SampleKey> {
         let samples = self.samples.iter().filter(|(_, s)| s.is_none());
         let programs = self.programs.iter().filter(|(_, p)| p.is_none());
@@ -634,27 +637,20 @@ impl SampleCache {
         let sfz_samples = self.sfz_missing.values().flatten();
         let renders = self.stretched.iter().filter(|(_, r)| r.is_none());
         let tables = self.shapes.iter().filter(|(_, w)| w.is_none());
-        let stand_in = SampleKey::File(crate::audio_engine::samples::stand_in());
         (samples.map(|(key, _)| key))
             .chain(renders.map(|(key, _)| &key.0))
             .chain(tables.map(|(key, _)| key))
             .chain(programs.map(|(key, _)| key))
             .chain(fonts.map(|(key, _)| key))
             .chain(sfz_samples)
-            .filter(move |&key| *key != stand_in)
     }
 
     /// How many samples, DW programs and SoundFonts the loads met, the missing ones too: the content check's count of
-    /// what a song references. An audio file a DW Sampler plays is a sample and a program of one zone: once. Our
-    /// stand-in for a missing sampler and its zones are not the song's.
+    /// what a song references. An audio file a DW Sampler plays is a sample and a program of one zone: once.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn met(&self) -> usize {
-        let stand_in = SampleKey::File(crate::audio_engine::samples::stand_in());
-        let zones = self.programs.get(&stand_in).cloned().flatten();
-        let ours =
-            |k: &SampleKey| *k == stand_in || zones.iter().any(|z| z.iter().any(|z| z.1 == *k));
-        let samples = (self.samples.keys().chain(self.streamed.keys())).filter(|k| !ours(k));
-        let programs = (self.programs.keys()).filter(|k| !self.samples.contains_key(k) && !ours(k));
+        let samples = self.samples.keys().chain(self.streamed.keys());
+        let programs = (self.programs.keys()).filter(|k| !self.samples.contains_key(k));
         samples.count() + programs.count() + self.soundfonts.len()
     }
 
@@ -743,11 +739,6 @@ impl<'a> Refs<'a> {
 }
 
 impl Refs<'_> {
-    /// The cache as loaded so far.
-    pub(crate) fn cache(&self) -> &SampleCache {
-        self.cache
-    }
-
     /// The song plays `key`. It is decoded now unless the cache already has it, or knows it is missing. A sample
     /// that does not fit what is left of the cache's byte budget ([`MAX_DECODED_BYTES`]) is missing.
     pub fn add(&mut self, key: SampleKey) {
@@ -1192,11 +1183,12 @@ pub fn disk_reader(files: &ProjectFiles) -> Option<WorkerReader> {
     let user = files.disk_user_dir()?.to_owned();
     let content = files.content_dir();
     let factory = files.factory;
+    let by_name = ByName::new();
     Some(Box::new(move |path| {
         if built_in(path).is_some() {
             return bundled(factory, path);
         }
-        let path = resolve_in(Some(&user), content.as_deref(), path)?;
+        let path = resolve_sample_in(Some(&user), content.as_deref(), path, &by_name)?;
         let file = (!special(&path)).then(|| std::fs::File::open(path).ok())??;
         // One that says it is longer fails at once, as the library's read does (`read_file_limited`), and one that
         // turns out longer at the cap.
@@ -1211,10 +1203,11 @@ pub fn disk_reader(files: &ProjectFiles) -> Option<WorkerReader> {
 pub fn disk_locator(files: &ProjectFiles) -> Option<Locator> {
     let user = files.disk_user_dir()?.to_owned();
     let content = files.content_dir();
+    let by_name = ByName::new();
     Some(Arc::new(move |path| {
         let path = built_in(path)
             .is_none()
-            .then(|| resolve_in(Some(&user), content.as_deref(), path))??;
+            .then(|| resolve_sample_in(Some(&user), content.as_deref(), path, &by_name))??;
         path.is_file().then_some(path)
     }))
 }
@@ -1569,11 +1562,17 @@ fn zone_file(program: &ContentPath, name: &str) -> ContentPath {
 /// disk on the desktop, from this session's copies on the web), up to [`crate::project_files::MAX_FILE_BYTES`]. Only
 /// a regular file is read.
 pub fn reader(files: &ProjectFiles) -> impl Fn(&ContentPath) -> Option<Vec<u8>> + '_ {
-    |path| {
+    let by_name = ByName::new();
+    move |path| {
         if built_in(path).is_some() {
             return bundled(files.factory, path);
         }
-        let path = files.resolve(path)?;
+        let path = match files.disk_user_dir() {
+            Some(user) => {
+                resolve_sample_in(Some(user), files.content_dir().as_deref(), path, &by_name)?
+            }
+            None => files.resolve(path)?,
+        };
         (!special(&path)).then(|| files.read_user_file(&path).ok())?
     }
 }
@@ -2184,24 +2183,23 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_dw_sampler_whose_files_are_missing_plays_the_stand_in_grand() {
-        use crate::audio_engine::samples::{sampler_zones, stand_in};
-        // A song from another device: its sampler's sample stayed there.
-        let grand = stand_in();
-        let read = |path: &ContentPath| (*path == grand).then(|| wav(&[1, 2, 3]));
+    fn a_dw_sampler_whose_files_are_missing_plays_nothing() {
+        use crate::audio_engine::samples::sampler_zones;
+        // A song from another device: its sampler's sample stayed there. FL Studio Mobile names the
+        // sample and stays silent; no substitute sound plays in its place.
         let song = dw_song(dw_cstm(b"@L@\0My Samples/Gone.wav"));
-        // The web's download plan: nothing is missing before a load, so no stand-in.
-        assert!(!SampleCache::referenced(&song).contains(&SampleKey::File(grand.clone())));
         let mut cache = SampleCache::default();
-        cache.load(&song, &read);
+        cache.load(&song, &|_| None);
         let blob = song.channels[1].rack.modules[0].file.custom_data.clone();
         let cstm = honeydew_audio::dwp::Cstm::read(blob.as_deref().unwrap());
-        let zones = sampler_zones(&cstm, &cache);
-        assert_eq!(zones.len(), 1);
-        assert_eq!(zones[0].1.frames(), 3);
-        // The next load keeps it, read no more.
+        assert!(sampler_zones(&cstm, &cache).is_empty());
+        assert_eq!(
+            cache.missing().cloned().collect::<Vec<_>>(),
+            [SampleKey::File(user("My Samples/Gone.wav"))]
+        );
+        // The next load keeps it so.
         cache.load(&song, &|_| None);
-        assert_eq!(sampler_zones(&cstm, &cache).len(), 1);
+        assert!(sampler_zones(&cstm, &cache).is_empty());
     }
 
     #[test]
@@ -2233,6 +2231,31 @@ pub(crate) mod tests {
             cache.missing().cloned().collect::<Vec<_>>(),
             [SampleKey::File(user("Junk.dwp"))]
         );
+    }
+
+    #[test]
+    fn a_picked_user_sample_plays_at_root_60_and_one_in_an_older_song_at_48() {
+        // Honeydew change (#102): a new pick plays middle C as recorded; a song saved before keeps the earlier 48.
+        use crate::audio_engine::samples::sampler_zones;
+        let pad = user("My Samples/Pad.wav");
+        let read = |path: &ContentPath| (*path == pad).then(|| wav(&[1, 2, 3]));
+        let roots = |song: &Song| {
+            let mut cache = SampleCache::default();
+            cache.load(song, &read);
+            let blob = song.channels[1].rack.modules[0].file.custom_data.clone();
+            let cstm = honeydew_audio::dwp::Cstm::read(blob.as_deref().unwrap());
+            let zones = sampler_zones(&cstm, &cache);
+            zones.iter().map(|(zone, _)| zone.root).collect::<Vec<_>>()
+        };
+        let old = dw_song(dw_cstm(b"@L@\0My Samples/Pad.wav"));
+        assert_eq!(roots(&old), [48]);
+        let mut new = old.clone();
+        let module = &mut new.channels[1].rack.modules[0];
+        assert!(crate::panels::cstm::pick_dw_program(module, &pad, None));
+        assert_eq!(roots(&new), [60]);
+        // A save keeps it.
+        let saved = crate::flm::read(&crate::flm::write(&new).unwrap()).unwrap();
+        assert_eq!(roots(&saved), [60]);
     }
 
     #[test]
@@ -2827,12 +2850,10 @@ pub(crate) mod tests {
         let files = ProjectFiles::on_disk(root);
         let read = disk_reader(&files).expect("files on disk");
         assert_eq!(read(&user("kick.wav")), Some(wav(&[3])));
-        for none in [
-            user("gone.wav"),
-            user("Kicks"),
-            user("../kick.wav"),
-            app("kick.wav"),
-        ] {
+        // A name the content folder misses is stood in for by the library's file of that name
+        // (the by-name fallback, FL Studio Mobile's rule).
+        assert_eq!(read(&app("kick.wav")), Some(wav(&[3])));
+        for none in [user("gone.wav"), user("Kicks"), user("../kick.wav")] {
             assert_eq!(read(&none), None, "{none:?}");
         }
         // A session that keeps copies in memory (the web) has none to share with a thread.

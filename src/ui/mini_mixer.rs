@@ -11,6 +11,8 @@
 //!   (1.25 U tall at most, centred), so its pan and level line up with the others'. A sub-track row is header (flex) |
 //!   slider 8.75 U + 0.25 U. Behind the stack the row's name (8 pt, right and top, channel colour, middle-truncated
 //!   keeping 5 characters).
+//! - **Collapsed** (a collapsed track's thin row, #83, at c = 1): the name, vertically centred. A primary row keeps its
+//!   mute and `Solo` in their places, mini (#100), the mute a flat pill; the name starts past them.
 //! - **Bindings** (the mixer strip's): level param 0 (reset 0.85312), pan 1 (reset 0.5), mute 2 (the inverted pill: dot
 //!   up in the channel colour while audible), `Solo` 3 (two-state tap, then smart solo: [`mixer::smart_solo`]);
 //!   `Unsolo All` is [`mixer::unsolo_all`]; the sliders take the drag law of
@@ -24,9 +26,10 @@
 use eframe::egui::{Align2, Color32, Id, Rect, Shape, Stroke, Ui, UiBuilder, pos2, vec2};
 use honeydew_audio::device::ModuleMeter;
 
-use crate::icons::draw_icon;
+use crate::icons::{draw_icon, icon_edge};
 use crate::metrics::{FontSize, Metrics};
 use crate::midi::links;
+use crate::params::CHANNEL_PARAMS;
 use crate::song::{AutomationTarget, ChannelKind, LaneKind, Song};
 use crate::theme::channel_color;
 use crate::ui::UiCtx;
@@ -192,7 +195,7 @@ pub fn show(
     for &(row, top) in order {
         let rect = Rect::from_x_y_ranges(
             col.left..=col.left + col.width,
-            top..=top + row_h - 1.0 / m.ppp(),
+            top..=top + row_h * row.rows() - 1.0 / m.ppp(),
         );
         let kind = RowKind::of(song, &row);
         let ink = channel_color(song.channels[row.channel].hue, cx.theme).to_color32();
@@ -220,7 +223,9 @@ pub fn show(
             } else {
                 ink
             };
-            draw_icon(&painter, cell, row.icon, icon_ink, 1.0, m);
+            // Smaller on a collapsed track's thin row (#83).
+            let scale = (cell.height() / icon_edge(1.0, m)).min(1.0);
+            draw_icon(&painter, cell, row.icon, icon_ink, scale, m);
             if col.multitrack && row.armed {
                 let (center, radius) = armed_dot(cell, m);
                 painter.circle_filled(center, radius, icon_ink);
@@ -243,23 +248,25 @@ pub fn show(
             RowKind::Sub => ch.lanes[row.lane].label.as_str(),
             _ => display_name(&ch.name, ch.kind),
         };
-        let label = rect.shrink2(vec2(m.u(LABEL_INSET), m.t()));
+        let mut label = rect.shrink2(vec2(m.u(LABEL_INSET), m.t()));
         let font = m.font_id(FontSize::Pt8);
-        widgets::truncated(&painter, label, Align2::RIGHT_TOP, name, font, ink, 5);
         let placed = parts(kind, rect, true, m);
+        if row.collapsed {
+            let mini: Vec<_> = (placed.iter().copied())
+                .filter(|p| p.0 == MUTE || p.0 == SOLO)
+                .collect();
+            if let Some(&(_, solo)) = mini.last() {
+                label.min.x = solo.right() + m.u(LABEL_INSET);
+            }
+            widgets::truncated(&painter, label, Align2::RIGHT_CENTER, name, font, ink, 5);
+            strip(&mut ui, cx, song, row, &mini, ink, peaks, &mut out);
+            continue;
+        }
+        widgets::truncated(&painter, label, Align2::RIGHT_TOP, name, font, ink, 5);
         if kind == RowKind::Sub {
             sub_slider(&mut ui, cx, song, row, &placed, ink, &mut out);
         } else {
-            strip(
-                &mut ui,
-                cx,
-                song,
-                row.channel,
-                &placed,
-                ink,
-                peaks,
-                &mut out,
-            );
+            strip(&mut ui, cx, song, row, &placed, ink, peaks, &mut out);
         }
         if let Some(&(_, r)) = placed.iter().find(|p| p.0 == UNSOLO) {
             let r =
@@ -372,19 +379,21 @@ fn control_id(channel: usize, leaf: NodeId) -> Id {
     Id::new("mini_mixer").with((channel, leaf))
 }
 
-/// Mute, `Solo`, pan, level and the level meters of a primary or master row, bound to `channel`'s strip params.
+/// Mute, `Solo`, pan, level and the level meters of a primary or master row, bound to its channel's strip params; a
+/// collapsed row's mute is the flat pill.
 #[allow(clippy::too_many_arguments)]
 fn strip(
     ui: &mut Ui,
     cx: &UiCtx,
     song: &mut Song,
-    channel: usize,
+    row: TrackRow,
     placed: &[(NodeId, Rect)],
     ink: Color32,
     peaks: [f32; 2],
     out: &mut Output,
 ) {
     let (m, c) = (cx.m, &cx.theme.colors);
+    let channel = row.channel;
     let ch = &mut song.channels[channel];
     let linked = links::links(&ch.file.cc_links);
     let params = &mut ch.params.0;
@@ -410,6 +419,7 @@ fn strip(
                 ui.painter().circle_filled(r.center(), disc, fill);
                 let inverted = Pill {
                     inverted: true,
+                    flat: row.collapsed,
                     ..Pill::default()
                 };
                 widgets::pill_toggle(ui, cx, &control(0.0), inverted, &mut params[2], none)
@@ -431,12 +441,17 @@ fn strip(
                 }
                 clicked
             }
-            PAN => widgets::h_slider(ui, cx, &control(0.5), &mut params[1], none).changed(),
+            // Honeydew change (#171): their value texts, for the drag bubble.
+            PAN => {
+                let pan = |v| CHANNEL_PARAMS[1].display_text(v);
+                widgets::h_slider(ui, cx, &control(0.5), &mut params[1], pan).changed()
+            }
             _ => {
                 for bar in expanded_meters(r, peaks, m) {
                     ui.painter().rect_filled(bar, 0.0, ink);
                 }
-                widgets::h_slider(ui, cx, &control(widgets::UNITY), &mut params[0], none).changed()
+                let level = |v| CHANNEL_PARAMS[0].display_text(v);
+                widgets::h_slider(ui, cx, &control(widgets::UNITY), &mut params[0], level).changed()
             }
         };
         let target = AutomationTarget {
@@ -494,7 +509,7 @@ fn sub_slider(
         theme: &theme,
         m: cx.m,
     };
-    if widgets::h_slider(ui, &menu_cx, &control, value, |_| String::new()).changed() {
+    if widgets::h_slider(ui, &menu_cx, &control, value, |v| spec.display_text(v)).changed() {
         out.changes.push((row.channel, target, *value));
         if let Some(module) = ch.rack.get_mut(target.instance_id) {
             crate::panels::couple_param(module, target.param);
