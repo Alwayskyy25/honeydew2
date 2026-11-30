@@ -128,7 +128,7 @@ const GATE_CURVE: Display = Display::linear(0.0, 1.0, 1, "");
 
 const GATE: &[P] = &[
     P::ENABLE,
-    P::cont("Threshold", 0.0, Display::linear(-60.0, 0.0, 0, " dB")),
+    P::cont("Threshold", 0.0, Display::linear(-60.0, 6.0, 0, " dB")),
     // 66·v² dB, `%.0f dB`. Continuous; its 66 steps only snap recorded automation to trunc(65v)/65.
     P::cont("Asymmetry", 0.0, Display::power(0.0, 66.0, 2, 0, " dB")).with_record_snap(65),
     P::cont("Attack", 0.01, MS_1000),

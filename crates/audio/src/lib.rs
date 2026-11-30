@@ -1442,11 +1442,7 @@ impl CompressorState {
         } else {
             1.0
         };
-        let level_db = if params[7] >= 0.5 {
-            -20.0 + 40.0 * params[5]
-        } else {
-            40.0 * params[5]
-        };
+        let level_db = -20.0 + 40.0 * params[5];
         self.makeup_gain = db_to_amplitude(level_db) * auto_gain;
     }
 
@@ -1950,8 +1946,9 @@ impl ChorusState {
         let motion_left = phase_left.sin() * self.depth + 0.5;
         let motion_right = phase_right.sin() * self.depth + 0.5;
         let first_offset = motion_left.powi(2) * self.depth * length as f32;
+        let second_offset = motion_right.powi(2) * self.depth * length as f32;
         let tap_left = self.read_forward(first_offset);
-        let tap_right = self.read_forward(motion_right);
+        let tap_right = self.read_forward(second_offset);
         self.phase[0] = (self.phase[0] + self.phase_step[0]).fract();
         self.phase[1] = (self.phase[1] + self.phase_step[1]).fract();
         self.write_index += 1;
