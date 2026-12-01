@@ -85,6 +85,23 @@ pub(super) fn item_popup(
     })
 }
 
+/// [`item_popup`] in FL Studio Mobile's white-popup colours, for the Save dialog's menus.
+pub(super) fn item_popup_white(
+    ui: &Ui,
+    cx: &UiCtx,
+    c: &Control,
+    items: &[&str],
+    current: usize,
+) -> Option<usize> {
+    grid_popup_as(
+        ui,
+        cx,
+        c.id,
+        || popup_items(items, current, c.column_len, c.disabled_items),
+        true,
+    )
+}
+
 /// [`item_popup`] with the popup's items laid out by the caller; `rows` is only called while the popup is open.
 fn grid_popup(
     ui: &Ui,
@@ -92,12 +109,25 @@ fn grid_popup(
     id: Id,
     rows: impl FnOnce() -> Vec<PopupItem<usize>>,
 ) -> Option<usize> {
+    grid_popup_as(ui, cx, id, rows, false)
+}
+
+fn grid_popup_as(
+    ui: &Ui,
+    cx: &UiCtx,
+    id: Id,
+    rows: impl FnOnce() -> Vec<PopupItem<usize>>,
+    white: bool,
+) -> Option<usize> {
     let menu_id = popup_id(id);
     let at = popup_anchor(ui, menu_id)?;
     let rows = rows();
     // Modal over its control's own panel too (the Generate panel, a dialog, #107): a press on the panel would raise it
     // over the popup, and open another dropdown there.
-    let result = crate::ui::preset_picker::modal(ui.ctx(), cx, menu_id, at, &rows);
+    let result = match white {
+        true => crate::ui::preset_picker::modal_white(ui.ctx(), cx, menu_id, at, &rows),
+        false => crate::ui::preset_picker::modal(ui.ctx(), cx, menu_id, at, &rows),
+    };
     if result.close || rows.is_empty() {
         close_popup(ui, menu_id);
     }

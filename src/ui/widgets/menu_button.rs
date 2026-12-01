@@ -6,7 +6,7 @@
 
 use eframe::egui::{Align2, FontId, Rect, Response, Sense, Ui};
 
-use super::spinner::{combo_info, item_popup, open_popup};
+use super::spinner::{combo_info, item_popup, item_popup_white, open_popup};
 use super::{Control, through_index};
 use crate::metrics::FontSize;
 use crate::ui::{UiCtx, focus};
@@ -43,6 +43,28 @@ pub fn menu_button_index(
     items: &[&str],
     index: &mut usize,
 ) -> Response {
+    menu_button_index_as(ui, cx, c, items, index, false)
+}
+
+/// [`menu_button_index`] whose popup is FL Studio Mobile's white one. The Save dialog's render page uses it.
+pub fn menu_button_index_white(
+    ui: &mut Ui,
+    cx: &UiCtx,
+    c: &Control,
+    items: &[&str],
+    index: &mut usize,
+) -> Response {
+    menu_button_index_as(ui, cx, c, items, index, true)
+}
+
+fn menu_button_index_as(
+    ui: &mut Ui,
+    cx: &UiCtx,
+    c: &Control,
+    items: &[&str],
+    index: &mut usize,
+    white: bool,
+) -> Response {
     let (m, colors, n) = (cx.m, &cx.theme.colors, items.len());
     let font = m.font_id(FONT);
     let caption = (!c.label.is_empty()).then(|| {
@@ -62,7 +84,11 @@ pub fn menu_button_index(
     if response.clicked() {
         open_popup(ui, c.id, boxed.center());
     }
-    let current = match item_popup(ui, cx, c, items, current) {
+    let picked = match white {
+        true => item_popup_white(ui, cx, c, items, current),
+        false => item_popup(ui, cx, c, items, current),
+    };
+    let current = match picked {
         Some(i) if i != current => {
             *index = i;
             response.mark_changed();

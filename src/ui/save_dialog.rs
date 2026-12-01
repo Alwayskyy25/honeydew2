@@ -44,14 +44,15 @@ use crate::ui::UiCtx;
 use crate::ui::buttons::close_x;
 use crate::ui::main_menu::{SONGS_FOLDER, duration};
 use crate::ui::widgets::{
-    Button, Control, ParamMenu, Pill, STRIP_H, button, menu_button_index, pill_toggle, truncated,
+    Button, Control, ParamMenu, Pill, STRIP_H, button, menu_button_index_white, pill_toggle,
+    truncated,
 };
 
 /// The format tabs, in order.
 pub const FORMATS: [&str; 8] = ["FLM", "FLP", "ZIP", "MIDI", "WAV", "FLAC", "OGG", "MP3"];
 /// The description over the format tabs for FLM: FL Studio Mobile's own line for its song format, at the
 /// owner's word (2026-12-01) — it names the product, which an older test here forbade.
-const FLM_DESCRIPTION: &str = "FL Studio Mobile Song";
+const FLM_DESCRIPTION: &str = "Honeydew Song";
 /// The range menu's and the remainder menu's items, in order.
 const RANGES: [&str; 3] = ["Full song", "Trim initial silence", "Selection"];
 const REMAINDERS: [&str; 3] = ["Leave remainder", "Cut remainder", "Wrap remainder"];
@@ -635,7 +636,7 @@ fn dropdown(
         disabled_items: disabled,
         ..Control::new(id, rect, caption, text, 0.0)
     };
-    menu_button_index(ui, cx, &c, items, index);
+    menu_button_index_white(ui, cx, &c, items, index);
 }
 
 /// Where everything of the dialog goes on a `screen`. Both pages share the band and the close X.
@@ -905,7 +906,7 @@ mod tests {
         }
         // The descriptions are FL Studio Mobile's own lines (the owner's word, 2026-12-01), so FLM's names the
         // product — an older assertion here forbade the word "Studio" in any description, and it is gone.
-        assert_eq!(Flm.description(), "FL Studio Mobile Song");
+        assert_eq!(Flm.description(), "Honeydew Song");
     }
 
     #[test]

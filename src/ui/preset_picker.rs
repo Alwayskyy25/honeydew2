@@ -1476,6 +1476,17 @@ pub(crate) fn modal<T: Copy>(
     popup::show(ctx, id, at, ctx.content_rect(), items, cx)
 }
 
+/// [`modal`] in FL Studio Mobile's white-popup colours ([`popup::show_white`]).
+pub(crate) fn modal_white<T: Copy>(
+    ctx: &Context,
+    cx: &UiCtx,
+    id: Id,
+    at: Pos2,
+    items: &[PopupItem<T>],
+) -> PopupResult<T> {
+    popup::show_white(ctx, id, at, ctx.content_rect(), items, cx)
+}
+
 /// A library seen through [`PresetPicker::show`]: it lists and reads, and changes nothing.
 struct ReadOnly<'a>(&'a dyn SongLibrary);
 
