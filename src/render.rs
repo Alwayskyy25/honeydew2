@@ -13,7 +13,6 @@ use crate::sample_cache::SampleCache;
 use crate::song::{PPQ, Song};
 use crate::ui::clips::song_end_beats;
 use honeydew_audio::device::AudioRenderer;
-use honeydew_audio::master_limiter::MasterLimiter;
 
 /// The render range spinner, in spinner order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -265,14 +264,7 @@ impl Render {
             Remainder::Leave | Remainder::Wrap => TAIL_SECS * spec.rate as usize,
         };
         Ok(Self {
-            pass: Pass::new(
-                engine,
-                spec.rate,
-                range,
-                tail,
-                range + tail,
-                spec.high_quality,
-            ),
+            pass: Pass::new(engine, range, tail, range + tail, spec.high_quality),
             song,
             samples: samples.clone(),
             spec,
@@ -315,7 +307,7 @@ impl Render {
         drop(pass);
         let engine = engine(&song, &samples, spec.rate, tick)?;
         Ok(Stream {
-            pass: Pass::new(engine, spec.rate, range, tail, end, spec.high_quality),
+            pass: Pass::new(engine, range, tail, end, spec.high_quality),
             start,
             head: kept.head,
             peak: spec.normalize.then_some(kept.peak),
@@ -397,14 +389,10 @@ fn engine(
 }
 
 /// One run of the engine over the range and its tail, up to frame `end`, in whole [`BLOCK`]-frame blocks from the range
-/// start and again from its end, where the transport halts. Each block comes through the master bus stage
-/// ([`MasterLimiter`], the same stage the device stream applies, so an export sounds as playback does), faded in the
-/// tail and through the 16-bit intermediate. The engine is deterministic, so two runs render the same bits as far as
-/// both go.
+/// start and again from its end, where the transport halts. Each block comes faded in the tail and through the 16-bit
+/// intermediate. The engine is deterministic, so two runs render the same bits as far as both go.
 struct Pass {
     engine: SongAudioEngine,
-    /// The master bus stage, fresh for the run: both passes drive and limit identically.
-    master: MasterLimiter,
     /// The interleaved block the engine renders into.
     block: Vec<f32>,
     /// Frames rendered.
@@ -417,17 +405,9 @@ struct Pass {
 }
 
 impl Pass {
-    fn new(
-        engine: SongAudioEngine,
-        rate: u32,
-        range: usize,
-        tail: usize,
-        end: usize,
-        hq: bool,
-    ) -> Self {
+    fn new(engine: SongAudioEngine, range: usize, tail: usize, end: usize, hq: bool) -> Self {
         Self {
             engine,
-            master: MasterLimiter::new(rate as f32),
             block: vec![0.0; 2 * BLOCK],
             done: 0,
             range,
@@ -454,7 +434,6 @@ impl Pass {
         let frames = (stop - done).min(BLOCK);
         let block = &mut self.block[..2 * frames];
         self.engine.render(block, 2);
-        self.master.process_interleaved(block, 2);
         for (frame, f) in block.as_chunks_mut::<2>().0.iter_mut().zip(done..) {
             for x in frame {
                 *x = shape(*x, f, self.range, self.tail, self.high_quality);
@@ -528,7 +507,6 @@ pub(crate) fn single_pass(
         let frames = (end - done).min(BLOCK);
         let block = &mut pass.block[..2 * frames];
         pass.engine.render(block, 2);
-        pass.master.process_interleaved(block, 2);
         let [left, right] = &mut audio;
         left.extend(block.iter().step_by(2));
         right.extend(block.iter().skip(1).step_by(2));

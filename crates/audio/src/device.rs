@@ -8,7 +8,6 @@ use cpal::{BufferSize, StreamConfig, SupportedBufferSize, SupportedStreamConfig}
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 
 use crate::MeterSnapshot;
-use crate::master_limiter::MasterLimiter;
 use crate::sample::SampleData;
 
 /// A callback renders in sub-blocks of at most this many frames, and publishes each one's meters and analyses as a
@@ -1307,52 +1306,6 @@ impl<R: AudioRenderer> CallbackState<R> {
     }
 }
 
-/// The output stage's peak limiter, the last thing the rendered mix passes through before the
-/// device. Below its ceiling (−1 dB) the signal is bit-identical: the gain stays at exactly 1.
-/// A frame whose peak (linked across channels) crosses the ceiling pulls the gain down toward
-/// ceiling ÷ peak with a fast attack (0.25 ms time constant); the gain then releases back to 1
-/// over 100 ms. The hard clamp in the conversion below stays as a last-resort safety for a peak
-/// that rises faster than the attack — with a full dB of ceiling margin it is not part of the
-/// sound. Without this, the summed mix's loudest peaks (a crash cymbal over a full arrangement)
-/// were shaved flat by the clamp, which reads as harsh and oversized.
-struct OutputLimiter {
-    gain: f32,
-    attack: f32,
-    release: f32,
-}
-
-impl OutputLimiter {
-    const CEILING: f32 = 0.891_250_9; // −1 dB
-
-    fn new(sample_rate: f32) -> Self {
-        let coefficient = |seconds: f32| 1.0 - (-1.0 / (sample_rate * seconds)).exp();
-        Self {
-            gain: 1.0,
-            attack: coefficient(0.000_25),
-            release: coefficient(0.1),
-        }
-    }
-
-    /// The gain for one frame of `channels` interleaved samples, from their linked peak.
-    fn gain_for(&mut self, frame: &[f32]) -> f32 {
-        let peak = frame
-            .iter()
-            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-        let target = if peak > Self::CEILING {
-            Self::CEILING / peak
-        } else {
-            1.0
-        };
-        let coefficient = if target < self.gain {
-            self.attack
-        } else {
-            self.release
-        };
-        self.gain += (target - self.gain) * coefficient;
-        self.gain
-    }
-}
-
 fn build_stream<T, R, E>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -1367,12 +1320,6 @@ where
 {
     let sample_rate = config.sample_rate;
     let mut scratch = vec![0.0_f32; SUB_BLOCK * channels];
-    let mut staged = vec![0.0_f32; SUB_BLOCK * channels];
-    // The master bus stage ([`MasterLimiter`]) sits here, at the exit, ahead of the output
-    // stage's safety limiter: the rendered mix is driven and held as FL Studio Mobile's bus
-    // holds it, and an export's offline render applies the same stage, so the two agree.
-    let mut master = MasterLimiter::new(sample_rate as f32);
-    let mut limiter = OutputLimiter::new(sample_rate as f32);
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
@@ -1385,19 +1332,12 @@ where
                 Ordering::Acquire,
             );
             let out = |at: usize, rendered: &[f32]| {
-                let staged = &mut staged[..rendered.len()];
-                staged.copy_from_slice(rendered);
-                master.process_interleaved(staged, channels);
-                for (frame, samples) in staged.chunks(channels.max(1)).enumerate() {
-                    let gain = limiter.gain_for(samples);
-                    let outputs = &mut data[(at + frame) * channels..][..samples.len()];
-                    for (output, sample) in outputs.iter_mut().zip(samples) {
-                        *output = T::from_sample(if sample.is_finite() {
-                            (sample * gain).clamp(-1.0, 1.0)
-                        } else {
-                            0.0
-                        });
-                    }
+                for (output, sample) in data[at * channels..].iter_mut().zip(rendered) {
+                    *output = T::from_sample(if sample.is_finite() {
+                        sample.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    });
                 }
             };
             // The latency the host reports (AAudio's both times are on CLOCK_MONOTONIC since cpal 0.18).
@@ -1414,33 +1354,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn output_limiter_passes_a_quiet_signal_untouched() {
-        let mut limiter = OutputLimiter::new(48_000.0);
-        for _ in 0..48_000 {
-            assert_eq!(limiter.gain_for(&[0.5, -0.5]), 1.0);
-        }
-    }
-
-    #[test]
-    fn output_limiter_tames_a_peak_links_channels_and_recovers() {
-        let mut limiter = OutputLimiter::new(48_000.0);
-        // A stereo frame peaking at 2.0 in one channel pulls the shared gain to ceiling / 2.
-        let mut gain = 1.0;
-        for _ in 0..200 {
-            gain = limiter.gain_for(&[2.0, 0.1]);
-        }
-        assert!(
-            (gain - OutputLimiter::CEILING / 2.0).abs() < 0.002,
-            "{gain}"
-        );
-        // Half a second of quiet lets the gain release back to unity.
-        for _ in 0..24_000 {
-            gain = limiter.gain_for(&[0.05, 0.05]);
-        }
-        assert!(gain > 0.99, "{gain}");
-    }
 
     struct TestRenderer {
         tick: u64,

@@ -802,35 +802,3 @@ fn an_export_does_not_wrap_at_the_song_end() {
     engine.render(&mut vec![0.0; frames(6.0) * 2], 2);
     assert_eq!(engine.transport_tick(), 6 * u64::from(PPQ));
 }
-
-/// The offline render carries the master bus stage, as the device stream does: a mix driven
-/// past the stage's ceiling (−7.7 dB) comes out held at it, not at its raw peak.
-#[test]
-fn a_loud_mix_is_held_at_the_master_bus_ceiling() {
-    // A cluster of full-velocity notes at once: far past the ceiling raw.
-    let mut song = note_song(0, 2.0);
-    for key in [57, 60, 62, 64, 65, 67, 71, 72, 74, 76, 79, 81] {
-        song.channels[1].lanes[0].clips[0].events.push(Event::Note {
-            pos: 0,
-            len_beats: 1.0,
-            key,
-            velocity: 204,
-            pan: 127,
-            slide: false,
-        });
-    }
-    let audio = render(&song, spec(RenderRange::Full, Remainder::Cut)).unwrap();
-    let peak = audio
-        .iter()
-        .flatten()
-        .fold(0.0_f32, |peak, x| peak.max(x.abs()));
-    let ceiling = 10.0_f32.powf(-7.7 / 20.0);
-    assert!(
-        peak <= ceiling * 1.01,
-        "peak {peak} over the ceiling {ceiling}"
-    );
-    assert!(
-        peak >= ceiling * 0.8,
-        "peak {peak} far under the ceiling {ceiling}"
-    );
-}

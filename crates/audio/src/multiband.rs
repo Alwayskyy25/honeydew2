@@ -174,7 +174,7 @@ impl Band {
         self.input += (self.target_input - self.input) * 0.01;
         let input_left = left * self.input;
         let input_right = right * self.input;
-        let level = (key_l * self.input).abs().max((key_r * self.input).abs());
+        let level = (key_l * self.input).abs().max((key_r * self.input).abs()) * self.input;
         self.peak = if level > self.peak {
             level
         } else {
@@ -380,11 +380,10 @@ impl MultibandState {
             band.attack = if attack_seconds < 0.000001 {
                 1.0
             } else {
-                1.0 - 0.1_f64.powf(1.0 / f64::from(self.sample_rate * attack_seconds)) as f32
+                1.0 - 0.1_f64.powf(1.0 / f64::from(44_100.0 * attack_seconds)) as f32
             };
             let release_seconds = 0.01 + 0.99 * p[base + 4];
-            band.release =
-                1.0 - 0.1_f64.powf(1.0 / f64::from(self.sample_rate * release_seconds)) as f32;
+            band.release = 1.0 - 0.1_f64.powf(1.0 / f64::from(44_100.0 * release_seconds)) as f32;
             band.dry_mix = p[5] * p[5];
             band.target_width = p[27 + band_index];
             band.safe_width = p[30] >= 0.5;
