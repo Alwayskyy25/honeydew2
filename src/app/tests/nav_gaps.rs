@@ -238,20 +238,22 @@ fn the_keyboard_settings_cover_nothing_that_scrolls_and_the_tempo_dialog_covers_
 #[test]
 fn the_save_and_tempo_dialogs_dim_the_whole_app_screen_and_paint_only_their_box_over_it() {
     // Dialogs, through the app: the screen dimmed over everything the app drew, then the dialog: the Save dialog's
-    // 20 U × 7 U band (y 158..382) as the floating panel over a dim of α 0.6, the tempo dialog over a dim of α 0.8.
+    // band (20 U wide, 7.4 U tall, grown downward to hold the `Save project version` row under its buttons) as the
+    // floating panel over a dim of α 0.6, the tempo dialog over a dim of α 0.8.
     let colors = crate::theme::theme_by_id(0).colors;
     let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1170.0, 540.0));
+    let m = crate::metrics::Metrics::from_pixels_per_point(1.0, crate::metrics::DEFAULT_UI_SCALE);
+    let save_layout = crate::ui::save_dialog::layout(screen, &m);
     let dialogs = [
         (
             Overlay::SaveDialog {
                 name: "Song".into(),
             },
-            egui::Rect::from_x_y_ranges(265.0..=905.0, 158.0..=382.0),
+            save_layout.band_for(save_layout.save_version),
             0.6,
         ),
         (Overlay::TempoEditor, screen, 0.8),
     ];
-    let m = crate::metrics::Metrics::from_pixels_per_point(1.0, crate::metrics::DEFAULT_UI_SCALE);
     let panel_top = crate::ui::main_screen::Regions::new(screen, &m)
         .transport
         .top();
