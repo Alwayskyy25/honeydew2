@@ -19,8 +19,9 @@
 //! MP3 it turns the band into
 //! the render page: the title `<name>.<ext>` (with Split on, the stems' folder `<name> - Multitrack <ext>`) over a dim
 //! `Estimated length:`, the `Normalize level` and `High quality` toggles on the left, `Split mixer tracks` (and, only
-//! while it is on, `Enable master FX`) on the right, the range and remainder spinners side by side in the centre under
-//! their captions `Range` and `Tail`, `Render` under them, and `Back` (the arrow icon) left of the close X. The band is
+//! while it is on, `Enable master FX`) on the right, the `Range:` and `Tail:` menu buttons side by side in the centre,
+//! `Render` under them, and `Back` (the arrow icon) at the band's top left, the close X at its top right — FL Studio
+//! Mobile's layout, whose format descriptions the format page also carries. The band is
 //! modal: a backdrop under it takes every click elsewhere, and only the close X, Escape, `Save` (or Enter in the field),
 //! `Send` and `Render` end it.
 //!
@@ -43,14 +44,15 @@ use crate::ui::UiCtx;
 use crate::ui::buttons::close_x;
 use crate::ui::main_menu::{SONGS_FOLDER, duration};
 use crate::ui::widgets::{
-    Button, Control, ParamMenu, Pill, STRIP_H, button, pill_toggle, spinner_index, truncated,
+    Button, Control, ParamMenu, Pill, STRIP_H, button, menu_button_index, pill_toggle, truncated,
 };
 
 /// The format tabs, in order.
 pub const FORMATS: [&str; 8] = ["FLM", "FLP", "ZIP", "MIDI", "WAV", "FLAC", "OGG", "MP3"];
-/// The description over the format tabs for FLM.
-const FLM_DESCRIPTION: &str = "Project (.flm)";
-/// The range spinner's and the remainder spinner's items, in order.
+/// The description over the format tabs for FLM: FL Studio Mobile's own line for its song format, at the
+/// owner's word (2026-12-01) — it names the product, which an older test here forbade.
+const FLM_DESCRIPTION: &str = "FL Studio Mobile Song";
+/// The range menu's and the remainder menu's items, in order.
 const RANGES: [&str; 3] = ["Full song", "Trim initial silence", "Selection"];
 const REMAINDERS: [&str; 3] = ["Leave remainder", "Cut remainder", "Wrap remainder"];
 /// The `Estimated length:` line's alpha: dim, but not the disabled look.
@@ -77,10 +79,11 @@ const BUTTON_GAP: f32 = 0.5;
 /// The close X: the transport's round button size, inset from the band's top-right corner.
 const CLOSE_D: f32 = 1.25;
 const CLOSE_INSET: f32 = 0.5;
-/// The render page: its title and estimate lines (at most this wide, and clear of `Back`), the toggles' two rows (the
-/// spinners centred on the line between them), the spinners (their captions in a strip above) and the gap from them to
-/// each toggle column. `Render` takes `Save`'s row and `Back` sits `BACK_GAP` left of the close X. `TOGGLE_W` holds the
-/// longest label. The spinners take what the toggle columns leave, up to `SPINNER_W`: 3.375 U on the narrowest
+/// The render page: its title and estimate lines (at most this wide, and clear of `Back` and the close X), the
+/// toggles' two rows (the menu buttons centred on the line between them), the menu buttons and the gap from them to
+/// each toggle column. `Render` takes `Save`'s row and `Back` mirrors the close X at the band's top left.
+/// `TOGGLE_W` holds the
+/// longest label. The menu buttons take what the toggle columns leave, up to `SPINNER_W`: 3.375 U on the narrowest
 /// screen, 20 U (U ≤ width / 20), which still holds `Trim initial silence` (3.5 U) apart from its neighbour's text.
 const HEADING_ROW: (f32, f32) = (0.5, 0.75);
 const ESTIMATE_ROW: (f32, f32) = (1.25, 0.5);
@@ -89,8 +92,8 @@ const TOGGLE_ROWS: [(f32, f32); 2] = [(2.0, 1.5), (3.5, 1.5)];
 const TOGGLE_W: f32 = 6.0;
 const SPINNER_ROW: (f32, f32) = (2.5, 2.0);
 const SPINNER_W: f32 = 4.5;
-/// The narrowest the spinners go beside the toggle columns (a 20 U band leaves them 3.3 U); a narrower band (a portrait
-/// phone) stacks them under the toggles.
+/// The narrowest the menu buttons go beside the toggle columns (a 20 U band leaves them 3.3 U); a narrower band (a
+/// portrait phone) stacks them under the toggles.
 const SPINNER_MIN_W: f32 = 3.25;
 const SPINNER_GAP: f32 = 0.25;
 const COLUMN_GAP: f32 = 0.25;
@@ -144,7 +147,7 @@ impl ExportFormat {
         match self {
             Flm => FLM_DESCRIPTION,
             Flp => "Project (.flp)",
-            Zip => "Project Archive",
+            Zip => "Project Archives",
             Midi => "MIDI Sequence",
             Wav => "Audio Wave",
             Flac => "Lossless FLAC Audio",
@@ -256,7 +259,7 @@ pub struct SaveDialog {
     /// `Send`, not `Save`, was pressed last: what [`DialogAction::Save`] or [`DialogAction::Render`] writes is shared.
     pub send: bool,
     /// The caller's estimated lengths in seconds, for `Estimated length:`: the song's (`Full song`, `Trim initial
-    /// silence`) and the selection's. `None`: there is no selection, and the range spinner skips `Selection`.
+    /// silence`) and the selection's. `None`: there is no selection, and the range menu skips `Selection`.
     pub song_secs: f32,
     pub selection_secs: Option<f32>,
 }
@@ -325,7 +328,7 @@ impl SaveDialog {
                     action = Some(DialogAction::Close);
                 }
             });
-        // After the band, so that an open spinner popup takes Escape first.
+        // After the band, so that an open menu popup takes Escape first.
         if crate::ui::close_pressed(ctx) {
             action = Some(DialogAction::Close);
         }
@@ -549,7 +552,7 @@ impl SaveDialog {
             &[]
         };
         let mut range = r.range as usize;
-        spinner(
+        dropdown(
             ui,
             cx,
             id.with("range"),
@@ -565,7 +568,7 @@ impl SaveDialog {
             RenderRange::Selection,
         ][range];
         let mut remainder = r.remainder as usize;
-        spinner(
+        dropdown(
             ui,
             cx,
             id.with("remainder"),
@@ -612,10 +615,11 @@ pub(crate) fn toggle(ui: &mut Ui, cx: &UiCtx, id: Id, rect: Rect, label: &str, o
     }
 }
 
-/// A render page spinner in `rect` over `items`, skipping the `disabled` ones, with its `caption` in the controls'
-/// label strip above `rect`.
+/// A render page menu button in `rect` over `items`, skipping the `disabled` ones: FL Studio Mobile's
+/// `Range:`/`Tail:` dropdowns — the caption in the rect, then a box naming the current item, which opens the
+/// item menu on a tap.
 #[allow(clippy::too_many_arguments)]
-fn spinner(
+fn dropdown(
     ui: &mut Ui,
     cx: &UiCtx,
     id: Id,
@@ -626,13 +630,12 @@ fn spinner(
     disabled: &[usize],
 ) {
     let text = cx.theme.colors.text.to_color32();
-    let rect = rect.with_min_y(rect.top() - cx.m.u(STRIP_H));
     let c = Control {
         menu: ParamMenu::Off,
         disabled_items: disabled,
         ..Control::new(id, rect, caption, text, 0.0)
     };
-    spinner_index(ui, cx, &c, items, index);
+    menu_button_index(ui, cx, &c, items, index);
 }
 
 /// Where everything of the dialog goes on a `screen`. Both pages share the band and the close X.
@@ -665,17 +668,18 @@ pub struct DialogLayout {
     pub estimate: Rect,
     /// `Normalize level`, `High quality` (the left column), `Split mixer tracks`, `Enable master FX` (the right).
     pub toggles: [Rect; 4],
-    /// The range and the remainder spinner, side by side, without their caption strip above: between the toggle
+    /// The range and the remainder menu button, side by side (caption and box in the one rect): between the toggle
     /// columns, or on a narrow band on their own row under the toggles, `Render` under them.
     pub spinners: [Rect; 2],
     pub render: Rect,
-    /// `Back`, the arrow icon in a square the close X's size, left of it.
+    /// `Back`, the arrow icon in a square the close X's size, mirroring it at the band's top left.
     pub back: Rect,
 }
 
 impl DialogLayout {
     /// The band as drawn: grown downward, with its bottom margin, to hold `lowest`, the page's lowest control (on a
-    /// narrow band: `Save project version` or the FLP/MIDI toggle on its own row, or `Render` under stacked spinners).
+    /// narrow band: `Save project version` or the FLP/MIDI toggle on its own row, or `Render` under stacked menu
+    /// buttons).
     pub fn band_for(&self, lowest: Rect) -> Rect {
         let margin = self.band.bottom() - self.save.bottom();
         self.band
@@ -731,8 +735,8 @@ pub fn layout(screen: Rect, m: &Metrics) -> DialogLayout {
         side_by_side[0].left() - gap - toggle_w,
         side_by_side[1].right() + gap,
     );
-    // A narrow band (a portrait phone): the spinners, too narrow for their items between the toggle columns, take their
-    // own row under the toggles, which meet in the middle, and `Render` goes under them; the band grows for it
+    // A narrow band (a portrait phone): the menu buttons, too narrow for their items between the toggle columns, take
+    // their own row under the toggles, which meet in the middle, and `Render` goes under them; the band grows for it
     // ([`DialogLayout::band_for`]).
     let stacked = spinner_w < SPINNER_MIN_W;
     let drop = match stacked {
@@ -759,9 +763,18 @@ pub fn layout(screen: Rect, m: &Metrics) -> DialogLayout {
         }
         false => (left, right),
     };
-    let back = close.translate(vec2(-m.round_px(m.u(CLOSE_D + BACK_GAP)), 0.0));
-    // The title lines: centred, and clear of `Back` by the same gap.
-    let heading_w = (m.u(HEADING_W) / 2.0).min(back.left() - m.u(BACK_GAP) - mid);
+    // `Back` mirrors the close X at the band's top left, as FL Studio Mobile puts it.
+    let back = Rect::from_center_size(
+        pos2(
+            m.round_px(band.left() + inset),
+            m.round_px(band.top() + inset),
+        ),
+        vec2(m.u(CLOSE_D), m.u(CLOSE_D)),
+    );
+    // The title lines: centred, and clear of `Back` and the close X by the same gap.
+    let heading_w = (m.u(HEADING_W) / 2.0)
+        .min(close.left() - m.u(BACK_GAP) - mid)
+        .min(mid - back.right() - m.u(BACK_GAP));
     let heading = |(t, h): (f32, f32)| {
         let half = m.round_px(heading_w);
         Rect::from_x_y_ranges(
@@ -877,7 +890,7 @@ mod tests {
         let table = [
             (Flm, FLM_DESCRIPTION, "My Songs", "flm", false),
             (Flp, "Project (.flp)", "My Songs", "zip", false),
-            (Zip, "Project Archive", "My Songs", "zip", false),
+            (Zip, "Project Archives", "My Songs", "zip", false),
             (Midi, "MIDI Sequence", "My MIDI", "mid", false),
             (Wav, "Audio Wave", "My Tracks", "wav", true),
             (Flac, "Lossless FLAC Audio", "My Tracks", "flac", true),
@@ -889,11 +902,10 @@ mod tests {
             assert_eq!(f.folder(), folder, "{f:?}");
             assert_eq!(f.ext(), ext, "{f:?}");
             assert_eq!(f.is_audio(), audio, "{f:?}");
-            assert!(
-                !f.description().contains("Studio"),
-                "{f:?} names the product"
-            );
         }
+        // The descriptions are FL Studio Mobile's own lines (the owner's word, 2026-12-01), so FLM's names the
+        // product — an older assertion here forbade the word "Studio" in any description, and it is gone.
+        assert_eq!(Flm.description(), "FL Studio Mobile Song");
     }
 
     #[test]
@@ -976,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn the_render_page_has_its_title_on_top_toggles_at_the_sides_spinners_centred() {
+    fn the_render_page_has_its_title_on_top_toggles_at_the_sides_menu_buttons_centred() {
         // The screen is never narrower than 20 U (U ≤ width / 20): the page fits there too.
         let narrow = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(20.0 * U, 360.0));
         for (ppp, screen) in [(1.0, SCREEN), (2.0, SCREEN), (1.0, narrow), (2.0, narrow)] {
@@ -996,7 +1008,7 @@ mod tests {
                     "{r:?} is above the estimate"
                 );
             }
-            // The spinners side by side in the middle; `Render` centred below them.
+            // The menu buttons side by side in the middle; `Render` centred below them.
             let [range, remainder] = l.spinners;
             assert_eq!((range.left() + remainder.right()) / 2.0, mid);
             assert!(range.right() < remainder.left());
@@ -1010,11 +1022,11 @@ mod tests {
             assert_eq!((normalize.left(), split.left()), (hq.left(), master.left()));
             assert!(normalize.bottom() <= hq.top() && split.bottom() <= master.top());
             assert_eq!((normalize.top(), hq.top()), (split.top(), master.top()));
-            // Back: an equal circle left of the close X, level with it.
+            // Back: an equal circle at the band's top left, level with the close X, the heading clear of both.
             assert_eq!(l.back.size(), l.close.size());
             assert_eq!(l.back.center().y, l.close.center().y);
-            assert!(l.back.right() < l.close.left());
-            assert!(l.heading.right() < l.back.left());
+            assert!(l.back.right() < l.heading.left());
+            assert!(l.heading.right() < l.close.left());
             // Whole device pixels.
             for (what, r) in rects(&l) {
                 for v in [r.min.x, r.min.y, r.max.x, r.max.y] {
@@ -1143,8 +1155,9 @@ mod tests {
         }
     }
 
-    /// The render page's toggles, spinners (with their caption strips) and `Render` never overlap, and each spinner is
-    /// wide enough for its items: on a portrait phone (15 U wide) the spinners take their own row under the toggles.
+    /// The render page's toggles, menu buttons (with the strip of room the layout keeps above them) and `Render`
+    /// never overlap, and each button is wide enough for its items: on a portrait phone (15 U wide) the buttons
+    /// take their own row under the toggles.
     #[test]
     fn the_render_page_controls_never_overlap() {
         let screen = |w: f32, h: f32| Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(w * U, h * U));
@@ -1226,11 +1239,16 @@ mod tests {
             "Split mixer tracks",
             "Full song",
             "Leave remainder",
-            "Range",
-            "Tail",
             "Render",
         ] {
             assert!(drawn.iter().any(|t| t == s), "{s} is not drawn: {drawn:?}");
+        }
+        // The menu buttons' captions ride in their one galley with the colon: `Range:   ` and `Tail:   `.
+        for s in ["Range:", "Tail:"] {
+            assert!(
+                drawn.iter().any(|t| t.starts_with(s)),
+                "{s} is not drawn: {drawn:?}"
+            );
         }
         for gone in [
             "Enable master FX",
@@ -1330,12 +1348,13 @@ mod tests {
     }
 
     #[test]
-    fn escape_with_a_spinner_popup_open_closes_only_the_popup() {
+    fn escape_with_a_range_popup_open_closes_only_the_popup() {
         let l = layout(SCREEN, &metrics());
         let mut rig = Rig::new();
         rig.save_as(Wav);
-        // A tap on the range spinner's value opens its item popup.
-        assert_eq!(rig.click(l.spinners[0].center()), None);
+        // A tap on the range button's box opens its item popup.
+        let box_at = pos2(l.spinners[0].right() - 0.5 * U, l.spinners[0].center().y);
+        assert_eq!(rig.click(box_at), None);
         assert!(rig.drawn().iter().any(|t| t == "Trim initial silence"));
         assert_eq!(rig.key(Key::Escape), None);
         assert!(!rig.drawn().iter().any(|t| t == "Trim initial silence"));
@@ -1366,46 +1385,72 @@ mod tests {
         }
     }
 
-    /// The tap points of a spinner's `^` and `v` chevrons.
-    fn chevrons(spinner: Rect) -> (Pos2, Pos2) {
-        let c = spinner.center();
-        (pos2(c.x, c.y - 0.85 * U), pos2(c.x, c.y + 0.85 * U))
+    /// The centre of `item` in the open menu, once it sits still: a popup sizes itself, then moves to its
+    /// current item, over its first frames. The menu is drawn last (its own layer), so its item is the last
+    /// text of the name — the button's own value text, the same words while `item` is current, comes first.
+    fn menu_item(rig: &mut Rig, item: &str) -> Pos2 {
+        let mut at = None;
+        for _ in 0..20 {
+            let (_, shapes) = rig.run(vec![]);
+            let found = (texts(&shapes).into_iter())
+                .filter(|(t, ..)| t == item)
+                .next_back()
+                .map(|(_, pos, size)| pos + size / 2.0);
+            if found.is_some() && found == at {
+                break;
+            }
+            at = found;
+        }
+        at.unwrap_or_else(|| panic!("{item} is not in the menu"))
+    }
+
+    /// Picks `item` from the menu button in `rect`: a tap on its box (right of the caption) opens the item
+    /// menu, a tap on the item chooses it.
+    fn pick(rig: &mut Rig, rect: Rect, item: &str) {
+        let box_at = pos2(rect.right() - 0.5 * U, rect.center().y);
+        assert_eq!(rig.click(box_at), None);
+        let at = menu_item(rig, item);
+        assert_eq!(rig.click(at), None);
     }
 
     #[test]
-    fn the_spinners_step_through_their_items_and_skip_a_missing_selection() {
+    fn the_menus_pick_their_items_and_skip_a_missing_selection() {
         let l = layout(SCREEN, &metrics());
-        let ((range_up, range_down), (rem_up, rem_down)) =
-            (chevrons(l.spinners[0]), chevrons(l.spinners[1]));
         let mut rig = Rig::new();
         rig.save_as(Wav);
         let range = |rig: &Rig| rig.dialog.render.range;
-        rig.click(range_down);
+        pick(&mut rig, l.spinners[0], "Trim initial silence");
         assert_eq!(range(&rig), RenderRange::TrimSilence);
         assert!(rig.drawn().iter().any(|t| t == "Trim initial silence"));
-        // No selection: `Selection` is skipped, the end stays.
-        rig.click(range_down);
+        // No selection: `Selection` is in the menu but disabled — a tap on it picks nothing, and Escape
+        // closes the menu the tap left open.
+        let box_at = pos2(l.spinners[0].right() - 0.5 * U, l.spinners[0].center().y);
+        assert_eq!(rig.click(box_at), None);
+        let at = menu_item(&mut rig, "Selection");
+        assert_eq!(rig.click(at), None);
         assert_eq!(range(&rig), RenderRange::TrimSilence);
-        rig.click(range_up);
+        assert_eq!(rig.key(Key::Escape), None);
+        pick(&mut rig, l.spinners[0], "Full song");
         assert_eq!(range(&rig), RenderRange::Full);
-        // With one, it is the last item, and the estimate is its length.
+        // With a selection, it is the last item, and the estimate is its length.
         rig.dialog.song_secs = 125.0;
         rig.dialog.selection_secs = Some(3.5);
         assert!(rig.drawn().iter().any(|t| t == "Estimated length: 2m 5s"));
-        rig.click(range_down);
-        rig.click(range_down);
+        pick(&mut rig, l.spinners[0], "Selection");
         assert_eq!(range(&rig), RenderRange::Selection);
         let drawn = rig.drawn();
         assert!(drawn.iter().any(|t| t == "Selection"));
         assert!(drawn.iter().any(|t| t == "Estimated length: 0m 3s"));
 
         let remainder = |rig: &Rig| rig.dialog.render.remainder;
-        for expected in [Remainder::Cut, Remainder::Wrap, Remainder::Wrap] {
-            rig.click(rem_down);
-            assert_eq!(remainder(&rig), expected);
-        }
+        pick(&mut rig, l.spinners[1], "Cut remainder");
+        assert_eq!(remainder(&rig), Remainder::Cut);
+        pick(&mut rig, l.spinners[1], "Wrap remainder");
+        assert_eq!(remainder(&rig), Remainder::Wrap);
+        pick(&mut rig, l.spinners[1], "Wrap remainder");
+        assert_eq!(remainder(&rig), Remainder::Wrap);
         assert!(rig.drawn().iter().any(|t| t == "Wrap remainder"));
-        rig.click(rem_up);
+        pick(&mut rig, l.spinners[1], "Cut remainder");
         assert_eq!(remainder(&rig), Remainder::Cut);
     }
 

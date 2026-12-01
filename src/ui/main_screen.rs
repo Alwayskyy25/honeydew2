@@ -58,9 +58,11 @@ const ROW_RANGE: [f32; 2] = [2.0, 100.0 / 24.0];
 const BEAT_W: f32 = 1.2;
 /// The song name's rect starts this far into the ruler row (U).
 const SONG_NAME_X: f32 = 2.0;
-/// The rows' scrollbar: its thickness and the band across it that takes a drag. A thin bar on the track area's right
-/// edge, as the browser's, grabbable within half a U.
-const BAR_W: f32 = 0.15;
+/// The rows' scrollbar: its thickness, its ink's alpha and the band across it that takes a drag. Half the browser
+/// bar's thickness and translucent like its ink, so it reads as a scrollbar on the track area's right edge and not
+/// a stray line; grabbable within half a U.
+const BAR_W: f32 = 0.075;
+const BAR_ALPHA: f32 = 0.5;
 const BAR_HIT: f32 = 0.5;
 /// The floating panel buttons: the logo's diameter.
 const PANEL_BUTTON_W: f32 = 1.5;
@@ -741,7 +743,14 @@ impl MainScreen {
         let was = axes;
         let bar = track_area.with_min_x(track_area.right() - m.u(BAR_W));
         let id = Id::new("track_scrollbar");
-        scroller::scrollbar(ui, id, bar, m.u(BAR_HIT), &mut axes[Y], text);
+        scroller::scrollbar(
+            ui,
+            id,
+            bar,
+            m.u(BAR_HIT),
+            &mut axes[Y],
+            text.gamma_multiply(BAR_ALPHA),
+        );
         self.take(axes, was, m);
         // The transport's playhead, playing or stopped (a tap on the ruler sets it; tick 0 without an output), and its
         // line, which shows whatever the play state. While the knob is dragged the line and the disc follow the
@@ -2787,6 +2796,7 @@ mod tests {
                         seek: None,
                         midi_devices: &[],
                         midi_rescan: false,
+                        export_abort: false,
                     };
                     let mut actions = ScreenActions::default();
                     screen.playlist(ui, &mut app, input, &mut actions);

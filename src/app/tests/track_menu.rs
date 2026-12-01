@@ -207,6 +207,7 @@ fn burn_notes_puts_the_loops_notes_as_the_note_effects_play_them_on_a_new_track_
     rig.app.track_op(2, 0, TrackOp::BurnNotes, 0);
     let screen = Overlay::Busy {
         title: "Burning notes to track...".into(),
+        progress: None,
     };
     assert_eq!(rig.overlays(), std::slice::from_ref(&screen));
     rig.frame(vec![]);

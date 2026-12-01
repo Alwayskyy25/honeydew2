@@ -14,7 +14,7 @@ use crate::song::{PPQ, Song};
 use crate::ui::clips::song_end_beats;
 use honeydew_audio::device::AudioRenderer;
 
-/// The render range spinner, in spinner order.
+/// The render range menu, in menu order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RenderRange {
     /// [0, Project Length].
@@ -26,7 +26,7 @@ pub enum RenderRange {
     Selection,
 }
 
-/// The loop remainder spinner, in spinner order.
+/// The loop remainder menu, in menu order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Remainder {
     /// The faded tail is kept up to its last audible frame.
@@ -68,6 +68,9 @@ pub enum RenderError {
 
 /// The engine renders in blocks of this many frames.
 const BLOCK: usize = 1024;
+/// The export progress screen's waveform strip: pass 1 measures the loudest sample of each of this many equal
+/// spans of the render ([`Render::peaks`]).
+const PEAK_COLUMNS: usize = 200;
 /// −60 dBFS: a frame is audible when a sample on either channel is above it.
 const AUDIBLE: f32 = 0.001;
 /// The tail rendered after the range end, faded out over its length.
@@ -142,6 +145,11 @@ struct Kept {
     /// `Wrap`: the range's first `overlap` frames (as many as the tail has, up to the range's), the tail added on.
     head: [Vec<f32>; 2],
     overlap: usize,
+    /// The loudest sample of each of the [`PEAK_COLUMNS`] spans of the whole render (range and tail), for the
+    /// progress screen's waveform strip.
+    peaks: Vec<f32>,
+    /// The render's frames in all (range + tail): a frame's peak column is its share of them.
+    total: usize,
 }
 
 impl Kept {
@@ -156,12 +164,17 @@ impl Kept {
             last: None,
             head: [Vec::with_capacity(overlap), Vec::with_capacity(overlap)],
             overlap,
+            peaks: vec![0.0; PEAK_COLUMNS],
+            total: (range + tail).max(1),
         }
     }
 
     /// Frame `f` as pass 1 renders it, processed.
     fn frame(&mut self, f: usize, frame: &[f32]) {
-        self.peak = frame.iter().fold(self.peak, |m, x| m.max(x.abs()));
+        let loudest = frame.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        self.peak = self.peak.max(loudest);
+        let column = (f * PEAK_COLUMNS / self.total).min(PEAK_COLUMNS - 1);
+        self.peaks[column] = self.peaks[column].max(loudest);
         if self.first.is_none() && frame.iter().any(|&x| x != 0.0) {
             self.first = Some(f);
         }
@@ -288,6 +301,17 @@ impl Render {
         self.pass.ended()
     }
 
+    /// How far pass 1 has got, 0..=1.
+    pub fn progress(&self) -> f32 {
+        (self.pass.done as f32 / self.pass.end.max(1) as f32).clamp(0.0, 1.0)
+    }
+
+    /// The peaks pass 1 has measured so far, one per [`PEAK_COLUMNS`] span of the render: the progress screen's
+    /// waveform strip, still growing while pass 1 runs.
+    pub fn peaks(&self) -> &[f32] {
+        &self.kept.peaks
+    }
+
     /// Renders what is left of pass 1 and starts pass 2: `Silent` when no frame the stream would hand out is audible.
     /// `Leave` hands out the frames up to the last audible one (a selection at least its range), from the first with
     /// a sample ≠ 0 with `TrimSilence`; `Cut` and `Wrap` the range.
@@ -303,6 +327,13 @@ impl Render {
         } = self;
         let (start, end) = kept.bounds(&spec)?;
         let (range, tail) = (pass.range, pass.tail);
+        // The strip's columns over the frames the stream hands out: pass 1 measured them over the whole render.
+        let total = (range + tail).max(1);
+        let column = |f: usize| (f * PEAK_COLUMNS / total).min(PEAK_COLUMNS - 1);
+        let peaks = match end > start {
+            true => kept.peaks[column(start)..=column(end - 1)].to_vec(),
+            false => Vec::new(),
+        };
         // Pass 1's engine goes before pass 2's is built.
         drop(pass);
         let engine = engine(&song, &samples, spec.rate, tick)?;
@@ -311,6 +342,7 @@ impl Render {
             start,
             head: kept.head,
             peak: spec.normalize.then_some(kept.peak),
+            peaks,
             out: [Vec::with_capacity(2 * BLOCK), Vec::with_capacity(2 * BLOCK)],
             handed: 0,
         })
@@ -326,6 +358,8 @@ pub struct Stream {
     head: [Vec<f32>; 2],
     /// Normalize: the peak pass 1 found.
     peak: Option<f32>,
+    /// The peaks of the frames this stream hands out, pass 1's columns over [start, end).
+    peaks: Vec<f32>,
     /// Processed frames not handed out yet, but for the first `handed`, which the last step handed out.
     out: [Vec<f32>; 2],
     handed: usize,
@@ -335,6 +369,16 @@ impl Stream {
     /// The frames the stream hands out in all.
     pub fn frames(&self) -> usize {
         self.pass.end - self.start
+    }
+
+    /// How far pass 2 has got, 0..=1.
+    pub fn progress(&self) -> f32 {
+        (self.pass.done as f32 / self.pass.end.max(1) as f32).clamp(0.0, 1.0)
+    }
+
+    /// The peaks of the frames this stream hands out: the progress screen's waveform strip.
+    pub fn peaks(&self) -> &[f32] {
+        &self.peaks
     }
 
     /// Renders one more block, and hands out the next [`BLOCK`] frames (the last ones fewer) once they are there,

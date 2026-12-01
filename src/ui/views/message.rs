@@ -242,6 +242,7 @@ mod tests {
                     seek: None,
                     midi_devices: &[],
                     midi_rescan: false,
+                    export_abort: false,
                 };
                 let confirm = ("Yes".to_owned(), "No".to_owned());
                 nav = show(

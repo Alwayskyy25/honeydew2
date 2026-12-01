@@ -366,7 +366,10 @@ impl HoneydewApp {
             TrackOp::BurnNotes => {
                 self.burn = Some((ch.id, false));
                 let title = BURNING.into();
-                self.navigate(Nav::Open(Overlay::Busy { title }));
+                self.navigate(Nav::Open(Overlay::Busy {
+                    title,
+                    progress: None,
+                }));
             }
             // Its pick is [`Self::automation`]'s.
             TrackOp::AddCcTrack => self.navigate(Nav::Open(Overlay::CcPicker(channel))),
@@ -441,7 +444,7 @@ impl HoneydewApp {
             return;
         }
         self.burn = None;
-        let screen = |o: &Overlay| matches!(o, Overlay::Busy { title } if title == BURNING);
+        let screen = |o: &Overlay| matches!(o, Overlay::Busy { title, .. } if title == BURNING);
         self.nav.overlays.retain(|o| !screen(o));
         if let Some(channel) = self.song.channels.iter().position(|c| c.id == id) {
             self.burn(channel, tick);

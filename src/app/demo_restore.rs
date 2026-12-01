@@ -33,7 +33,10 @@ impl HoneydewApp {
     pub(super) fn demo_restore(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.files.restore_demos) {
             let title = RESTORING_DEMO_SONGS.into();
-            self.navigate(Nav::Open(Overlay::Busy { title }));
+            self.navigate(Nav::Open(Overlay::Busy {
+                title,
+                progress: None,
+            }));
             self.demo_restore = Some(DemoRestore::Copy);
             ctx.request_repaint();
             return;
@@ -73,7 +76,7 @@ impl HoneydewApp {
     fn demo_restore_done(&mut self) {
         self.demo_restore = None;
         let screen =
-            |o: &Overlay| matches!(o, Overlay::Busy { title } if title == RESTORING_DEMO_SONGS);
+            |o: &Overlay| matches!(o, Overlay::Busy { title, .. } if title == RESTORING_DEMO_SONGS);
         self.nav.overlays.retain(|o| !screen(o));
     }
 }

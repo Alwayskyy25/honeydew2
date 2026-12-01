@@ -3,7 +3,7 @@
 //!
 //! Each widget draws inside its own rect from the layout, label strip included, and edits one normalised value in
 //! [0, 1]. They know nothing about parameters: the panel passes the default, whether the control is bipolar, the
-//! menu step count and the text law, and reads [`Response::changed`]. Spinners and item lists come in two forms:
+//! menu step count and the text law, and reads [`Response::changed`]. Spinners, menu buttons and item lists come in two forms:
 //! bound to a menu parameter (the value is `menu_value(index, n)`, the index `menu_index(value, n)`) and
 //! unbound, editing a plain item index for pages and UI state. Buttons only report clicks; the panel decides
 //! what they toggle.
@@ -73,7 +73,7 @@ pub use fader::CAP_W as FADER_CAP_W;
 pub use fader::{UNITY, below_cap, fader, fader_track};
 pub use knob::{knob, strip_knob};
 pub use list::{Bar, ItemList, item_list, item_list_index};
-pub use menu_button::menu_button;
+pub use menu_button::{menu_button, menu_button_index};
 pub use plain::{display_area, separator, text_label};
 pub use slider::{h_slider, v_slider};
 pub use spinner::{spinner, spinner_button, spinner_grid, spinner_index};

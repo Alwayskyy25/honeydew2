@@ -102,7 +102,10 @@ impl HoneydewApp {
                 if importing.frame < ctx.cumulative_frame_nr() && !importing.shown {
                     importing.shown = true;
                     let title = IMPORTING.into();
-                    self.navigate(Nav::Open(Overlay::Busy { title }));
+                    self.navigate(Nav::Open(Overlay::Busy {
+                        title,
+                        progress: None,
+                    }));
                 }
                 ctx.request_repaint();
                 return;
@@ -113,7 +116,8 @@ impl HoneydewApp {
             place, tick, shown, ..
         } = self.importing.take().expect("importing");
         if shown {
-            let screen = |o: &Overlay| matches!(o, Overlay::Busy { title } if title == IMPORTING);
+            let screen =
+                |o: &Overlay| matches!(o, Overlay::Busy { title, .. } if title == IMPORTING);
             self.nav.overlays.retain(|o| !screen(o));
         }
         self.place_clips(picks, place, tick);
