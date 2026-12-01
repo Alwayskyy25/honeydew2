@@ -595,3 +595,14 @@ fn a_keyed_compressor_ducks_its_channel_while_the_source_plays() {
     cycle.channels[2].rack.get_mut(id).unwrap().sidechain = Some(b);
     assert!(energy(&keyed_output(&cycle, true)) < 0.5 * energy(&off));
 }
+
+#[test]
+fn a_muted_key_source_still_runs_for_its_keyed_channel() {
+    // A channel out of the mix normally stands still, but never one another channel keys
+    // from: A's rack runs under its mute (and its fader), so B ducks under the muted A's
+    // burst exactly as it does with A in the mix.
+    let off = keyed_output(&keyed_song(false), true);
+    let ducked = keyed_output(&keyed_song(true), true);
+    assert!(energy(&off) > 0.01);
+    assert!(energy(&ducked) < 0.5 * energy(&off));
+}

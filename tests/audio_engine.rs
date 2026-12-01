@@ -1767,6 +1767,55 @@ fn strip_mute_and_solo_are_on_only_above_one_half() {
 }
 
 #[test]
+fn a_muted_channels_rack_stands_still_until_it_is_back() {
+    // The reference: a fresh held note, from its first frame.
+    let reference = held_note(&minisynth_song(), 4096);
+    assert!(energy(&reference) > 0.01);
+    // The same note held on a channel muted from the start: silence while muted, and the
+    // voice does not run down under the mute, however long it lasts — its rack stands
+    // still, so unmuting starts it from where it stood, its first frames again.
+    let mut song = minisynth_song();
+    song.channels[1].params.0[2] = 1.0;
+    let mut engine = SongAudioEngine::new(&song, 48_000.0).unwrap();
+    engine.note_on(1, 69, 1.0);
+    let mut output = vec![0.0; 8192 * 2];
+    for _ in 0..16 {
+        engine.render(&mut output, 2);
+        assert_eq!(energy(&output), 0.0, "a muted channel is silent");
+    }
+    engine.set_param(1, 0, 2, 0.0);
+    let mut resumed = vec![0.0; 4096 * 2];
+    engine.render(&mut resumed, 2);
+    assert_eq!(resumed, reference, "the frozen voice starts fresh");
+}
+
+#[test]
+fn a_soloed_out_channels_rack_stands_still_too() {
+    let reference = held_note(&minisynth_song(), 4096);
+    // Channel 2 is soloed from the start, so channel 1 is out of the mix under the solo:
+    // the soloed channel plays, channel 1's held voice stands still.
+    let mut song = minisynth_song();
+    song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+    song.channels[2].params.0[3] = 1.0;
+    let mut engine = SongAudioEngine::new(&song, 48_000.0).unwrap();
+    engine.note_on(1, 69, 1.0);
+    engine.note_on(2, 69, 1.0);
+    let mut output = vec![0.0; 8192 * 2];
+    engine.render(&mut output, 2);
+    assert!(energy(&output) > 0.01, "the soloed channel plays");
+    for _ in 0..16 {
+        engine.render(&mut output, 2);
+    }
+    // The solo ends and channel 2 is muted in the same breath: what remains is channel 1's
+    // voice, starting from where it stood while it was out.
+    engine.set_param(2, 0, 3, 0.0);
+    engine.set_param(2, 0, 2, 1.0);
+    let mut resumed = vec![0.0; 4096 * 2];
+    engine.render(&mut resumed, 2);
+    assert_eq!(resumed, reference, "the frozen voice starts fresh");
+}
+
+#[test]
 fn saved_common_params_hold_from_the_first_sample() {
     // A saved Post Gain of 0 (−20 dB), Mix 0.5 and Wet Pan 0 (all left) on the instrument, from sample 0: no
     // glide from the defaults.

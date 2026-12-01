@@ -59,6 +59,14 @@ fn rack_rests(active: bool, in_peak: f32, quiet: u64, hold: u64) -> bool {
     !active && in_peak < QUIET_PEAK && quiet >= hold
 }
 
+/// Whether a channel's rack stands still for a segment because its strip takes it out of the mix
+/// ([`SongAudioEngine::out`]): its voices and effect tails freeze where they stand and resume
+/// when the channel is back in, as a sleeping rack's do. A channel another channel keys from
+/// never stands: the key hears its rack output whatever its strip does ([`tap_keys`]).
+fn rack_skips(out: bool, keyed: &[usize]) -> bool {
+    out && keyed.is_empty()
+}
+
 /// The peak absolute sample of a stereo block.
 fn peak(left: &[f32], right: &[f32]) -> f32 {
     left.iter()
@@ -170,6 +178,11 @@ pub struct SongAudioEngine {
     param_timelines: Vec<ParamTimeline>,
     action_index: usize,
     channel_controls: Vec<[f32; 4]>,
+    /// Per channel, whether its strip takes it out of the mix: its Mute is on, or a Solo
+    /// elsewhere is on, its own is not and no soloed channel's path to the master runs through
+    /// it. [`Self::sync_mixer_controls`] keeps it with the mixer's levels and the kits' `out`;
+    /// an out channel's rack stands still while it is out ([`rack_skips`]).
+    out: Vec<bool>,
     /// Per channel, instrument (as in `instruments`) and key, the note-offs held by the sustain pedal.
     sustained: Vec<Vec<[u8; 128]>>,
     /// Per channel and key, the note-offs the sustain pedal holds for its pad sampler.
@@ -510,6 +523,8 @@ impl SongAudioEngine {
                     ]
                 })
                 .collect(),
+            // None out yet: the build's `sync_mixer_controls` sets every one.
+            out: vec![false; count],
             sustained,
             kit_sustained: vec![[0; 128]; count],
             routing,
@@ -732,6 +747,7 @@ impl SongAudioEngine {
                 (self.routing.upstream[index].iter()).any(|&o| soloed(&self.channel_controls[o]))
             };
             let out = controls[2] > 0.5 || (index != 0 && solo && !soloed(controls) && !on_path());
+            self.out[index] = out;
             let level = if out { 0.0 } else { controls[0] };
             let _ = self.mixer.set_channel_controls(index, level, controls[1]);
             if let Some(kit) = &mut self.kits[index] {
@@ -924,13 +940,16 @@ impl SongAudioEngine {
                     )
                 })
                 .collect();
+            let skips: Vec<bool> = (0..buffers.len())
+                .map(|index| rack_skips(self.out[index], mixer.keyed(index)))
+                .collect();
             let processors = audio.channels_mut();
             let stages = mixer.stage_of();
             for stage in 0..mixer.stages().len() {
                 if let [index] = mixer.stages()[stage].as_slice() {
                     let index = *index;
                     let in_peak = peak(&buffers[index].left, &buffers[index].right);
-                    if !rack_rests(active[index], in_peak, quiet[index], hold) {
+                    if !rack_rests(active[index], in_peak, quiet[index], hold) && !skips[index] {
                         let buffer = &mut buffers[index];
                         if process_rack(
                             &mut processors[index],
@@ -961,28 +980,31 @@ impl SongAudioEngine {
                         .zip(buffers.par_iter_mut())
                         .zip(quiet.par_iter_mut())
                         .zip(active.par_iter().map(|on| *on))
+                        .zip(skips.par_iter().map(|skip| *skip))
                         .enumerate()
                         .filter(|(index, _)| stages[*index] == stage)
-                        .try_for_each(|(_, ((((audio, instruments), buffer), quiet), active))| {
-                            let in_peak = peak(&buffer.left, &buffer.right);
-                            if rack_rests(active, in_peak, *quiet, hold) {
-                                return Ok(());
-                            }
-                            let result = process_rack(
-                                audio,
-                                instruments,
-                                &mut buffer.left,
-                                &mut buffer.right,
-                                context,
-                            );
-                            let out_peak = peak(&buffer.left, &buffer.right);
-                            if !active && in_peak < QUIET_PEAK && out_peak < QUIET_PEAK {
-                                *quiet += frames as u64;
-                            } else {
-                                *quiet = 0;
-                            }
-                            result
-                        })
+                        .try_for_each(
+                            |(_, (((((audio, instruments), buffer), quiet), active), skip))| {
+                                let in_peak = peak(&buffer.left, &buffer.right);
+                                if rack_rests(active, in_peak, *quiet, hold) || skip {
+                                    return Ok(());
+                                }
+                                let result = process_rack(
+                                    audio,
+                                    instruments,
+                                    &mut buffer.left,
+                                    &mut buffer.right,
+                                    context,
+                                );
+                                let out_peak = peak(&buffer.left, &buffer.right);
+                                if !active && in_peak < QUIET_PEAK && out_peak < QUIET_PEAK {
+                                    *quiet += frames as u64;
+                                } else {
+                                    *quiet = 0;
+                                }
+                                result
+                            },
+                        )
                 });
                 if result.is_err() {
                     return false;
@@ -1008,6 +1030,8 @@ impl SongAudioEngine {
             // A channel that has been silent long enough sleeps through the segment: its
             // buffer already holds the silence a running rack would output, and routing it
             // on adds that silence, so nothing downstream can hear the difference.
+            // A channel out of the mix stands still the same way, unless a channel keys
+            // from it: its strip adds silence either way.
             let in_peak = peak(&buffers[index].left, &buffers[index].right);
             let active = channel_active(
                 &held[index],
@@ -1015,7 +1039,9 @@ impl SongAudioEngine {
                 held_keys[index],
                 &instruments[index],
             );
-            if !rack_rests(active, in_peak, quiet[index], hold) {
+            if !rack_rests(active, in_peak, quiet[index], hold)
+                && !rack_skips(self.out[index], self.mixer.keyed(index))
+            {
                 let buffer = &mut buffers[index];
                 let (left, right) = (&mut buffer.left, &mut buffer.right);
                 if process_rack(
