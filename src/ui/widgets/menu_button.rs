@@ -4,7 +4,7 @@
 //! A tap on the box opens the spinner's popup; the caption takes no input. A value wider than its box is drawn
 //! smaller until it fits, never spilling over the caption or the next control.
 
-use eframe::egui::{Align2, FontId, Rect, Response, Sense, Ui};
+use eframe::egui::{Align2, FontId, Rect, Response, Sense, Ui, vec2};
 
 use super::spinner::{combo_info, item_popup, item_popup_white, open_popup};
 use super::{Control, through_index};
@@ -68,11 +68,21 @@ fn menu_button_index_as(
     let (m, colors, n) = (cx.m, &cx.theme.colors, items.len());
     let font = m.font_id(FONT);
     let caption = (!c.label.is_empty()).then(|| {
-        let text = format!("{}:   ", c.label);
+        let text = if white {
+            format!("{}:  ", c.label)
+        } else {
+            format!("{}:   ", c.label)
+        };
         ui.painter()
             .layout_no_wrap(text, font.clone(), colors.text.to_color32())
     });
-    let boxed = box_rect(c.rect, caption.as_ref().map_or(0.0, |g| g.size().x));
+    let raw_box = box_rect(c.rect, caption.as_ref().map_or(0.0, |g| g.size().x));
+    let boxed = if white {
+        let h = m.round_px(m.u(1.0)).min(raw_box.height());
+        Rect::from_center_size(raw_box.center(), vec2(raw_box.width(), h))
+    } else {
+        raw_box
+    };
     let sense = if c.disabled || n == 0 {
         Sense::hover()
     } else {
@@ -107,22 +117,31 @@ fn menu_button_index_as(
             .min;
         painter.galley(pos, galley, colors.text.to_color32());
     }
-    painter.rect_filled(boxed, 0.0, colors.control_fill.to_color32());
+    if white {
+        let corner = m.u(0.22).min(boxed.height() / 2.0);
+        painter.rect_filled(boxed, corner, colors.text.to_color32());
+    } else {
+        painter.rect_filled(boxed, 0.0, colors.control_fill.to_color32());
+    }
+    let ink = if white {
+        colors.module_fill.to_color32()
+    } else {
+        c.channel
+    };
+    let text_pad = if white { m.u(0.3) } else { 0.0 };
+    let avail_w = (boxed.width() - text_pad).max(1.0);
     // A value wider than its box shrinks to fit it, so it never spills over the caption or the next control
     // (the Save dialog's `Range:` button holding `Trim initial silence`).
     let font = {
         let width = painter
-            .layout_no_wrap(text.to_owned(), font.clone(), c.channel)
+            .layout_no_wrap(text.to_owned(), font.clone(), ink)
             .size()
             .x;
-        match boxed.width() > 0.0 && width > boxed.width() {
-            true => FontId::new(
-                (font.size * boxed.width() / width).max(1.0),
-                font.family.clone(),
-            ),
+        match boxed.width() > 0.0 && width > avail_w {
+            true => FontId::new((font.size * avail_w / width).max(1.0), font.family.clone()),
             false => font,
         }
     };
-    painter.text(boxed.center(), Align2::CENTER_CENTER, text, font, c.channel);
+    painter.text(boxed.center(), Align2::CENTER_CENTER, text, font, ink);
     response
 }

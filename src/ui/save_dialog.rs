@@ -4,24 +4,25 @@
 //! `Save` and `Send`. It is on the dialog base ([`crate::ui::dialog`]): the screen dimmed at α 0.6 and the band in
 //! `moduleFill`, from the first frame.
 //!
-//! The format tabs are a row of equal cells, labels FontSize 2 in `text`; the selected one has a `text` underline 2t
-//! thick along its cell's bottom, and the mouse lights a cell with `text` at α 0.05. The divider (1 px of `text` at
-//! α 0.18, 0.25 U in from the band's sides) runs along the tabs' bottom. `Send` (#72) does what `Save` does, then
+//! The format tabs are a row of equal cells, labels FontSize 2 in `text`; the selected one has a `text` underline
+//! 2.5t thick along its cell's bottom, and the mouse lights a cell with `text` at α 0.05. The divider (1 px of
+//! `text` at α 0.18) runs along the tabs' bottom, from the first tab's left to the last tab's right. `Send` (#72) does what `Save` does, then
 //! hands the written file to the system's share sheet ([`crate::project_files::FileProvider::share`]); a preset's
 //! dialog's `Send` is dimmed and takes no input. With FLP selected, an `Include rendered audio` toggle (off whenever a
-//! dialog opens) sits left of `Save`: on, the project also holds each channel's render as an audio clip. With MIDI
-//! selected (and in `Save as MIDI`), an `Apply note effects` toggle (on by default, kept in the settings) sits there:
-//! on, the notes are written as the channels' note effects play them.
-//! The song's dialog with FLM selected has `Save project version` in the right column level with `Save` (#69): it saves
-//! as `Save` does, with the song as a new project version ([`crate::versions`]), and opens the versions window. On a
-//! band too narrow for that (a portrait phone) it takes its own row under `Save` and `Send`, and the band grows by it.
+//! dialog opens) sits on its own row under `Save` and `Send`: on, the project also holds each channel's render as an
+//! audio clip. With MIDI selected (and in `Save as MIDI`), an `Apply note effects` toggle (on by default, kept in
+//! the settings) sits there: on, the notes are written as the channels' note effects play them.
+//! The song's dialog with FLM selected has `Save project version` on its own row under `Save` and `Send`, as wide
+//! as the pair, and the band grows by it (#69): it saves as `Save` does, with the song as a new project version
+//! ([`crate::versions`]), and opens the versions window.
 //! `Save` with FLM, FLP (an FL Studio project and its samples, as a `.zip`), ZIP or MIDI saves; with WAV, FLAC, OGG or
 //! MP3 it turns the band into
 //! the render page: the title `<name>.<ext>` (with Split on, the stems' folder `<name> - Multitrack <ext>`) over a dim
-//! `Estimated length:`, the `Normalize level` and `High quality` toggles on the left, `Split mixer tracks` (and, only
-//! while it is on, `Enable master FX`) on the right, the `Range:` and `Tail:` menu buttons side by side in the centre,
-//! `Render` under them, and `Back` (the arrow icon) at the band's top left, the close X at its top right — FL Studio
-//! Mobile's layout, whose format descriptions the format page also carries. The band is
+//! `Estimated length:`, then two columns split by a faint vertical divider — `Normalize level`, the `Range:` menu
+//! button and `Split mixer tracks` on the left, `High quality`, the `Tail:` menu button and (only while Split is
+//! on) `Enable master FX` on the right — `Render` under them, and `Back` (the arrow icon) at the band's top left,
+//! the close X at its top right — FL Studio Mobile's layout, whose format descriptions the format page also
+//! carries. The band is
 //! modal: a backdrop under it takes every click elsewhere, and only the close X, Escape, `Save` (or Enter in the field),
 //! `Send` and `Render` end it.
 //!
@@ -44,8 +45,7 @@ use crate::ui::UiCtx;
 use crate::ui::buttons::close_x;
 use crate::ui::main_menu::{SONGS_FOLDER, duration};
 use crate::ui::widgets::{
-    Button, Control, ParamMenu, Pill, STRIP_H, button, menu_button_index_white, pill_toggle,
-    truncated,
+    Button, Control, ParamMenu, Pill, button, menu_button_index_white, pill_toggle, truncated,
 };
 
 /// The format tabs, in order.
@@ -63,42 +63,36 @@ const HOVER_ALPHA: f32 = 0.05;
 const DIVIDER_ALPHA: f32 = 0.18;
 
 // Sizes in U.
-const BAND_H: f32 = 7.0;
+const BAND_H: f32 = 7.4;
 /// Rows from the band's top: (top, height).
-const NAME_LABEL_ROW: (f32, f32) = (0.5, 0.5);
-const FIELD_ROW: (f32, f32) = (1.0, 1.25);
-const DESCRIPTION_ROW: (f32, f32) = (2.75, 0.5);
-const FORMAT_ROW: (f32, f32) = (3.5, 1.25);
-const BUTTON_ROW: (f32, f32) = (5.5, 1.0);
-const FIELD_W: f32 = 10.0;
-/// A format tab's cell: the row is 16 U, which the narrowest screen (20 U) holds.
-const FORMAT_W: f32 = 2.0;
-const BUTTON_W: f32 = 3.0;
+const NAME_LABEL_ROW: (f32, f32) = (0.6, 0.55);
+const FIELD_ROW: (f32, f32) = (1.2, 1.25);
+const DESCRIPTION_ROW: (f32, f32) = (2.8, 0.6);
+const FORMAT_ROW: (f32, f32) = (3.6, 1.25);
+const BUTTON_ROW: (f32, f32) = (5.55, 1.05);
+const FIELD_W: f32 = 8.5;
+/// A format tab's max cell width.
+const FORMAT_W: f32 = 2.05;
+const BUTTON_W: f32 = 4.6;
 /// `Save project version`'s width.
 const VERSION_W: f32 = 5.5;
-const BUTTON_GAP: f32 = 0.5;
+const BUTTON_GAP: f32 = 2.0;
 /// The close X: the transport's round button size, inset from the band's top-right corner.
 const CLOSE_D: f32 = 1.25;
-const CLOSE_INSET: f32 = 0.5;
-/// The render page: its title and estimate lines (at most this wide, and clear of `Back` and the close X), the
-/// toggles' two rows (the menu buttons centred on the line between them), the menu buttons and the gap from them to
-/// each toggle column. `Render` takes `Save`'s row and `Back` mirrors the close X at the band's top left.
-/// `TOGGLE_W` holds the
-/// longest label. The menu buttons take what the toggle columns leave, up to `SPINNER_W`: 3.375 U on the narrowest
-/// screen, 20 U (U ≤ width / 20), which still holds `Trim initial silence` (3.5 U) apart from its neighbour's text.
-const HEADING_ROW: (f32, f32) = (0.5, 0.75);
-const ESTIMATE_ROW: (f32, f32) = (1.25, 0.5);
+const CLOSE_INSET: f32 = 0.45;
+/// The render page (FL Studio Mobile two-column layout with vertical centre divider):
+/// Left column: `Normalize level`, `Range:` white dropdown, `Split mixer tracks`.
+/// Right column: `High quality`, `Tail:` white dropdown, `Enable master FX` (when Split is on).
+const HEADING_ROW: (f32, f32) = (0.65, 0.75);
+const ESTIMATE_ROW: (f32, f32) = (1.4, 0.55);
 const HEADING_W: f32 = 16.0;
-const TOGGLE_ROWS: [(f32, f32); 2] = [(2.0, 1.5), (3.5, 1.5)];
+const RENDER_ROW_1: (f32, f32) = (2.25, 1.35);
+const RENDER_ROW_2: (f32, f32) = (3.75, 1.25);
+const RENDER_ROW_3: (f32, f32) = (5.15, 1.35);
+const RENDER_BTN_ROW: (f32, f32) = (6.95, 1.05);
 const TOGGLE_W: f32 = 6.0;
-const SPINNER_ROW: (f32, f32) = (2.5, 2.0);
-const SPINNER_W: f32 = 4.5;
-/// The narrowest the menu buttons go beside the toggle columns (a 20 U band leaves them 3.3 U); a narrower band (a
-/// portrait phone) stacks them under the toggles.
-const SPINNER_MIN_W: f32 = 3.25;
-const SPINNER_GAP: f32 = 0.25;
-const COLUMN_GAP: f32 = 0.25;
-const EDGE_INSET: f32 = 0.25;
+const COLUMN_GAP: f32 = 0.45;
+const EDGE_INSET: f32 = 0.75;
 const BACK_GAP: f32 = 0.25;
 
 /// The formats of the format row, in its order.
@@ -385,7 +379,7 @@ impl SaveDialog {
             Align2::CENTER_CENTER,
             self.preset
                 .map_or(self.format.description(), PresetKind::format),
-            small.clone(),
+            m.font_id(FontSize::Pt10),
             text,
         );
         let title = self.preset.map(PresetKind::title).or(self.fixed);
@@ -395,7 +389,7 @@ impl SaveDialog {
             crate::ui::widgets::shrink(&painter, m, l.title, Align2::LEFT_CENTER, title, pt, text);
         }
 
-        painter.rect_filled(l.field, 0.0, bg);
+        painter.rect_filled(l.field, m.u(0.12), bg);
         let visuals = ui.visuals_mut();
         visuals.text_cursor.stroke.color = text;
         visuals.selection.bg_fill = c.accent.to_color32().gamma_multiply(0.5);
@@ -404,7 +398,7 @@ impl SaveDialog {
             .id(id.with("name"))
             .frame(false)
             .margin(egui::Margin::ZERO)
-            .font(m.font_id(FontSize::Pt10))
+            .font(m.font_id(FontSize::Pt12))
             .text_color(text)
             .desired_width(f32::INFINITY)
             .min_size(l.field.size())
@@ -436,7 +430,7 @@ impl SaveDialog {
                 }
             }
             if format == self.format {
-                let line = cell.with_min_y(cell.bottom() - 2.0 * m.t());
+                let line = cell.with_min_y(cell.bottom() - 2.5 * m.t());
                 painter.rect_filled(line, 0.0, text);
             }
             let font = m.font_id(FontSize::Pt10);
@@ -530,6 +524,14 @@ impl SaveDialog {
             m.font_id(FontSize::Pt8),
             text.gamma_multiply(DIM_ALPHA),
         );
+
+        // Subtle vertical centre divider between the left and right option columns.
+        let vdiv_x = m.round_px(l.band.center().x);
+        let vdiv = Rect::from_min_max(
+            pos2(vdiv_x, l.toggles[0].top() + m.u(0.15)),
+            pos2(vdiv_x + 1.0 / m.ppp(), l.toggles[2].bottom() - m.u(0.15)),
+        );
+        painter.rect_filled(vdiv, 0.0, text.gamma_multiply(DIVIDER_ALPHA));
 
         let r = &mut self.render;
         let [normalize, hq, split, master] = l.toggles;
@@ -657,20 +659,20 @@ pub struct DialogLayout {
     pub divider: Rect,
     pub save: Rect,
     pub send: Rect,
-    /// FLP's `Include rendered audio` (MIDI's `Apply note effects`), in the left column level with `Save`; on a narrow
-    /// band, centred on its own row under `Save` and `Send` ([`DialogLayout::band_for`]).
+    /// FLP's `Include rendered audio` (MIDI's `Apply note effects`), centred on its own row under `Save` and
+    /// `Send` ([`DialogLayout::band_for`]).
     pub flp_audio: Rect,
-    /// FLM's `Save project version`, at the right column's left, level with `Save`; where that would reach `Send` or
-    /// the band's edge (a portrait phone), on its own row under `Save` and `Send`, as wide as the pair
+    /// FLM's `Save project version`, on its own row under `Save` and `Send`, as wide as the pair
     /// ([`DialogLayout::band_for`]).
     pub save_version: Rect,
     /// The render page: the `<name>.<ext>` title line and the `Estimated length:` line under it.
     pub heading: Rect,
     pub estimate: Rect,
-    /// `Normalize level`, `High quality` (the left column), `Split mixer tracks`, `Enable master FX` (the right).
+    /// The render page's two columns: `Normalize level` and `Split mixer tracks` (the left), `High quality` and
+    /// `Enable master FX` (the right), on the first and third rows.
     pub toggles: [Rect; 4],
-    /// The range and the remainder menu button, side by side (caption and box in the one rect): between the toggle
-    /// columns, or on a narrow band on their own row under the toggles, `Render` under them.
+    /// The range and the remainder menu button (caption and box in the one rect): `Range` in the left column,
+    /// `Tail` in the right, on the row between the toggle rows; `Render` under them.
     pub spinners: [Rect; 2],
     pub render: Rect,
     /// `Back`, the arrow icon in a square the close X's size, mirroring it at the band's top left.
@@ -678,9 +680,8 @@ pub struct DialogLayout {
 }
 
 impl DialogLayout {
-    /// The band as drawn: grown downward, with its bottom margin, to hold `lowest`, the page's lowest control (on a
-    /// narrow band: `Save project version` or the FLP/MIDI toggle on its own row, or `Render` under stacked menu
-    /// buttons).
+    /// The band as drawn: grown downward, with its bottom margin, to hold `lowest`, the page's lowest control
+    /// (`Save project version` or the FLP/MIDI toggle on its own row under `Save` and `Send`).
     pub fn band_for(&self, lowest: Rect) -> Rect {
         let margin = self.band.bottom() - self.save.bottom();
         self.band
@@ -696,6 +697,7 @@ pub fn layout(screen: Rect, m: &Metrics) -> DialogLayout {
         m.round_px(screen.center().y - band_h / 2.0)
             ..=m.round_px(screen.center().y - band_h / 2.0) + band_h,
     );
+    let band_w_u = band.width() / m.u(1.0);
     let mid = screen.center().x;
     let top = |t: f32| band.top() + m.round_px(m.u(t));
     // A row of `n` items `w` wide with gaps `gap`, centred, at `row`.
@@ -706,69 +708,45 @@ pub fn layout(screen: Rect, m: &Metrics) -> DialogLayout {
             .map(|i| Rect::from_min_size(pos2(left + i as f32 * (w + gap), top(t)), vec2(w, h)))
             .collect()
     };
-    let line = |r: (f32, f32)| row(r, FIELD_W, 0.0, 1)[0];
-    let formats = row(FORMAT_ROW, FORMAT_W, 0.0, FORMATS.len());
-    // The divider: placed between the format tabs and the options, inset from the band's sides.
-    let inset = m.round_px(m.u(EDGE_INSET));
+    let field_w = FIELD_W.min((band_w_u - 4.0).max(5.0));
+    let line = |r: (f32, f32)| row(r, field_w, 0.0, 1)[0];
+    let format_w = FORMAT_W.min(((band_w_u - 2.0 * EDGE_INSET).max(8.0)) / FORMATS.len() as f32);
+    let formats = row(FORMAT_ROW, format_w, 0.0, FORMATS.len());
+    // The divider runs right along the bottom of the format tab row.
     let divider = Rect::from_x_y_ranges(
-        band.left() + inset..=band.right() - inset,
+        formats[0].left()..=formats[FORMATS.len() - 1].right(),
         formats[0].y_range(),
     );
-    let buttons = row(BUTTON_ROW, BUTTON_W, BUTTON_GAP, 2);
-    let inset = m.u(CLOSE_INSET + CLOSE_D / 2.0);
+    // Two balanced white buttons (`Save`, `Send`) across the bottom row.
+    let btn_gap = BUTTON_GAP.min((band_w_u - 2.0 * EDGE_INSET - 2.0 * BUTTON_W).max(0.75));
+    let btn_w = BUTTON_W.min(((band_w_u - 2.0 * EDGE_INSET - btn_gap) / 2.0).max(2.5));
+    let buttons = row(BUTTON_ROW, btn_w, btn_gap, 2);
+    let close_inset = m.u(CLOSE_INSET + CLOSE_D / 2.0);
     let close = Rect::from_center_size(
         pos2(
-            m.round_px(band.right() - inset),
-            m.round_px(band.top() + inset),
+            m.round_px(band.right() - close_inset),
+            m.round_px(band.top() + close_inset),
         ),
         vec2(m.u(CLOSE_D), m.u(CLOSE_D)),
     );
     let field = line(FIELD_ROW);
-    let spinner_w = (band.width() / 2.0 / m.u(1.0)
-        - (EDGE_INSET + TOGGLE_W + COLUMN_GAP + SPINNER_GAP / 2.0))
-        .min(SPINNER_W);
-    let side_by_side = row(SPINNER_ROW, spinner_w, SPINNER_GAP, 2);
-    let (toggle_w, gap) = (m.round_px(m.u(TOGGLE_W)), m.round_px(m.u(COLUMN_GAP)));
-    let toggle = |left: f32, (t, h): (f32, f32)| {
-        Rect::from_min_size(pos2(left, top(t)), vec2(toggle_w, m.round_px(m.u(h))))
+
+    // Two symmetric columns on the Render page separated by a subtle centre vertical divider.
+    let edge_px = m.round_px(m.u(EDGE_INSET));
+    let half_gap_px = m.round_px(m.u(COLUMN_GAP));
+    let mid_px = m.round_px(mid);
+    let left_col_x = band.left() + edge_px;
+    let right_col_x = mid_px + half_gap_px;
+    let col_w = ((mid_px - half_gap_px) - left_col_x).max(m.u(4.0));
+    let col_rect = |x: f32, (t, h): (f32, f32)| {
+        Rect::from_min_size(pos2(x, top(t)), vec2(col_w, m.round_px(m.u(h))))
     };
-    let (left, right) = (
-        side_by_side[0].left() - gap - toggle_w,
-        side_by_side[1].right() + gap,
-    );
-    // A narrow band (a portrait phone): the menu buttons, too narrow for their items between the toggle columns, take
-    // their own row under the toggles, which meet in the middle, and `Render` goes under them; the band grows for it
-    // ([`DialogLayout::band_for`]).
-    let stacked = spinner_w < SPINNER_MIN_W;
-    let drop = match stacked {
-        true => TOGGLE_ROWS[1].0 + TOGGLE_ROWS[1].1 + STRIP_H - SPINNER_ROW.0,
-        false => 0.0,
-    };
-    let spinners = match stacked {
-        true => {
-            let w = (band.width() / m.u(1.0) - 2.0 * EDGE_INSET - SPINNER_GAP) / 2.0;
-            row(
-                (SPINNER_ROW.0 + drop, SPINNER_ROW.1),
-                w.min(SPINNER_W),
-                SPINNER_GAP,
-                2,
-            )
-        }
-        false => side_by_side,
-    };
-    // ponytail: the meeting columns need a 12.75 U band; phones are 13 U and wider at 100 % (U = 1/6 inch).
-    let (toggle_left, toggle_right) = match stacked {
-        true => {
-            let (mid, half) = (m.round_px(mid), m.round_px(gap / 2.0));
-            (mid - half - toggle_w, mid + half)
-        }
-        false => (left, right),
-    };
+
     // `Back` mirrors the close X at the band's top left, as FL Studio Mobile puts it.
     let back = Rect::from_center_size(
         pos2(
-            m.round_px(band.left() + inset),
-            m.round_px(band.top() + inset),
+            m.round_px(band.left() + close_inset),
+            m.round_px(band.top() + close_inset),
         ),
         vec2(m.u(CLOSE_D), m.u(CLOSE_D)),
     );
@@ -783,6 +761,7 @@ pub fn layout(screen: Rect, m: &Metrics) -> DialogLayout {
             top(t)..=top(t) + m.round_px(m.u(h)),
         )
     };
+    let toggle_w = m.round_px(m.u(TOGGLE_W)).min(band.width() - 2.0 * edge_px);
     DialogLayout {
         band,
         close,
@@ -797,46 +776,36 @@ pub fn layout(screen: Rect, m: &Metrics) -> DialogLayout {
         divider,
         save: buttons[0],
         send: buttons[1],
-        flp_audio: {
-            let beside = toggle(left, BUTTON_ROW);
-            // A narrow band: on its own row under `Save` and `Send`, centred, where `Save project version` would go.
-            match beside.right() + gap <= buttons[0].left()
-                && beside.left() >= band.left() + m.round_px(m.u(EDGE_INSET))
-            {
-                true => beside,
-                false => beside.translate(vec2(
-                    m.round_px(mid - toggle_w / 2.0) - beside.left(),
-                    top(BUTTON_ROW.0 + BUTTON_ROW.1 + BUTTON_GAP) - beside.top(),
-                )),
-            }
-        },
+        flp_audio: Rect::from_min_size(
+            pos2(
+                m.round_px(mid - toggle_w / 2.0),
+                top(BUTTON_ROW.0 + BUTTON_ROW.1 + 0.45),
+            ),
+            vec2(toggle_w, m.round_px(m.u(1.25))),
+        ),
         save_version: {
             let (w, h) = (m.round_px(m.u(VERSION_W)), m.round_px(m.u(BUTTON_ROW.1)));
-            let beside = Rect::from_min_size(pos2(right, top(BUTTON_ROW.0)), vec2(w, h));
-            // A narrow band (a portrait phone): on its own row under `Save` and `Send`, as wide as the pair.
-            match beside.left() >= buttons[1].right() + gap
-                && beside.right() <= band.right() - m.round_px(m.u(EDGE_INSET))
-            {
-                true => beside,
-                false => Rect::from_min_size(
-                    pos2(
-                        buttons[0].left(),
-                        top(BUTTON_ROW.0 + BUTTON_ROW.1 + BUTTON_GAP),
-                    ),
-                    vec2(buttons[1].right() - buttons[0].left(), h),
-                ),
-            }
+            Rect::from_min_size(
+                pos2(buttons[0].left(), top(BUTTON_ROW.0 + BUTTON_ROW.1 + 0.5)),
+                vec2((buttons[1].right() - buttons[0].left()).max(w), h),
+            )
         },
         heading: heading(HEADING_ROW),
         estimate: heading(ESTIMATE_ROW),
+        // [0] Normalize level (left row 1), [1] High quality (right row 1),
+        // [2] Split mixer tracks (left row 3), [3] Enable master FX (right row 3).
         toggles: [
-            toggle(toggle_left, TOGGLE_ROWS[0]),
-            toggle(toggle_left, TOGGLE_ROWS[1]),
-            toggle(toggle_right, TOGGLE_ROWS[0]),
-            toggle(toggle_right, TOGGLE_ROWS[1]),
+            col_rect(left_col_x, RENDER_ROW_1),
+            col_rect(right_col_x, RENDER_ROW_1),
+            col_rect(left_col_x, RENDER_ROW_3),
+            col_rect(right_col_x, RENDER_ROW_3),
         ],
-        spinners: [spinners[0], spinners[1]],
-        render: row((BUTTON_ROW.0 + drop, BUTTON_ROW.1), BUTTON_W, 0.0, 1)[0],
+        // [0] Range: (left row 2), [1] Tail: (right row 2).
+        spinners: [
+            col_rect(left_col_x, RENDER_ROW_2),
+            col_rect(right_col_x, RENDER_ROW_2),
+        ],
+        render: row(RENDER_BTN_ROW, btn_w, 0.0, 1)[0],
         back,
     }
 }
@@ -964,9 +933,17 @@ mod tests {
     fn the_band_is_a_20_u_floating_panel_across_the_middle_and_holds_everything() {
         let l = layout(SCREEN, &metrics());
         assert_eq!(l.band.x_range(), egui::Rangef::new(265.0, 905.0));
-        assert_eq!(l.band.center().y, SCREEN.center().y);
+        // The 7.4 U band is an odd number of pixels tall at this U, so its centre can sit half a pixel off.
+        assert!((l.band.center().y - SCREEN.center().y).abs() <= 0.5);
         for (what, r) in rects(&l) {
-            assert!(l.band.contains_rect(r), "{what} {r:?} is outside the band");
+            // `Render` sits on its own row under the band's rows: the band grows for it as it is drawn
+            // ([`DialogLayout::band_for`]).
+            let band = if what == "render" {
+                l.band_for(r)
+            } else {
+                l.band
+            };
+            assert!(band.contains_rect(r), "{what} {r:?} is outside the band");
         }
         // Centred: the field, the format row and the button pair.
         let mid = SCREEN.center().x;
@@ -997,7 +974,14 @@ mod tests {
             let l = layout(screen, &m);
             let mid = screen.center().x;
             for (what, r) in rects(&l) {
-                assert!(l.band.contains_rect(r), "{what} {r:?} is outside the band");
+                // `Render` sits on its own row under the band's rows: the band grows for it as it is drawn
+                // ([`DialogLayout::band_for`]).
+                let band = if what == "render" {
+                    l.band_for(r)
+                } else {
+                    l.band
+                };
+                assert!(band.contains_rect(r), "{what} {r:?} is outside the band");
             }
             // Title over the estimate, both centred, above everything else.
             assert_eq!(l.heading.center().x, mid);
@@ -1009,20 +993,26 @@ mod tests {
                     "{r:?} is above the estimate"
                 );
             }
-            // The menu buttons side by side in the middle; `Render` centred below them.
+            // The menu buttons in their columns, the pair centred as a whole; `Render` centred below them.
             let [range, remainder] = l.spinners;
             assert_eq!((range.left() + remainder.right()) / 2.0, mid);
             assert!(range.right() < remainder.left());
             assert_eq!(range.size(), remainder.size());
-            assert_eq!(l.render.center().x, mid);
+            // The 4.6 U `Render` button is an odd number of pixels wide at this U, so its centre can
+            // sit half a pixel off.
+            assert!((l.render.center().x - mid).abs() <= 0.5);
             assert!(range.bottom() < l.render.top());
-            // Normalize over High quality on the left, Split over Enable master FX on the right.
+            // Two columns: Normalize over Split mixer tracks on the left, High quality over Enable master
+            // FX on the right, the menu buttons in their columns on the row between them.
             let [normalize, hq, split, master] = l.toggles;
-            assert!(normalize.right() < range.left() && hq.right() < range.left());
-            assert!(split.left() > remainder.right() && master.left() > remainder.right());
-            assert_eq!((normalize.left(), split.left()), (hq.left(), master.left()));
-            assert!(normalize.bottom() <= hq.top() && split.bottom() <= master.top());
-            assert_eq!((normalize.top(), hq.top()), (split.top(), master.top()));
+            assert_eq!(normalize.left(), split.left());
+            assert_eq!(hq.left(), master.left());
+            assert!(normalize.right() < mid && split.right() < mid);
+            assert!(hq.left() > mid && master.left() > mid);
+            assert_eq!(normalize.top(), hq.top());
+            assert_eq!(split.top(), master.top());
+            assert!(normalize.bottom() <= range.top() && hq.bottom() <= remainder.top());
+            assert!(range.bottom() <= split.top() && remainder.bottom() <= master.top());
             // Back: an equal circle at the band's top left, level with the close X, the heading clear of both.
             assert_eq!(l.back.size(), l.close.size());
             assert_eq!(l.back.center().y, l.close.center().y);
@@ -1156,17 +1146,19 @@ mod tests {
         }
     }
 
-    /// The render page's toggles, menu buttons (with the strip of room the layout keeps above them) and `Render`
-    /// never overlap, and each button is wide enough for its items: on a portrait phone (15 U wide) the buttons
-    /// take their own row under the toggles.
+    /// The render page's toggles, menu buttons and `Render` never overlap, and each button is wide enough
+    /// for its items: on a portrait phone (15 U wide) the buttons keep their own columns between the
+    /// toggle rows.
     #[test]
     fn the_render_page_controls_never_overlap() {
+        // The narrowest a menu button may go before its widest item (`Trim initial silence`) would shrink past
+        // legibility; the two-column layout's columns stay well above it on every screen below.
+        const MIN_MENU_W: f32 = 3.25;
         let screen = |w: f32, h: f32| Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(w * U, h * U));
         for screen in [screen(15.0, 33.0), screen(33.0, 15.0), SCREEN] {
             let l = layout(screen, &metrics());
-            let strip = |r: Rect| r.with_min_y(r.top() - STRIP_H * U);
             let mut all = l.toggles.to_vec();
-            all.extend(l.spinners.map(strip));
+            all.extend(l.spinners);
             all.push(l.render);
             for (i, a) in all.iter().enumerate() {
                 let band = l.band_for(l.render);
@@ -1183,19 +1175,19 @@ mod tests {
             }
             for r in l.spinners {
                 assert!(
-                    r.width() >= SPINNER_MIN_W * U,
+                    r.width() >= MIN_MENU_W * U,
                     "{r:?} is too narrow on {screen:?}"
                 );
             }
         }
     }
 
-    /// Which format tabs `shapes` underline: a `text` line 2t thick along the cell's bottom.
+    /// Which format tabs `shapes` underline: a `text` line 2.5t thick along the cell's bottom.
     fn underlined(shapes: &[Shape], l: &DialogLayout) -> Vec<bool> {
         let (m, text) = (metrics(), theme_by_id(0).colors.text.to_color32());
         (l.formats.iter())
             .map(|cell| {
-                let line = cell.with_min_y(cell.bottom() - 2.0 * m.t());
+                let line = cell.with_min_y(cell.bottom() - 2.5 * m.t());
                 (shapes.iter())
                     .any(|s| matches!(s, Shape::Rect(r) if r.rect == line && r.fill == text))
             })
@@ -1261,8 +1253,10 @@ mod tests {
         ] {
             assert!(!drawn.iter().any(|t| t == gone), "{gone} is drawn");
         }
-        // The format row's places do nothing here.
-        assert_eq!(rig.click(l.save.center()), None);
+        // The format page's places do nothing here: the name field's and a format tab's (the `Save`
+        // button's own place falls on the render page's `Split mixer tracks` toggle in this layout, so
+        // it cannot stand for a dead place).
+        assert_eq!(rig.click(l.field.center()), None);
         assert_eq!(rig.click(l.formats[0].center()), None);
         assert_eq!((rig.dialog.format, rig.dialog.page), (Wav, Page::Render));
         assert_eq!(rig.click(l.back.center()), None);
@@ -1593,7 +1587,12 @@ mod tests {
         };
         assert_eq!(rect_fill(l.save), Some(text));
         assert_eq!(rect_fill(l.send), Some(text));
-        assert_eq!(rect_fill(l.band), Some(colors.menu_fill.to_color32()));
+        // A fresh song dialog shows `Save project version` under the buttons, so the band as drawn is
+        // the one grown for it.
+        assert_eq!(
+            rect_fill(l.band_for(l.save_version)),
+            Some(colors.menu_fill.to_color32())
+        );
         assert_eq!(rect_fill(l.field), Some(colors.background.to_color32()));
     }
 
@@ -1603,30 +1602,40 @@ mod tests {
     fn the_dialog_base_dims_the_screen_then_fills_the_band_with_module_fill() {
         let l = layout(SCREEN, &metrics());
         let colors = theme_by_id(0).colors;
-        let base = |rig: &mut Rig| {
+        let base = |rig: &mut Rig, band: Rect| {
             let (_, shapes) = rig.run(vec![]);
             crate::ui::dialog::assert_base(
                 &crate::ui::dialog::painted_rects(&shapes),
                 &colors,
                 SCREEN,
-                l.band,
+                band,
             );
         };
-        base(&mut Rig::new());
+        // Each form's band as drawn: grown for the lowest control its page shows.
+        base(&mut Rig::new(), l.band_for(l.save_version));
         let mut render = Rig::new();
         render.dialog.page = Page::Render;
-        base(&mut render);
-        base(&mut Rig::with(SaveDialog {
-            preset: Some(PresetKind::Rack),
-            ..SaveDialog::new("Rack")
-        }));
-        base(&mut Rig::with(SaveDialog::save_as_midi("Song")));
+        base(&mut render, l.band_for(l.render));
+        base(
+            &mut Rig::with(SaveDialog {
+                preset: Some(PresetKind::Rack),
+                ..SaveDialog::new("Rack")
+            }),
+            l.band,
+        );
+        base(
+            &mut Rig::with(SaveDialog::save_as_midi("Song")),
+            l.band_for(l.flp_audio),
+        );
         // In the very first frame.
-        base(&mut Rig {
-            ctx: egui::Context::default(),
-            dialog: SaveDialog::new("New Song"),
-            time: 0.0,
-            screen: SCREEN,
-        });
+        base(
+            &mut Rig {
+                ctx: egui::Context::default(),
+                dialog: SaveDialog::new("New Song"),
+                time: 0.0,
+                screen: SCREEN,
+            },
+            l.band_for(l.save_version),
+        );
     }
 }

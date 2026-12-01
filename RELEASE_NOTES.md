@@ -34,3 +34,4 @@ Honeydew 0.5.6 fixes Citrus volume envelopes silencing operators, adds built-in 
 - Save dialog. The Save dialog now matches FL Studio Mobile's layout: its format descriptions, the render page picks its range and tail with `Range:` and `Tail:` dropdown buttons opening FL Studio Mobile's white popup, and its back arrow sits at the top left.
 - Export. The render progress screen now shows the rendered audio's waveform and a percentage while it works, like FL Studio Mobile's encoding screen.
 - Export. A render can now be cancelled from its progress screen, and nothing of it is kept — a split export's stems go with their folder.
+- Playback. A channel that is muted, or out of the mix under another channel's solo, no longer runs its instruments and effects while it is out — they stand still and resume when it is back — so a silenced channel costs no CPU during playback.

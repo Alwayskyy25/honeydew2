@@ -150,13 +150,13 @@ winit = { path = "vendor/winit" }
 [profile.release]
 opt-level = 3
 strip = "debuginfo"
-
-# The web build's release profile (index.html `data-cargo-profile-release`): fat LTO and one codegen unit on top, which
-# only the wasm pays for in build time.
-[profile.web]
-inherits = "release"
 lto = "fat"
 codegen-units = 1
+
+# The web build's release profile (index.html `data-cargo-profile-release`): inherits the release profile, its fat
+# LTO and one codegen unit included.
+[profile.web]
+inherits = "release"
 
 # Hostile samples must not panic in dev builds either (E6). symphonia's FLAC decoder subtracts a file's wasted-bits
 # count unchecked (bundle-flac decoder.rs:339) and then debug-asserts a bit width (core io/bit.rs); release wraps and
