@@ -2162,6 +2162,7 @@ mod tests {
             seek: None,
             midi_devices: &[],
             midi_rescan: false,
+            export_abort: false,
         };
         assert_eq!(
             load_module(&mut app, 1, id, Some((&path, &bytes)), None),
@@ -2605,6 +2606,7 @@ mod tests {
             seek: None,
             midi_devices: &[],
             midi_rescan: false,
+            export_abort: false,
         };
         f(&mut app)
     }

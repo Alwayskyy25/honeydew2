@@ -27,7 +27,7 @@ fn load(rig: &mut Rig, song: Song) {
 
 fn busy(rig: &Rig) -> Option<String> {
     rig.overlays().into_iter().find_map(|o| match o {
-        Overlay::Busy { title } => Some(title),
+        Overlay::Busy { title, .. } => Some(title),
         _ => None,
     })
 }

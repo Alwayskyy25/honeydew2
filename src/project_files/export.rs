@@ -32,7 +32,11 @@
 //!   out of each stem ([`RenderSpec::master_effects`]); the mix always plays it. The overwrite question covers the
 //!   folder. The web downloads one `<name> - Multitrack <ext>.zip` of the stems instead.
 //!
-//! the loading titles name the file with its extension (`Rendering "Song.wav"`). `Cancel` on the overwrite
+//! the loading titles name the file with its extension (`Rendering "Song.wav"`). The busy screen is the export's
+//! progress screen: the stage's title, the job's percentage ([`Job::progress`]) and the waveform strip of the
+//! peaks pass 1 measured ([`Job::peaks`]); its X (or Escape) cancels the export — the app drops the job and
+//! [`ProjectFiles::export_cancelled`] removes a split export's stems with their folder, so nothing
+//! half-finished stays. `Cancel` on the overwrite
 //! question returns to the dialog, as the preset dialog's does. A user file the song names that cannot be read is
 //! left out of the archive (the song reports it missing anyway). An archive larger than [`MAX_FILE_BYTES`] fails, as a
 //! song save does: it could never be opened again. Stems: `Keep both` numbers the folder (`… - Multitrack wav (1)`);
@@ -384,6 +388,17 @@ impl ProjectFiles {
         self.open_tracks.take()
     }
 
+    /// The export under way was cancelled from its progress screen: the app drops the job, and the stems a split
+    /// export already wrote go with their folder, so nothing half-finished stays. A single file is encoded whole
+    /// in memory and written only when done, so there is nothing of it to remove; writes are synchronous, so no
+    /// stem lands after its folder goes, and a late write event finds nothing waiting ([`Self::export_done`]).
+    pub fn export_cancelled(&mut self, export: &Export) {
+        self.stem_writes = StemWrites::default();
+        if export.split == Split::Folder {
+            let _ = std::fs::remove_dir_all(&export.path);
+        }
+    }
+
     /// A render failed: `The song has no sound` with no audible frame, else `An error occurred while rendering`.
     pub fn render_failed(&mut self, error: &RenderError) {
         let line = match error {
@@ -661,6 +676,36 @@ impl Job {
 
     pub fn export(&self) -> &Export {
         &self.export
+    }
+
+    /// How far the job has got, 0..=1, for the progress screen: pass 1 is the first half of a file, pass 2 the
+    /// second; a split export counts its stems too.
+    pub fn progress(&self) -> f32 {
+        let file = match &self.stage {
+            Stage::Rendering(render) => 0.5 * render.progress(),
+            Stage::Processing(_) => 0.5,
+            Stage::Encoding { stream, .. } => 0.5 + 0.5 * stream.progress(),
+            Stage::Done => 1.0,
+        };
+        let Some(split) = &self.split else {
+            return file;
+        };
+        // Between stems the stage is `Done` and `at` already counts the stem that just finished.
+        let done = match self.stage {
+            Stage::Done => split.at as f32,
+            _ => split.at as f32 + file,
+        };
+        (done / split.stems.len().max(1) as f32).clamp(0.0, 1.0)
+    }
+
+    /// The peaks of the file under way, for the progress screen's waveform strip: pass 1's, still growing while
+    /// it runs, then those of the frames pass 2 hands out. `None` between stems, when there is no file under way.
+    pub fn peaks(&self) -> Option<&[f32]> {
+        match &self.stage {
+            Stage::Rendering(render) | Stage::Processing(render) => Some(render.peaks()),
+            Stage::Encoding { stream, .. } => Some(stream.peaks()),
+            Stage::Done => None,
+        }
     }
 
     /// The busy screen's title for the stage the next [`Self::step`] runs: `Rendering "<file>"`, `Processing

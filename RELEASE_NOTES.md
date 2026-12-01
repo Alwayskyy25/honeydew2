@@ -31,3 +31,7 @@ Honeydew 0.5.6 fixes Citrus volume envelopes silencing operators, adds built-in 
 - DW Sampler. Playback now interpolates cubically, like the SoundFont Player's high quality, so a sample pitched down keeps its character instead of rippling.
 - Equalizer. The Graphic EQ, the parametric Equalizer and the Waveshaper's EQ now apply the gain their bands are set to — every band used to sound twice as strong in dB — and the parametric Equalizer's bands now sit at the frequency their knobs show, instead of an octave below it.
 - Playlist. An audio clip's waveform now stretches live while its stretch handle is dragged, like FL Studio Mobile, instead of only when the handle is released; and stretching a trimmed clip keeps the part it was trimmed to, instead of bringing the trimmed-off audio back.
+- Playlist. The rows' scrollbar is now half as thick and translucent, like the app's other scrollbars, instead of a solid bright bar that read as a stray line.
+- Save dialog. The Save dialog now matches FL Studio Mobile's layout: its format descriptions are FL Studio Mobile's, the render page picks its range and tail with `Range:` and `Tail:` dropdown buttons, and its back arrow sits at the top left.
+- Export. The render progress screen now shows the rendered audio's waveform and a percentage while it works, like FL Studio Mobile's encoding screen.
+- Export. A render can now be cancelled from its progress screen, and nothing of it is kept — a split export's stems go with their folder.

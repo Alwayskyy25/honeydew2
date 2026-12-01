@@ -76,7 +76,7 @@ impl Rig {
             }
             self.frame(vec![]);
             for o in &self.app.nav.overlays {
-                if let Overlay::Busy { title } = o
+                if let Overlay::Busy { title, .. } = o
                     && titles.last() != Some(title)
                 {
                     titles.push(title.clone());
@@ -183,6 +183,62 @@ fn the_busy_screen_shows_the_title_and_takes_the_clicks() {
     rig.click(LOGO);
     assert!(matches!(rig.overlays()[..], [Overlay::Busy { .. }]));
     rig.finish_export();
+}
+
+#[test]
+fn cancelling_a_render_drops_it_and_writes_nothing() {
+    let (mut rig, mem) = Rig::exporting();
+    rig.no_device = true;
+    rig.render_page(WAV);
+    rig.click(dialog().render.center());
+    rig.frame(vec![]);
+    assert!(rig.app.export.is_some());
+    // The progress screen shows the stage and its percentage (the strip rides with them).
+    assert!(rig.shows("Rendering \"New Song.wav\""));
+    let percent = (rig.out.shapes.iter())
+        .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().ends_with('%')));
+    assert!(percent, "a percentage is shown");
+    // The screen's X, as the app hands it over after the frame.
+    rig.app.export_abort = true;
+    rig.frame(vec![]);
+    assert!(rig.app.export.is_none(), "the job is dropped");
+    assert_eq!(rig.overlays(), [], "the progress screen is gone");
+    // Nothing was written, and nothing lands late: no file, no message.
+    rig.frame(vec![]);
+    rig.frame(vec![]);
+    assert!(mem.0.borrow().files.is_empty());
+    assert!(!rig.shows("Render complete"));
+}
+
+#[test]
+fn cancelling_a_split_render_leaves_no_stems_and_no_message() {
+    let (mut rig, mem) = Rig::exporting();
+    rig.app.slots.export.page.remainder = Remainder::Cut;
+    // A second synth playing the same note, as in the split render test.
+    let song = &mut rig.app.song;
+    song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+    let at = song.channels.len() - 1;
+    let clip = song.channels[1].lanes[0].clips[0].clone();
+    song.channels[at].lanes[0].clips.push(clip);
+    rig.app.song_edited(SongEdit::Replaced, 0);
+    rig.app.files.saved();
+    rig.render_page(WAV);
+    rig.click(dialog().toggles[2].center());
+    rig.click(dialog().render.center());
+    rig.frame(vec![]);
+    assert!(rig.app.export.is_some());
+    rig.app.export_abort = true;
+    rig.frame(vec![]);
+    assert!(rig.app.export.is_none(), "the job is dropped");
+    assert_eq!(rig.overlays(), [], "the progress screen is gone");
+    rig.frame(vec![]);
+    rig.frame(vec![]);
+    assert!(
+        mem.0.borrow().files.is_empty(),
+        "no stem was written: {:?}",
+        mem.0.borrow().files.keys().collect::<Vec<_>>()
+    );
+    assert!(!rig.shows("Render complete"));
 }
 
 #[test]

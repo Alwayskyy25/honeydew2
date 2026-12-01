@@ -140,6 +140,7 @@ fn the_data_waits_while_a_loading_screen_is_up() {
     let mut rig = Rig::with_synth();
     rig.app.navigate(Nav::Open(Overlay::Busy {
         title: "Rendering".to_owned(),
+        progress: None,
     }));
     rig.app.main_screen.playing = true;
     rig.frame(vec![]);

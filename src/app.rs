@@ -265,6 +265,9 @@ pub struct HoneydewApp {
     audio_edit: Option<audio_edit::Pending>,
     /// The audio export rendering behind the busy screen (`app/export.rs`).
     export: Option<crate::project_files::export::Job>,
+    /// The export progress screen's X (or Escape) was pressed: the export under way is cancelled at its next
+    /// slice ([`AppCtx::export_abort`], handed over each frame like `midi_rescan`).
+    export_abort: bool,
     /// `Restore demo songs` behind its loading screen (`app/demo_restore.rs`).
     demo_restore: Option<demo_restore::DemoRestore>,
     /// A song picked to open, held one frame behind its `Loading...` screen before it replaces the
@@ -370,6 +373,7 @@ impl Default for HoneydewApp {
             sent_at: (0, 0.0),
             audio_edit: None,
             export: None,
+            export_abort: false,
             demo_restore: None,
             opening: None,
             burn: None,
@@ -1105,6 +1109,7 @@ impl HoneydewApp {
             self.opening = Some(song);
             self.navigate(Nav::Open(Overlay::Busy {
                 title: LOADING_SONG.into(),
+                progress: None,
             }));
             ctx.request_repaint();
         }
@@ -2315,6 +2320,8 @@ impl HoneydewApp {
         let mut row_clip = None;
         // SETTINGS' `Input device:` dropdown opened this frame.
         let mut midi_rescan = false;
+        // The export progress screen's X (or Escape) was pressed this frame.
+        let mut export_abort = false;
         let wheels = self.wheel_values();
         // The chord keyboard's set, transposed to the key, for the frame.
         let chord_set = views::keyboard_settings::chord_set(&self.song);
@@ -2400,6 +2407,7 @@ impl HoneydewApp {
                     seek: None,
                     midi_devices: self.midi.link.ports(),
                     midi_rescan: false,
+                    export_abort: false,
                 };
                 // The view, then the transport and keyboard over it, then the overlays bottom to top: what is
                 // drawn later takes the input first.
@@ -2568,6 +2576,7 @@ impl HoneydewApp {
                 actions.playhead = app.playhead;
                 actions.seek = app.seek.or(actions.seek);
                 midi_rescan = app.midi_rescan;
+                export_abort = app.export_abort;
                 (actions, navs, overlay_navs, app.edit)
             })
             .inner;
@@ -2576,6 +2585,7 @@ impl HoneydewApp {
         if midi_rescan {
             self.midi_rescan();
         }
+        self.export_abort = export_abort;
         // The transport bar's `CPU` / `RAM` labels' tap: the menu is opening on PROJECT; its Performance block scrolls
         // into view as it draws.
         if std::mem::take(&mut self.main_screen.performance_tap) {

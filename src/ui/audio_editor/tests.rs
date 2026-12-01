@@ -970,6 +970,7 @@ impl AppRig {
                 seek: None,
                 midi_devices: &[],
                 midi_rescan: false,
+                export_abort: false,
             };
             assert_eq!(views::audio_editor::show(state, ui, &mut app, 1), None);
             edit = app.edit;

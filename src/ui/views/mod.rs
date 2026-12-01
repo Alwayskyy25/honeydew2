@@ -85,6 +85,14 @@ pub enum View {
 /// The main menu's tabs, in strip order: the menu's own.
 pub use crate::ui::main_menu::Tab as MenuTab;
 
+/// An export progress screen's payload: how far the job has got, and its waveform strip's columns as peak
+/// heights (0..=255). Quantised, so [`Overlay`] stays `Eq`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BusyProgress {
+    pub percent: u8,
+    pub peaks: Vec<u8>,
+}
+
 /// A panel, dialog or menu over the view. Several can be open; the topmost takes input first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Overlay {
@@ -141,9 +149,13 @@ pub enum Overlay {
     },
     /// The audio editor's `New sample name` dialog (its save's `Save new`), with its `File Name` field.
     SampleName { name: String },
-    /// The loading screen of an export under way, with its title ([`busy`]). The app keeps the title current and
-    /// closes it.
-    Busy { title: String },
+    /// A loading screen, with its title ([`busy`]). The app keeps the title current and closes it. An export's
+    /// screen carries its `progress` and is the cancellable one ([`busy_progress`]): its X (or Escape) sets
+    /// [`AppCtx::export_abort`], and the app drops the job.
+    Busy {
+        title: String,
+        progress: Option<BusyProgress>,
+    },
     /// The sample picker for the module with instance id `module` on `channel`: the file its `CSTM` `PATH` names (a 3x
     /// Osc's custom waveform).
     ModuleSamplePicker { channel: usize, module: i32 },
@@ -447,6 +459,9 @@ pub struct AppCtx<'a> {
     /// The `Input device:` dropdown opened this frame: the app lists the ports again once (`MidiLink::rescan`). The
     /// tap is a user gesture, which the web needs to open MIDI for the first time.
     pub midi_rescan: bool,
+    /// The export progress screen's X (or Escape on it) was pressed this frame: the app cancels the export under
+    /// way, dropping its job and its half-written output. The app applies it after the frame.
+    pub export_abort: bool,
 }
 
 impl AppCtx<'_> {
@@ -799,8 +814,19 @@ impl Slots {
             Overlay::SampleName { name } => {
                 top.then(|| save_dialog::show_sample(ui, app, name, &mut self.audio_editor))?
             }
-            Overlay::Busy { title } => {
-                busy(ui.ctx(), &app.cx, title);
+            Overlay::Busy { title, progress } => {
+                let aborted = match progress {
+                    Some(progress) => busy_progress(ui.ctx(), &app.cx, title, progress),
+                    None => {
+                        busy(ui.ctx(), &app.cx, title);
+                        false
+                    }
+                };
+                // Only the top screen cancels: a message over the export leaves it running. Escape reaches the
+                // export through the handed close, which nothing above it took.
+                if top && (aborted || (progress.is_some() && crate::ui::close_pressed(ui.ctx()))) {
+                    app.export_abort = true;
+                }
                 None
             }
             Overlay::ModuleSamplePicker { channel, module } => {
@@ -852,19 +878,37 @@ impl Slots {
     }
 }
 
-/// A loading screen: `title` centred on the background over the whole screen, which takes every click. The export's
-/// `Overlay::Busy` and the audio editor's `Processing...` show it.
+/// A loading screen: `title` centred on the background over the whole screen, which takes every click. The
+/// loading `Overlay::Busy` screens and the audio editor's `Processing...` show it.
 pub fn busy(ctx: &egui::Context, cx: &UiCtx, title: &str) {
-    busy_screen(ctx, cx, title, false);
+    busy_screen(ctx, cx, title, false, None);
 }
 
 /// [`busy`] with an abort button, the close X in a 1.5 U cell 0.25 U in from the top-right corner: `text` on a
 /// `background` disc that only shows under the mouse. Returns whether it was clicked.
 pub fn busy_abort(ctx: &egui::Context, cx: &UiCtx, title: &str) -> bool {
-    busy_screen(ctx, cx, title, true)
+    busy_screen(ctx, cx, title, true, None)
 }
 
-fn busy_screen(ctx: &egui::Context, cx: &UiCtx, title: &str, abort: bool) -> bool {
+/// The export's progress screen, FL Studio Mobile's encoding screen: the waveform strip of the job's peaks,
+/// the stage's `title` under it, its percentage under that, and the abort X under them, the group centred on
+/// the screen. Returns whether the X was clicked.
+pub fn busy_progress(
+    ctx: &egui::Context,
+    cx: &UiCtx,
+    title: &str,
+    progress: &BusyProgress,
+) -> bool {
+    busy_screen(ctx, cx, title, true, Some(progress))
+}
+
+fn busy_screen(
+    ctx: &egui::Context,
+    cx: &UiCtx,
+    title: &str,
+    abort: bool,
+    progress: Option<&BusyProgress>,
+) -> bool {
     let screen = ctx.content_rect();
     let mut aborted = false;
     let c = &cx.theme.colors;
@@ -882,25 +926,73 @@ fn busy_screen(ctx: &egui::Context, cx: &UiCtx, title: &str, abort: bool) -> boo
             painter.rect_filled(screen.expand(1.0), 0.0, c.background.to_color32());
             let font = cx.m.font_id(crate::metrics::FontSize::Pt12);
             let ink = c.text.to_color32();
-            // Each line centred (an export's stem shows two), the block centred on the screen.
-            let mut job = egui::text::LayoutJob::simple(title.to_owned(), font, ink, f32::INFINITY);
-            job.halign = egui::Align::Center;
-            let galley = painter.layout_job(job);
-            let at = screen.center() - egui::vec2(0.0, galley.size().y / 2.0);
-            painter.galley(at, galley, ink);
-            if abort {
-                let (m, inset) = (cx.m, cx.m.u(0.25));
-                let cell = egui::Rect::from_min_size(
-                    egui::pos2(screen.right() - inset - m.u(1.5), screen.top() + inset),
-                    egui::Vec2::splat(m.u(1.5)),
-                );
+            // Each line centred (an export's stem shows two).
+            let centred = |text: String| {
+                let mut job = egui::text::LayoutJob::simple(text, font.clone(), ink, f32::INFINITY);
+                job.halign = egui::Align::Center;
+                painter.layout_job(job)
+            };
+            let galley = centred(title.to_owned());
+            let abort_x = |ui: &mut egui::Ui, cell: egui::Rect| {
                 let id = egui::Id::new("busy abort");
                 let bg = c.background.to_color32();
-                let x =
-                    crate::ui::buttons::filled_circle_button(ui, id, cell.center(), m.u(1.2), bg);
+                let x = crate::ui::buttons::filled_circle_button(
+                    ui,
+                    id,
+                    cell.center(),
+                    cx.m.u(1.2),
+                    bg,
+                );
                 let close = crate::icons::IconId::Close;
-                crate::icons::draw_icon(&painter, cell, close, ink, 0.7, m);
-                aborted = x.clicked();
+                crate::icons::draw_icon(&painter, cell, close, ink, 0.7, cx.m);
+                x.clicked()
+            };
+            if let Some(progress) = progress {
+                // The group: strip, title, percentage, X, each centred, the group centred on the screen.
+                let m = cx.m;
+                let percent = centred(format!("{}%", progress.percent));
+                let (gap, cell) = (m.u(0.5), m.u(1.5));
+                let strip = egui::Vec2::new((screen.width() - m.u(2.0)).min(m.u(18.0)), m.u(2.0));
+                let total = strip.y + galley.size().y + percent.size().y + cell + 3.0 * gap;
+                let mut y = screen.center().y - total / 2.0;
+                let strip = egui::Rect::from_min_size(
+                    egui::pos2(screen.center().x - strip.x / 2.0, y),
+                    strip,
+                );
+                let n = progress.peaks.len().max(1);
+                let col_w = strip.width() / n as f32;
+                for (i, &peak) in progress.peaks.iter().enumerate() {
+                    let h = (f32::from(peak) / 255.0 * strip.height()).max(m.t());
+                    let col = egui::Rect::from_min_size(
+                        egui::pos2(strip.left() + i as f32 * col_w, strip.center().y - h / 2.0),
+                        egui::vec2(col_w.max(1.0), h),
+                    );
+                    painter.rect_filled(col, 0.0, ink);
+                }
+                y += strip.height() + gap;
+                let title_h = galley.size().y;
+                painter.galley(egui::pos2(screen.center().x, y), galley, ink);
+                y += title_h + gap;
+                let percent_h = percent.size().y;
+                painter.galley(egui::pos2(screen.center().x, y), percent, ink);
+                y += percent_h + gap;
+                let cell = egui::Rect::from_min_size(
+                    egui::pos2(screen.center().x - cell / 2.0, y),
+                    egui::Vec2::splat(cell),
+                );
+                aborted = abort_x(ui, cell);
+            } else {
+                // The title block centred on the screen.
+                let at = screen.center() - egui::vec2(0.0, galley.size().y / 2.0);
+                painter.galley(at, galley, ink);
+                if abort {
+                    let (m, inset) = (cx.m, cx.m.u(0.25));
+                    let cell = egui::Rect::from_min_size(
+                        egui::pos2(screen.right() - inset - m.u(1.5), screen.top() + inset),
+                        egui::Vec2::splat(m.u(1.5)),
+                    );
+                    aborted = abort_x(ui, cell);
+                }
             }
         });
     aborted
@@ -1301,6 +1393,7 @@ mod tests {
             seek: None,
             midi_devices: &[],
             midi_rescan: false,
+            export_abort: false,
         };
         app.rack_state_edited();
         assert!(!app.files.modified());

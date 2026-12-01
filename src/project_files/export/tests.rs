@@ -281,6 +281,61 @@ fn the_busy_titles_go_rendering_processing_then_encoding() {
 }
 
 #[test]
+fn a_job_reports_its_progress_and_the_renders_peaks() {
+    let song = note_song();
+    let mut job = job(&song, Wav, cut(false));
+    assert_eq!(job.progress(), 0.0);
+    // Pass 1 measures the whole render's columns as it goes: all there from the start, all silent so far.
+    let peaks = job.peaks().expect("pass 1's peaks");
+    assert_eq!(peaks.len(), 200);
+    assert!(peaks.iter().all(|&p| p == 0.0), "nothing rendered yet");
+    // One block a step, as the app's slices run it: the progress never goes back.
+    let mut last = 0.0;
+    while !job.title().starts_with("Encoding") {
+        assert!(job.step(&mut || true).is_none());
+        let now = job.progress();
+        assert!(now >= last, "the progress went back: {last} -> {now}");
+        last = now;
+    }
+    assert!(
+        last > 0.0 && last <= 0.5,
+        "pass 1 is the first half: {last}"
+    );
+    // The stream's strip covers the frames it hands out, and the note sounds in it.
+    let peaks = job.peaks().expect("the stream's peaks");
+    assert!(!peaks.is_empty() && peaks.len() <= 200, "{peaks:?}");
+    assert!(peaks.iter().any(|&p| p > 0.01), "the note is in the strip");
+    loop {
+        match job.step(&mut || true) {
+            None => {}
+            Some(Done::File(_)) => break,
+            Some(done) => panic!("{done:?}"),
+        }
+    }
+    assert_eq!(job.progress(), 1.0);
+    assert!(job.peaks().is_none(), "no file under way once done");
+}
+
+#[test]
+fn a_split_jobs_progress_counts_its_stems() {
+    let song = stems_song(&[("One", true), ("Two", true)]);
+    let mut job = stems_job(&song, split(false));
+    assert_eq!(job.progress(), 0.0);
+    // Run to the first stem: half the job, and between stems there is no file under way.
+    loop {
+        match job.step(&mut || true) {
+            None => {}
+            Some(Done::Stem(..)) => break,
+            Some(done) => panic!("{done:?}"),
+        }
+    }
+    assert_eq!(job.progress(), 0.5);
+    assert!(job.peaks().is_none(), "between stems");
+    let (_, _, done) = run(job);
+    assert!(matches!(done, Done::Stems), "{done:?}");
+}
+
+#[test]
 fn a_slice_runs_whole_blocks_until_it_is_spent_and_ends_with_its_stage() {
     // The 2-beat clip's song is one bar: 4 beats at 120 BPM and 8 kHz, 16 000 frames, so 16 blocks of 1024.
     let mut slices = 0;

@@ -83,6 +83,7 @@ fn tab(index: usize) -> egui::Id {
 fn busy(rig: &Rig) -> bool {
     let screen = Overlay::Busy {
         title: RESTORING_DEMO_SONGS.into(),
+        progress: None,
     };
     rig.overlays().contains(&screen)
 }

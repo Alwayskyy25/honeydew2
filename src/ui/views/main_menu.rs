@@ -607,6 +607,7 @@ mod tests {
                     seek: None,
                     midi_devices: &[],
                     midi_rescan: false,
+                    export_abort: false,
                 };
                 let mut perf = Performance::default();
                 show(&mut state, &mut settings, &mut perf, ui, &mut app, &mut tab);
@@ -670,6 +671,7 @@ mod tests {
                     seek: None,
                     midi_devices: &ports,
                     midi_rescan: false,
+                    export_abort: false,
                 };
                 let mut perf = Performance::default();
                 show(

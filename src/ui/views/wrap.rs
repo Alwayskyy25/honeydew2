@@ -180,6 +180,7 @@ mod message_tests {
                     seek: None,
                     midi_devices: &[],
                     midi_rescan: false,
+                    export_abort: false,
                 };
                 message::show(ui, &mut app, "test", &lines, None, None);
             });

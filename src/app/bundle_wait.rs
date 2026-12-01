@@ -33,7 +33,10 @@ impl HoneydewApp {
             Some(ticket) => {
                 let progress = ticket.progress();
                 let title = downloading(progress.landed, progress.total);
-                self.navigate(Nav::Open(Overlay::Busy { title }));
+                self.navigate(Nav::Open(Overlay::Busy {
+                    title,
+                    progress: None,
+                }));
             }
             None => {
                 self.close_busy();
@@ -88,9 +91,12 @@ impl HoneydewApp {
                 true => RETRYING.to_owned(),
                 false => downloading(progress.landed, progress.total),
             };
-            let shown = |o: &Overlay| matches!(o, Overlay::Busy { title: t } if *t == title);
+            let shown = |o: &Overlay| matches!(o, Overlay::Busy { title: t, .. } if *t == title);
             if !self.nav.overlays.iter().any(shown) {
-                self.navigate(Nav::Open(Overlay::Busy { title }));
+                self.navigate(Nav::Open(Overlay::Busy {
+                    title,
+                    progress: None,
+                }));
             }
             return;
         }
