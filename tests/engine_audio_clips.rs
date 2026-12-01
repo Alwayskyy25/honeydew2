@@ -701,10 +701,13 @@ fn a_sync_clip_follows_the_tempo_automation_and_a_sync_off_one_keeps_its_speed()
 }
 
 /// Honeydew change (#126): an export renders what playback plays at the tempo automation's tempos, the whole song
-/// (4 beats at 120 BPM, then 12 at 60) sample for sample.
+/// (4 beats at 120 BPM, then 12 at 60) sample for sample. The export carries the master bus stage, so the
+/// playback reference goes through the same stage first: the comparison still says the tempo automation renders as
+/// playback does, and the stage itself is the render module's own tests' business.
 #[test]
 fn a_render_plays_the_tempo_automation_as_playback_does() {
     use honeydew::render::{Remainder, Render, RenderRange, RenderSpec};
+    use honeydew_audio::master_limiter::MasterLimiter;
     let song = slowing(true);
     let mut cache = SampleCache::default();
     cache.load(&song, &read);
@@ -730,7 +733,21 @@ fn a_render_plays_the_tempo_automation_as_playback_does() {
         "{} frames, not {range}",
         rendered.len()
     );
-    let played = play(&song, rendered.len());
+    // Playback through the same master bus stage the export carries (a fresh limiter, the
+    // render's rate): the stage's 1.5 ms lookahead and its +3 dB drive are in both sides, so
+    // what is left to compare is the tempo automation alone.
+    let played = {
+        let mut engine = engine(&song);
+        engine.play();
+        let (left, right) = render_lr(&mut engine, rendered.len());
+        let mut interleaved: Vec<f32> = left
+            .iter()
+            .zip(&right)
+            .flat_map(|(left, right)| [*left, *right])
+            .collect();
+        MasterLimiter::new(RATE).process_interleaved(&mut interleaved, 2);
+        interleaved.into_iter().step_by(2).collect::<Vec<f32>>()
+    };
     for (frame, (r, p)) in rendered.iter().zip(&played).enumerate() {
         assert!(close(*r, *p, 1e-6), "frame {frame}: {r} vs {p}");
     }
