@@ -19,6 +19,7 @@ pub mod half_time;
 pub mod input;
 pub mod instrument;
 pub mod lemon;
+pub mod master_limiter;
 pub mod metronome;
 pub mod minisynth;
 pub mod mixer;

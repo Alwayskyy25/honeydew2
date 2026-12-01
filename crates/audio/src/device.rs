@@ -8,6 +8,7 @@ use cpal::{BufferSize, StreamConfig, SupportedBufferSize, SupportedStreamConfig}
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 
 use crate::MeterSnapshot;
+use crate::master_limiter::MasterLimiter;
 use crate::sample::SampleData;
 
 /// A callback renders in sub-blocks of at most this many frames, and publishes each one's meters and analyses as a
@@ -1366,6 +1367,11 @@ where
 {
     let sample_rate = config.sample_rate;
     let mut scratch = vec![0.0_f32; SUB_BLOCK * channels];
+    let mut staged = vec![0.0_f32; SUB_BLOCK * channels];
+    // The master bus stage ([`MasterLimiter`]) sits here, at the exit, ahead of the output
+    // stage's safety limiter: the rendered mix is driven and held as FL Studio Mobile's bus
+    // holds it, and an export's offline render applies the same stage, so the two agree.
+    let mut master = MasterLimiter::new(sample_rate as f32);
     let mut limiter = OutputLimiter::new(sample_rate as f32);
     device.build_output_stream(
         config,
@@ -1379,7 +1385,10 @@ where
                 Ordering::Acquire,
             );
             let out = |at: usize, rendered: &[f32]| {
-                for (frame, samples) in rendered.chunks(channels.max(1)).enumerate() {
+                let staged = &mut staged[..rendered.len()];
+                staged.copy_from_slice(rendered);
+                master.process_interleaved(staged, channels);
+                for (frame, samples) in staged.chunks(channels.max(1)).enumerate() {
                     let gain = limiter.gain_for(samples);
                     let outputs = &mut data[(at + frame) * channels..][..samples.len()];
                     for (output, sample) in outputs.iter_mut().zip(samples) {
