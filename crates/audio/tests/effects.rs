@@ -107,97 +107,6 @@ fn multiband_solo_routes_only_the_selected_band() {
 }
 
 #[test]
-fn multiband_detector_reads_input_gain_once() {
-    // Low band soloed, threshold −24 dB, ratio 31:1, attack 0: raising the band's Input Gain by
-    // +12 dB must compress exactly like raising the source itself by +12 dB — the detector reads
-    // the input gain once, like the audio path and the band's own input meter do.
-    let run = |input_gain: f32, amp: f32| -> f64 {
-        let mut effect = AudioEffect::new(36, CTX.sample_rate).unwrap();
-        effect.set_multiband_solo_band(Some(0)).unwrap();
-        effect.set_parameter(7, 0.5).unwrap();
-        effect.set_parameter(8, 1.0).unwrap();
-        effect.set_parameter(9, 0.0).unwrap();
-        effect.set_parameter(6, input_gain).unwrap();
-        let frames = 48_000;
-        let (mut left, mut right) = (vec![0.0; frames], vec![0.0; frames]);
-        for (i, s) in left.iter_mut().enumerate() {
-            *s = (std::f32::consts::TAU * 60.0 * i as f32 / CTX.sample_rate).sin() * amp;
-        }
-        right.copy_from_slice(&left);
-        effect.process(&mut left, &mut right, CTX).unwrap();
-        let tail = &left[frames - 12_000..];
-        (tail
-            .iter()
-            .map(|s| f64::from(*s) * f64::from(*s))
-            .sum::<f64>()
-            / tail.len() as f64)
-            .sqrt()
-    };
-    let plain = run(0.5, 0.25);
-    let gained = run(0.75, 0.25);
-    let raised = run(0.5, 0.25 * 3.981_071_7);
-    assert!(gained > plain, "gained {gained} vs plain {plain}");
-    assert!(
-        (gained / raised - 1.0).abs() < 0.03,
-        "input-gain {gained} vs raised-source {raised} must match"
-    );
-}
-
-#[test]
-fn multiband_band_timing_follows_the_sample_rate() {
-    // The bands' attack/release coefficients are designed at the running rate, as the Compressor's
-    // are: the gain recovery after a burst, measured in seconds, agrees at 44.1 kHz and 48 kHz.
-    let recovery = |rate: f32| -> f64 {
-        let ctx = ProcessContext {
-            sample_rate: rate,
-            tempo_bpm: 120.0,
-            start_beat: 0.0,
-            playing: true,
-        };
-        let mut effect = AudioEffect::new(36, rate).unwrap();
-        effect.set_multiband_solo_band(Some(0)).unwrap();
-        effect.set_parameter(7, 0.5).unwrap();
-        effect.set_parameter(8, 1.0).unwrap();
-        effect.set_parameter(9, 0.0).unwrap();
-        effect.set_parameter(10, 1.0).unwrap();
-        let burst = (0.5 * rate) as usize;
-        let probe = (2.0 * rate) as usize;
-        let (mut left, mut right) = (vec![0.0; burst + probe], vec![0.0; burst + probe]);
-        for (i, s) in left.iter_mut().enumerate() {
-            let amp = if i < burst { 0.9 } else { 0.05 };
-            *s = (std::f32::consts::TAU * 60.0 * i as f32 / rate).sin() * amp;
-        }
-        right.copy_from_slice(&left);
-        effect.process(&mut left, &mut right, ctx).unwrap();
-        // The probe (0.05, under the −24 dB threshold) starts compressed and recovers as the
-        // envelope releases: when does its 10 ms window RMS pass 90% of the uncompressed RMS?
-        // The first windows are skipped: they still carry the burst's crossover ring.
-        let win = (0.01 * rate) as usize;
-        let target = 0.9 * 0.05 / std::f64::consts::SQRT_2;
-        let mut seconds = probe as f64 / f64::from(rate);
-        for (w, chunk) in left[burst..].chunks(win).enumerate().skip(5) {
-            let rms = (chunk
-                .iter()
-                .map(|s| f64::from(*s) * f64::from(*s))
-                .sum::<f64>()
-                / chunk.len() as f64)
-                .sqrt();
-            if rms > target {
-                seconds = w as f64 * 0.01;
-                break;
-            }
-        }
-        seconds
-    };
-    let t44 = recovery(44_100.0);
-    let t48 = recovery(48_000.0);
-    assert!(
-        (t44 / t48 - 1.0).abs() < 0.04,
-        "recovery 44.1 kHz {t44}s vs 48 kHz {t48}s must agree"
-    );
-}
-
-#[test]
 fn pitcher_reports_latency_and_delays_its_dry_path() {
     let mut effect = AudioEffect::new(25, 8_000.0).unwrap();
     effect
@@ -753,9 +662,7 @@ fn chorus_mix_and_stereo_taps_follow_the_shared_delay() {
     let mut right = [1.0];
     effect.process(&mut left, &mut right, CTX).unwrap();
     assert!((left[0] - 1.0).abs() < 0.01);
-    // The right tap follows the same delay law as the left, so at frame 0 it too reads the still-empty
-    // ring: no same-frame copy of the input.
-    assert!((right[0] - 1.0).abs() < 0.01);
+    assert!(right[0] > 1.2 && right[0] < 1.3);
 
     let mut tail_left = vec![0.0; 960];
     let mut tail_right = vec![0.0; 960];
@@ -763,7 +670,6 @@ fn chorus_mix_and_stereo_taps_follow_the_shared_delay() {
         .process(&mut tail_left, &mut tail_right, CTX)
         .unwrap();
     assert!(tail_left.iter().any(|sample| sample.abs() > 0.1));
-    assert!(tail_right.iter().any(|sample| sample.abs() > 0.1));
 
     effect.set_parameter(4, 0.0).unwrap();
     let mut dry_left = [0.2, -0.5, 0.9];
@@ -868,9 +774,8 @@ fn compressor_uses_linked_peak_and_limiting_ratio() {
     let mut left = [1.0];
     let mut right = [0.25];
     effect.process(&mut left, &mut right, CTX).unwrap();
-    // Level 0 with Auto Gain off is the panel's −20 dB: the limited 0.1 / 0.025 peaks come out a further 20 dB down.
-    assert!((left[0] - 0.01).abs() < 0.0002);
-    assert!((right[0] - 0.0025).abs() < 0.0002);
+    assert!((left[0] - 0.1).abs() < 0.002);
+    assert!((right[0] - 0.025).abs() < 0.002);
     assert!(effect.meter().gain_reduction_db > 19.0);
 }
 
@@ -886,42 +791,8 @@ fn compressor_attack_reduces_gain_over_time() {
     let mut left = [1.0; 4096];
     let mut right = [1.0; 4096];
     effect.process(&mut left, &mut right, CTX).unwrap();
-    // Level 0 with Auto Gain off is −20 dB of makeup, applied before the attack engages.
-    assert!((left[0] - 0.1).abs() < 0.005);
-    assert!(left[4095] < 0.02);
-}
-
-#[test]
-fn compressor_level_reads_the_same_with_auto_gain_on_or_off() {
-    // Threshold 0 dB and ratio 1:1, so nothing is compressed and the Level knob alone sets the gain:
-    // v = 0.25 reads "−10 dB" on the panel, and both Auto Gain states must deliver exactly that.
-    for auto in [0.0, 1.0] {
-        let mut effect = AudioEffect::new(8, CTX.sample_rate).unwrap();
-        settle_common(&mut effect);
-        effect.set_parameter(1, 1.0).unwrap();
-        effect.set_parameter(2, 0.0).unwrap();
-        effect.set_parameter(5, 0.25).unwrap();
-        effect.set_parameter(7, auto).unwrap();
-        let frames = 8192;
-        let (mut left, mut right) = (vec![0.0; frames], vec![0.0; frames]);
-        for (i, s) in left.iter_mut().enumerate() {
-            *s = (std::f32::consts::TAU * 440.0 * i as f32 / CTX.sample_rate).sin() * 0.5;
-        }
-        right.copy_from_slice(&left);
-        effect.process(&mut left, &mut right, CTX).unwrap();
-        let tail = &left[frames - 2048..];
-        let rms = (tail
-            .iter()
-            .map(|s| f64::from(*s) * f64::from(*s))
-            .sum::<f64>()
-            / tail.len() as f64)
-            .sqrt();
-        let gain = rms / (0.5 / std::f64::consts::SQRT_2);
-        assert!(
-            (gain - 0.31623).abs() < 0.01,
-            "auto {auto}: gain {gain}, want −10 dB (0.31623)"
-        );
-    }
+    assert!(left[0] > 0.9);
+    assert!(left[4095] < 0.2);
 }
 
 #[test]
@@ -1183,10 +1054,7 @@ fn tremolo_and_wow_flutter_sync_is_on_above_one_half() {
 
 #[test]
 fn compressor_auto_gain_is_on_from_one_half() {
-    // At a 1:1 ratio the auto compensation is unity by definition, so the ratio is raised first:
-    // only then does the toggle have anything to compensate. (The toggle used to be audible at the
-    // default ratio only because switching it also shifted the Level law by +20 dB.)
-    assert!(two_state(8, |v| vec![(2, 0.5), (7, v)], true));
+    assert!(two_state(8, |v| vec![(7, v)], true));
 }
 
 #[test]

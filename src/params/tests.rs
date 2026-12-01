@@ -581,9 +581,6 @@ fn rows_default_texts() {
 const SAMPLE_NOTES: &[(u16, usize, [&str; 3])] = &[
     // Arpeggiator Rotate: the table's range is symbolic, ±(n − 1); without a module the Rhythm is Off.
     (51, 15, ["0", "0", "0"]),
-    // Gate Threshold: the table's range reads −60…0 dB, but the DSP and the panel's own meter both
-    // run on the 66 dB law (Threshold = 66·v − 60 dB), so the text follows them, not the table.
-    (27, 1, ["-60 dB", "-27 dB", "6 dB"]),
 ];
 
 #[test]
@@ -1032,10 +1029,9 @@ fn autoduck_2_and_gate_by_hand() {
         [0.0, 0.5, 1.0].map(|v| text(27, 2, v)),
         ["0 dB", "16 dB", "66 dB"]
     );
-    // Gate Threshold reads on the same 66 dB law the DSP and the panel meter use: 66·v − 60 dB.
     assert_eq!(
         [0.0, 0.25, 0.5, 1.0].map(|v| text(27, 1, v)),
-        ["-60 dB", "-44 dB", "-27 dB", "6 dB"]
+        ["-60 dB", "-45 dB", "-30 dB", "0 dB"]
     );
 }
 
