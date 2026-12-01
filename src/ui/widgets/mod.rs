@@ -73,7 +73,7 @@ pub use fader::CAP_W as FADER_CAP_W;
 pub use fader::{UNITY, below_cap, fader, fader_track};
 pub use knob::{knob, strip_knob};
 pub use list::{Bar, ItemList, item_list, item_list_index};
-pub use menu_button::{menu_button, menu_button_index};
+pub use menu_button::{menu_button, menu_button_index, menu_button_index_white};
 pub use plain::{display_area, separator, text_label};
 pub use slider::{h_slider, v_slider};
 pub use spinner::{spinner, spinner_button, spinner_grid, spinner_index};

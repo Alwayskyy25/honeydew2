@@ -26,6 +26,8 @@ const BAND_SHADE: f32 = 0.85;
 const BAR_PX: f32 = 2.0;
 /// A message box's hovered or pressed item: a `text` band at this alpha (as the side browser's rows).
 const BOX_BAND_ALPHA: f32 = 0.15;
+/// The white popup's ink: near-black, whatever the theme (FL Studio Mobile's menus).
+const WHITE_POPUP_INK: Color32 = Color32::from_rgb(25, 25, 25);
 
 /// One cell of a popup. Cells sit at (`col`, `row`); the grid is as large as the highest column and row.
 #[derive(Clone, Debug, PartialEq)]
@@ -116,6 +118,31 @@ pub fn show<T: Copy>(
     items: &[PopupItem<T>],
     cx: &UiCtx,
 ) -> PopupResult<T> {
+    show_styled(ctx, id, center, bounds, items, cx, false)
+}
+
+/// [`show`] in FL Studio Mobile's colours, whatever the theme: a white popup with near-black items, the current
+/// item a near-black band under a white label. The Save dialog's `Range` and `Tail` menus use it.
+pub(crate) fn show_white<T: Copy>(
+    ctx: &Context,
+    id: Id,
+    center: Pos2,
+    bounds: Rect,
+    items: &[PopupItem<T>],
+    cx: &UiCtx,
+) -> PopupResult<T> {
+    show_styled(ctx, id, center, bounds, items, cx, true)
+}
+
+fn show_styled<T: Copy>(
+    ctx: &Context,
+    id: Id,
+    center: Pos2,
+    bounds: Rect,
+    items: &[PopupItem<T>],
+    cx: &UiCtx,
+    white: bool,
+) -> PopupResult<T> {
     let (phase, a) = anim::sweep(anim::elapsed(ctx, id));
     if phase < 3 {
         ctx.request_repaint();
@@ -136,6 +163,7 @@ pub fn show<T: Copy>(
         cx,
         Sweep { phase, a },
         false,
+        white,
     )
 }
 
@@ -161,6 +189,7 @@ pub(crate) fn show_on_box<T: Copy>(
         cx,
         Sweep { phase, a: 1.0 },
         true,
+        false,
     )
 }
 
@@ -186,14 +215,17 @@ fn show_as<T: Copy>(
     cx: &UiCtx,
     sweep: Sweep,
     on_box: bool,
+    white: bool,
 ) -> PopupResult<T> {
     let m = cx.m;
     let (rect, cells) = geometry(ctx, items, center, bounds, m);
     let c = &cx.theme.colors;
-    // A message box's items are light on its dark box, which takes the place of the popup's fill.
-    let (fill, ink) = match on_box {
-        false => (c.text.to_color32(), c.background.to_color32()),
-        true => (c.background.to_color32(), c.text.to_color32()),
+    // A message box's items are light on its dark box, which takes the place of the popup's fill. A white popup
+    // (FL Studio Mobile's menus) is white with near-black ink under any theme.
+    let (fill, ink) = match (on_box, white) {
+        (false, true) => (Color32::WHITE, WHITE_POPUP_INK),
+        (false, false) => (c.text.to_color32(), c.background.to_color32()),
+        (true, _) => (c.background.to_color32(), c.text.to_color32()),
     };
     let band = match on_box {
         false => darken(fill, BAND_SHADE),
