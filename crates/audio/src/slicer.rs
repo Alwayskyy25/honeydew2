@@ -211,37 +211,7 @@ fn zero_crossing(x: impl Fn(usize) -> f64, pos: usize) -> usize {
 
 /// In-place radix-2 FFT (decimation in time) of `re` + i·`im`, whose equal length is a power of two. Denoise uses it too.
 pub(crate) fn fft(re: &mut [f64], im: &mut [f64]) {
-    let n = re.len();
-    debug_assert!(n.is_power_of_two() && im.len() == n);
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j |= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        let (sin, cos) = (-TAU / len as f64).sin_cos();
-        for start in (0..n).step_by(len) {
-            let (mut wr, mut wi) = (1.0, 0.0);
-            for k in start..start + len / 2 {
-                let m = k + len / 2;
-                let (tr, ti) = (re[m] * wr - im[m] * wi, re[m] * wi + im[m] * wr);
-                (re[m], im[m]) = (re[k] - tr, im[k] - ti);
-                re[k] += tr;
-                im[k] += ti;
-                (wr, wi) = (wr * cos - wi * sin, wr * sin + wi * cos);
-            }
-        }
-        len <<= 1;
-    }
+    crate::fft::fft(re, im);
 }
 
 /// Slice 0's key: one above `highest`, the highest key another Slicer on the channel plays, else 48;
