@@ -227,11 +227,15 @@ fn loops_run_forward_over_start_to_end_while_loop_is_on() {
             sample: Arc::new(sample).into(),
         }])
     };
-    // Root key, same rate: one frame per frame, so the output is the read position / 1000.
+    // Root key, same rate: one frame per frame, so the output is the read position / 1000,
+    // but for the wrap's crossfade: the loop's last 50 frames (a quarter of it, under the
+    // 128 cap) fade into its head, and the wrap lands at 200 + 50, so a pass's steady
+    // cycle is 150. At 399 the fade is 49/50 through: cos/sin gains over the tail read
+    // 0.399 and the head read 0.249.
     let out = play(&mut looped(2, (200, 400), None), 48, 1.0, 3000);
-    assert_eq!(out[399], 0.399);
-    assert_eq!(out[400], 0.2);
-    assert_eq!(out[2999], (200 + (2999 - 200) % 200) as f32 / 1000.0);
+    close(f64::from(out[399]), 0.2614, 1e-3);
+    assert_eq!(out[400], 0.25);
+    assert_eq!(out[2999], (250 + (2999 - 400) % 150) as f32 / 1000.0);
     // Loop (p9) off ignores the zone loop; so does a mode ≤ 1. The voice ends at the sample's end.
     let mut off = looped(2, (200, 400), None);
     off.set_parameter(9, 0.0);
@@ -239,16 +243,19 @@ fn loops_run_forward_over_start_to_end_while_loop_is_on() {
     assert_eq!((out[999], out[1000], out[1199]), (0.999, 0.0, 0.0));
     let out = play(&mut looped(1, (200, 400), None), 48, 1.0, 1200);
     assert_eq!(out[1100], 0.0);
-    // Start = end takes the file's smpl loop; none, no loop.
+    // Start = end takes the file's smpl loop; none, no loop. The smpl loop crossfades
+    // like any other: at 299 the fade (50) is 49/50 through, the wrap lands at 150, and
+    // the steady cycle is 150, so at 1100 the read position is 150 + 800 % 150 = 200.
     let out = play(&mut looped(2, (0, 0), Some((100, 300))), 48, 1.0, 1200);
-    assert_eq!((out[299], out[300], out[1100]), (0.299, 0.1, 0.1));
+    close(f64::from(out[299]), 0.1583, 1e-3);
+    assert_eq!((out[300], out[1100]), (0.15, 0.2));
     let out = play(&mut looped(2, (5, 5), None), 48, 1.0, 1200);
     assert_eq!(out[1100], 0.0);
     // A user sample: root 48 over all keys, looping over its smpl loop.
     let mut sample = (*ramp(1000)).clone();
     sample.meta.loop_frames = Some((100, 300));
     let mut user = sampler(vec![zone(Arc::new(sample), Zone::user_sample())]);
-    assert_eq!(play(&mut user, 48, 1.0, 1200)[1100], 0.1);
+    assert_eq!(play(&mut user, 48, 1.0, 1200)[1100], 0.2);
 }
 
 /// A `.dwp` holding one embedded zone, laid out as the file format writes it; `looping` is the
@@ -754,10 +761,13 @@ fn the_loop_end_is_clipped_to_the_sample() {
         loop_end: 5000,
         ..Zone::default()
     };
+    // The loop runs 200..1000 (800 frames): its crossfade is the full 128, so at 999 the
+    // fade is 127/128 through (tail 0.999, head 0.327), the wrap lands at 328, and 500
+    // frames on the read is at 828, still ahead of the next fade window (872..1000).
     let out = play(&mut sampler(vec![zone(ramp(1000), past)]), 48, 1.0, 1600);
-    assert_eq!(out[999], 0.999);
-    assert_eq!(out[1000], 0.2);
-    assert_eq!(out[1500], 0.7);
+    close(f64::from(out[999]), 0.3392, 1e-3);
+    assert_eq!(out[1000], 0.328);
+    assert_eq!(out[1500], 0.828);
 }
 
 #[test]
@@ -986,30 +996,145 @@ fn loops_wrap_by_their_overshoot_and_interpolate_across_the_seam() {
         ..Zone::default()
     };
     let ramp_at = |rate: u32| sample(rate, (0..1000).map(|n| n as f32 / 1000.0).collect());
-    // 1.5 frames a frame: 399 is followed by 400.5, which wraps to 200.5, not 200.
+    // 1.5 frames a frame: 399 is followed by 400.5. The loop's last 50 frames crossfade
+    // into its head, so the read at 399 is the fade 49/50 through (tail 0.399, head
+    // 0.249), and the wrap lands past the head by the window plus the overshoot:
+    // 400.5 wraps to 250.5, whose cubic read on the ramp is exact.
     let out = play(
         &mut sampler(vec![zone(ramp_at(72_000), looping)]),
         48,
         1.0,
         300,
     );
-    assert_eq!(out[266], 0.399);
-    // On the cubic curve the read at 200.5 comes around the seam — the frame before the
-    // loop's first is its last (399) — so it dips to 0.188, not the straight-line 0.2005.
-    close(f64::from(out[267]), 0.188, 1e-4);
-    // Half a frame a frame: 399.5 reads between 399 and the loop start.
+    close(f64::from(out[266]), 0.2614, 1e-3);
+    close(f64::from(out[267]), 0.2505, 1e-4);
+    // Half a frame a frame: 399.5 is the fade 49.5/50 through — tail the across-the-seam
+    // cubic (0.399 + 0.2)/2, head the ramp at 249.5.
     let out = play(
         &mut sampler(vec![zone(ramp_at(24_000), looping)]),
         48,
         1.0,
         900,
     );
-    close(f64::from(out[799]), (0.399 + 0.2) / 2.0, 1e-4);
+    close(f64::from(out[799]), 0.2542, 1e-3);
     // Reverse ignores the loop, between frames too: 399.5 reads 399 and 400.
     let mut reverse = sampler(vec![zone(ramp_at(24_000), looping)]);
     reverse.set_parameter(8, 1.0);
     let out = play(&mut reverse, 48, 1.0, 1300);
     close(f64::from(out[1199]), 0.3995, 1e-4);
+}
+
+/// A sustained factory-style tone: harmonics of 100 Hz (a 480-frame period) under a
+/// slow tremolo, so the content evolves as a real sustain does.
+fn factory_tone(frames: usize) -> Vec<f32> {
+    (0..frames)
+        .map(|n| {
+            let t = n as f64 / f64::from(RATE);
+            let ph = 2.0 * std::f64::consts::PI * 100.0 * t;
+            let mut v = ph.sin()
+                + 0.5 * (2.0 * ph).sin()
+                + 0.25 * (3.0 * ph).sin()
+                + 0.12 * (4.0 * ph).sin();
+            v *= 1.0 + 0.15 * (2.0 * std::f64::consts::PI * 0.7 * t + 0.9).sin();
+            (0.45 * v) as f32
+        })
+        .collect()
+}
+
+/// The largest sample-to-sample step of `out`, split into the seam's (the wrap frames
+/// and the crossfade window before them) and everywhere else's, at playback step `step`
+/// over the loop `start..end`, simulating the sampler's own wrap law.
+fn seam_steps(out: &[f32], step: f64, start: usize, end: usize) -> (f32, f32) {
+    let fade = (0.25 * (end - start) as f64).min(128.0);
+    let window = (fade / step).ceil() as usize + 2;
+    let mut wraps = Vec::new();
+    let mut pos = 0.0f64;
+    for n in 0..out.len() {
+        pos += step;
+        if pos >= end as f64 {
+            pos = start as f64 + fade + (pos - end as f64) % ((end - start) as f64 - fade);
+            wraps.push(n + 1);
+        }
+        let _ = n;
+    }
+    let (mut seam, mut natural) = (0.0f32, 0.0f32);
+    for n in 1..out.len() {
+        let d = (out[n] - out[n - 1]).abs();
+        if wraps
+            .iter()
+            .any(|&w| n <= w + 1 && w.saturating_sub(n) <= window)
+        {
+            seam = seam.max(d);
+        } else {
+            natural = natural.max(d);
+        }
+    }
+    (seam, natural)
+}
+
+/// A sustain loop whose points are not level- or phase-matched — the loop is 37 frames
+/// longer than a whole number of the tone's periods — wraps without a click: every
+/// step at a seam stays within the tone's own step range (a hard wrap jumped 29x past
+/// it), at the root's step and at a fractional one, and the level holds pass after pass.
+#[test]
+fn a_mismatched_loop_wraps_without_a_click_and_holds_its_level() {
+    let (start, end) = (12_000, 60_037);
+    let zone = Zone {
+        loop_mode: 2,
+        loop_start: start as u32,
+        loop_end: end as u32,
+        ..Zone::default()
+    };
+    let frames = start + 5 * (end - start);
+    let build = || {
+        sampler(vec![DwZone {
+            zone,
+            sample: sample(48_000, factory_tone(start + (end - start) + 12_000)).into(),
+        }])
+    };
+    let out = play(&mut build(), 48, 1.0, frames);
+    let (seam, natural) = seam_steps(&out, 1.0, start, end);
+    assert!(
+        seam <= 1.5 * natural,
+        "seam step {seam} vs natural {natural}"
+    );
+    // No click's HF splash either: the largest 2nd difference at a wrap frame stays
+    // within a few times the render's own (99.9th percentile away from the seams).
+    let d2 = |x: &[f32], n: usize| (x[n] - 2.0 * x[n - 1] + x[n - 2]).abs();
+    let mut wraps = Vec::new();
+    let mut pos = 0.0f64;
+    for n in 0..out.len() {
+        pos += 1.0;
+        if pos >= end as f64 {
+            pos = start as f64 + 128.0 + (pos - end as f64) % ((end - start) as f64 - 128.0);
+            wraps.push(n + 1);
+        }
+        let _ = n;
+    }
+    let seam_hf = wraps.iter().map(|&w| d2(&out, w)).fold(0.0f32, f32::max);
+    let mut rest: Vec<f32> = (2..out.len())
+        .filter(|&n| !wraps.iter().any(|&w| n.abs_diff(w) <= 200))
+        .map(|n| d2(&out, n))
+        .collect();
+    rest.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let natural_hf = rest[(rest.len() as f64 * 0.999) as usize];
+    assert!(
+        seam_hf <= 4.0 * natural_hf,
+        "seam HF {seam_hf} vs natural {natural_hf}"
+    );
+    // The level holds: the last full pass's RMS is the first's, within 5%.
+    let pass = end - start - 128;
+    let rms = |x: &[f32]| (x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32).sqrt();
+    let first = rms(&out[wraps[0]..wraps[0] + pass]);
+    let last = rms(&out[wraps[wraps.len() - 2]..wraps[wraps.len() - 2] + pass]);
+    close(f64::from(last / first), 1.0, 0.05);
+    // At +7 semitones the reads are fractional; the seam bound still holds.
+    let out = play(&mut build(), 55, 1.0, frames);
+    let (seam, natural) = seam_steps(&out, 2f64.powf(7.0 / 12.0), start, end);
+    assert!(
+        seam <= 1.5 * natural,
+        "seam step {seam} vs natural {natural} at +7"
+    );
 }
 
 #[test]

@@ -1,5 +1,6 @@
 Honeydew 0.5.6 fixes Citrus volume envelopes silencing operators, adds built-in presets for every effect, and opens the file picker to the full user library.
 
+- DW Sampler. Sustain loop seams are now crossfaded, so long notes no longer click or repeat in the middle.
 - DW Sampler. .dwp sustain loops now play as written — long notes hold their level instead of fading away, and one-shot zones no longer repeat while a note is held.
 - Loading. Opening a song loads its samples in the background behind the Loading screen with live progress, so playback no longer hitches while samples load.
 - Citrus. A switched-on volume envelope no longer silences operators other than OP1 (#180).
