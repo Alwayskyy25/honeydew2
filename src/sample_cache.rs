@@ -1,8 +1,10 @@
 //! Decoded samples for the engine. [`crate::audio_link::AudioLink`] owns a [`SampleCache`]. Before it builds an engine
-//! it loads the song's samples on the app thread: it walks the references (`audio_engine/samples.rs`) and decodes only
-//! what is new, after it frees what the song no longer plays. A DW Sampler pick decodes its program on the picker's
-//! worker instead, into a cache of its own that [`SampleCache::absorb`] takes, and so does a picked loop, shape or
-//! sample ([`SampleCache::load_sample`]). The engine takes `Arc` clones, so nothing decodes on the audio thread.
+//! it loads the song's samples: a song that has just opened loads on a worker behind its loading screen
+//! ([`crate::app::song_load`], counted by [`LoadProgress`]); an edit's rebuild loads on the app thread. Either way it
+//! walks the references (`audio_engine/samples.rs`) and decodes only what is new, after it frees what the song no
+//! longer plays. A DW Sampler pick decodes its program on the picker's worker instead, into a cache of its own that
+//! [`SampleCache::absorb`] takes, and so does a picked loop, shape or sample ([`SampleCache::load_sample`]). The
+//! engine takes `Arc` clones, so nothing decodes on the audio thread.
 //!
 //! Files are named by content paths and read through a [`Reader`]. The app's reader is [`reader`], built on
 //! [`ProjectFiles`].
@@ -14,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use honeydew_audio::builtin_drums::builtin;
@@ -54,6 +56,39 @@ pub enum SampleKey {
 
 /// A DW program's zones, each with the sample it plays.
 pub type DwProgram = Arc<[(Zone, SampleKey)]>;
+
+/// How far a counted load has got ([`SampleCache::load_live_counted`]): the items its plan met, and how many of
+/// them its decode walk has settled — decoded, streamed in, or missing; a settled item is never waited for again.
+/// Shared between the worker loading a song and the app showing it on the loading screen.
+#[derive(Clone, Default)]
+pub struct LoadProgress {
+    total: Arc<AtomicUsize>,
+    done: Arc<AtomicUsize>,
+}
+
+impl LoadProgress {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The settled share of the load, 0..=1: 0 until its plan is in. A program's zone files are met only as the
+    /// program is read, so they can settle past the plan's count; the share is capped at 1.
+    pub fn fraction(&self) -> f32 {
+        let total = self.total.load(Ordering::Relaxed);
+        match total {
+            0 => 0.0,
+            total => (self.done.load(Ordering::Relaxed) as f32 / total as f32).min(1.0),
+        }
+    }
+
+    fn set_total(&self, total: usize) {
+        self.total.store(total, Ordering::Relaxed);
+    }
+
+    fn tick(&self) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// A sample and its waveform summary, each channel's [`summarize`] (left, then right): what the views that draw it read
 /// ([`SampleCache::waveform`]), so that a column over many frames reads their pairs instead.
@@ -374,17 +409,37 @@ impl SampleCache {
     /// clears every clip but one): `song` is decoded, but what `keep` plays stays too, so that switching the preview
     /// off does not decode it all again.
     pub fn load_keeping(&mut self, song: &Song, keep: &Song, read: &Reader<'_>) {
-        self.load_as(song, keep, read, false);
+        self.load_as(song, keep, read, false, None);
     }
 
     /// [`Self::load_keeping`] for the app's own engines: a slot's `STR1` render that the cache misses streams in
     /// ([`Self::stream_slot`]) instead of rendering whole here, so that no rebuild (an undo to another ratio, a drumset
     /// or song load) renders a whole buffer on the UI thread.
     pub fn load_live(&mut self, song: &Song, keep: &Song, read: &Reader<'_>) {
-        self.load_as(song, keep, read, true);
+        self.load_as(song, keep, read, true, None);
     }
 
-    fn load_as(&mut self, song: &Song, keep: &Song, read: &Reader<'_>, live: bool) {
+    /// [`Self::load_live`] telling `progress` how far it gets, item by item ([`LoadProgress`]): a song load on a
+    /// worker behind its loading screen ([`crate::app::song_load`]), on a cache of its own that
+    /// [`Self::absorb`] hands to the app's when it lands.
+    pub fn load_live_counted(
+        &mut self,
+        song: &Song,
+        keep: &Song,
+        read: &Reader<'_>,
+        progress: &LoadProgress,
+    ) {
+        self.load_as(song, keep, read, true, Some(progress));
+    }
+
+    fn load_as(
+        &mut self,
+        song: &Song,
+        keep: &Song,
+        read: &Reader<'_>,
+        live: bool,
+        progress: Option<&LoadProgress>,
+    ) {
         let mut plan = self.refs(read);
         plan.plan = true;
         crate::audio_engine::samples::walk(keep, &mut plan);
@@ -392,6 +447,15 @@ impl SampleCache {
             crate::audio_engine::samples::walk(song, &mut plan);
         }
         let met = plan.met;
+        if let Some(progress) = progress {
+            progress.set_total(
+                met.samples.len()
+                    + met.programs.len()
+                    + met.soundfonts.len()
+                    + met.stretched.len()
+                    + met.shapes.len(),
+            );
+        }
         // A shape with no table yet keeps what the cache has of its file (a missing mark, or a sample too empty for a
         // table), or every load would read it again. With a table the sample is no one's but the pads'.
         let tableless =
@@ -412,6 +476,7 @@ impl SampleCache {
         // file to the pad.
         let mut refs = self.refs(read);
         (refs.met, refs.live) = (met, live);
+        refs.progress = progress.cloned();
         crate::audio_engine::samples::walk(song, &mut refs);
     }
 
@@ -724,6 +789,8 @@ pub struct Refs<'a> {
     plan: bool,
     /// A live load ([`SampleCache::load_live`]): a missing `STR1` render streams in.
     live: bool,
+    /// A counted load's progress ([`LoadProgress`]): the decode walk settles one item at a time into it.
+    progress: Option<LoadProgress>,
 }
 
 impl<'a> Refs<'a> {
@@ -734,6 +801,19 @@ impl<'a> Refs<'a> {
             met: Met::default(),
             plan: false,
             live: false,
+            progress: None,
+        }
+    }
+
+    /// One more item of a counted load is settled ([`LoadProgress`]): `fresh` is the item's first sight on
+    /// this walk (not already in the cache when its `add` began), so a key met twice settles once. The plan
+    /// walk settles nothing.
+    fn tick(&self, fresh: bool) {
+        if fresh
+            && !self.plan
+            && let Some(progress) = &self.progress
+        {
+            progress.tick();
         }
     }
 }
@@ -743,7 +823,8 @@ impl Refs<'_> {
     /// that does not fit what is left of the cache's byte budget ([`MAX_DECODED_BYTES`]) is missing.
     pub fn add(&mut self, key: SampleKey) {
         self.met.samples.insert(key.clone());
-        if self.plan || self.cache.samples.contains_key(&key) {
+        let fresh = !self.cache.samples.contains_key(&key);
+        if self.plan || !fresh {
             return;
         }
         let decoded = |path: &ContentPath| self.read(path).and_then(|bytes| decode(&bytes).ok());
@@ -766,6 +847,7 @@ impl Refs<'_> {
         };
         let sample = sample.filter(|s| pcm_bytes(s) <= self.cache.room());
         self.cache.samples.insert(key, sample.map(Arc::new));
+        self.tick(fresh);
     }
 
     /// The song plays the DW program at `path`: a `.dwp`, an `.sfz` ([`sfz_program`]), or a plain audio file played as
@@ -775,7 +857,8 @@ impl Refs<'_> {
     pub fn add_program(&mut self, path: &ContentPath) {
         let key = SampleKey::File(path.clone());
         self.met.programs.insert(key.clone());
-        if !self.plan && !self.cache.programs.contains_key(&key) {
+        let fresh = !self.cache.programs.contains_key(&key);
+        if !self.plan && fresh {
             // A frame is at most 8 bytes (stereo `f32`).
             let room = self.cache.room();
             let mut budget = MAX_FRAMES.min(room / 8);
@@ -872,6 +955,7 @@ impl Refs<'_> {
                 }
             }
         }
+        self.tick(fresh);
     }
 
     /// The zones of the `.dwp` at `path` (read as `bytes`) when it is on disk and the cache streams ([`SampleCache::set_disk`]),
@@ -1091,16 +1175,24 @@ impl Refs<'_> {
             return;
         };
         self.met.stretched.insert(stretched.clone());
+        // A render under way in a stream is settled too: it fills on its worker and plays as it lands.
+        let fresh = !self.cache.stretched.contains_key(&stretched)
+            && !self.cache.streams.contains_key(&stretched);
         if self.plan || self.cache.stretched.contains_key(&stretched) {
             return;
         }
         let filling = (self.cache.streams.get(&stretched)).map(|s| s.filled() < s.frames());
         match (filling, self.live) {
             (Some(false), _) | (Some(true), true) => return,
-            (None, true) => return self.cache.stream_slot(slot),
+            (None, true) => {
+                self.cache.stream_slot(slot);
+                self.tick(fresh);
+                return;
+            }
             (_, false) => {}
         }
         let Some(sample) = self.cache.get(&key) else {
+            self.tick(fresh);
             return;
         };
         let (ratio, semitones) = str1(slot);
@@ -1109,6 +1201,7 @@ impl Refs<'_> {
         let fits = pcm_bytes(&rendered) <= self.cache.room();
         (self.cache.stretched).insert(stretched, fits.then(|| Arc::new(rendered)));
         self.cache.renders += 1;
+        self.tick(fresh);
     }
 
     /// The song plays `key` as a 3x Osc's Custom shape: its table is built once ([`Wave::custom`]: a resample and FFTs)
@@ -1118,13 +1211,15 @@ impl Refs<'_> {
     /// bytes free when the table replaces it): the Osc plays silence, and nothing is built for it.
     pub fn add_shape(&mut self, key: SampleKey) {
         self.met.shapes.insert(key.clone());
-        if self.plan || self.cache.shapes.contains_key(&key) {
+        let fresh = !self.cache.shapes.contains_key(&key);
+        if self.plan || !fresh {
             return;
         }
         // Another source of the file (a pad, even one walked later) keeps its sample.
         let shared = self.cache.samples.contains_key(&key) || self.met.samples.contains(&key);
         self.add(key.clone());
         let Some(sample) = self.cache.get(&key) else {
+            self.tick(fresh);
             return;
         };
         // The table replaces the file, so its bytes are free for it. A table that cannot fit is not built.
@@ -1133,6 +1228,7 @@ impl Refs<'_> {
         let wave = if fits { Wave::custom(&sample) } else { None };
         if fits && wave.is_none() {
             // Too empty for a table: the sample stays, so that the file is not read again.
+            self.tick(fresh);
             return;
         }
         if !shared {
@@ -1140,6 +1236,7 @@ impl Refs<'_> {
         }
         self.cache.builds += usize::from(fits);
         self.cache.shapes.insert(key, wave.map(Arc::new));
+        self.tick(fresh);
     }
 
     /// The song plays the SoundFont at the `SF2D` path `path`. It is read and parsed now unless the cache already has
@@ -1149,7 +1246,8 @@ impl Refs<'_> {
     pub fn add_soundfont(&mut self, path: ContentPath) {
         let key = SampleKey::File(path.clone());
         self.met.soundfonts.insert(key.clone());
-        if self.plan || self.cache.soundfonts.contains_key(&key) {
+        let fresh = !self.cache.soundfonts.contains_key(&key);
+        if self.plan || !fresh {
             return;
         }
         if in_library(&path).is_some_and(is_sfz) {
@@ -1157,6 +1255,7 @@ impl Refs<'_> {
             let (font, missing) = load_sfz(&path, self.read, self.cache.room(), disk);
             self.cache.sfz_missing.insert(key.clone(), missing);
             self.cache.soundfonts.insert(key, font.map(Arc::new));
+            self.tick(fresh);
             return;
         }
         let bytes = in_library(&path).and_then(|_| self.read(&path));
@@ -1164,6 +1263,7 @@ impl Refs<'_> {
         let bytes = bytes.filter(|bytes| bytes.len() <= self.cache.room());
         let font = bytes.and_then(|bytes| SoundFont::parse(bytes).ok());
         self.cache.soundfonts.insert(key, font.map(Arc::new));
+        self.tick(fresh);
     }
 
     /// The bytes of the file `path` names, uncached. It is for a source that reads a file to find its samples, such
@@ -3764,6 +3864,40 @@ pub(crate) mod tests {
         let job = jobs.pop().unwrap().render();
         assert!(cache.put_stretch(job));
         assert_eq!(cache.slot(&slot), Some(whole));
+    }
+
+    #[test]
+    fn a_counted_load_settles_every_item_it_met_and_loads_what_a_live_load_loads() {
+        let song = song_with(user("My Samples/kick.wav"));
+        let read = |path: &ContentPath| {
+            (*path == user("My Samples/kick.wav")).then(|| wav(&[0, 8000, -8000, 0]))
+        };
+        let progress = LoadProgress::new();
+        assert_eq!(progress.fraction(), 0.0, "nothing is in before the plan is");
+        let mut counted = SampleCache::default();
+        counted.load_live_counted(&song, &song, &read, &progress);
+        assert_eq!(progress.fraction(), 1.0, "every met item settled");
+        let mut plain = SampleCache::default();
+        plain.load_live(&song, &song, &read);
+        let key = SampleKey::File(user("My Samples/kick.wav"));
+        assert_eq!(
+            counted.get(&key).map(|sample| sample.frames()),
+            plain.get(&key).map(|sample| sample.frames()),
+            "the same contents a live load leaves"
+        );
+        assert_eq!(counted.missing().count(), plain.missing().count());
+    }
+
+    #[test]
+    fn a_counted_load_settles_a_missing_file_too() {
+        // A file that is not there settles as missing: the load completes, and the progress with it.
+        let song = song_with(user("My Samples/gone.wav"));
+        let read = |_: &ContentPath| None;
+        let progress = LoadProgress::new();
+        let mut cache = SampleCache::default();
+        cache.load_live_counted(&song, &song, &read, &progress);
+        assert_eq!(progress.fraction(), 1.0);
+        assert!(cache.missing().next().is_some());
     }
 
     #[test]

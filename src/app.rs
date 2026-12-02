@@ -55,6 +55,8 @@ mod typed;
 mod versions;
 // A song load on the web waits for its bundled sounds.
 mod bundle_wait;
+// A song load off the web loads its samples on a worker behind the loading screen.
+mod song_load;
 // Live editing in a Playground session (web only).
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod live;
@@ -284,6 +286,8 @@ pub struct HoneydewApp {
     warned_rate: Option<(u32, u32)>,
     /// The web: the bundled sounds the song just loaded waits for (`app/bundle_wait.rs`).
     song_download: Option<crate::content::web::Ticket>,
+    /// A song's samples loading on a worker behind its loading screen (`app/song_load.rs`).
+    song_load: Option<song_load::SongLoad>,
     /// The MOD wheel's value (channel param 8, MIDI CC 1) per channel id: the song keeps no value for it (`RPRM` holds
     /// params 0–5), so the wheel's lives here for the session, 0 until moved.
     mod_wheel: std::collections::HashMap<i32, f32>,
@@ -381,6 +385,7 @@ impl Default for HoneydewApp {
             missing_audio: false,
             warned_rate: None,
             song_download: None,
+            song_load: None,
             mod_wheel: Default::default(),
             chord_on: Vec::new(),
             typed: Default::default(),
@@ -2884,6 +2889,7 @@ impl HoneydewApp {
         self.updates();
         self.burn_notes(ctx, tick);
         self.bundle_wait(ctx, tick);
+        self.song_load_wait(ctx, tick);
         self.file_drop(ctx, &metrics, tick);
         self.quit(ctx);
         self.flash(ctx, &metrics);
@@ -3063,6 +3069,8 @@ mod tests {
     mod drag_release;
     // A song load on the web waits for its bundled sounds.
     mod bundle_wait;
+    // A song load off the web loads its samples on a worker behind the loading screen.
+    mod song_load;
     // Audio files dropped on the app.
     mod file_drop;
     // A finger's tap in the web build.
