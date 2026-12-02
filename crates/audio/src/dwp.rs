@@ -22,9 +22,6 @@ pub struct Zone {
     /// Stored; playback never reads it.
     pub pan: f32,
     /// > 1 loops forward over `loop_start..loop_end` (frames); start = end takes the file's `smpl` loop.
-    /// > A `.dwp` file's own counting never enables a loop ([`file_loop_mode`]): FL Studio Mobile plays a
-    /// > file zone once to its end. Only zones built in code loop; [`write`] still counts a zone's mode as
-    /// > a file does ([`written_loop_mode`]).
     pub loop_mode: i32,
     pub loop_start: u32,
     pub loop_end: u32,
@@ -373,7 +370,7 @@ fn zone(data: &[u8]) -> Option<DwpZone<'_>> {
                     return None;
                 }
                 z.format = Some(format);
-                z.zone.loop_mode = word(d, 20).map_or(0, |w| file_loop_mode(i32::from_le_bytes(w)));
+                z.zone.loop_mode = word(d, 20).map_or(0, i32::from_le_bytes);
                 z.zone.loop_start = u32_at(d, 24).unwrap_or(0);
                 z.zone.loop_end = u32_at(d, 28).unwrap_or(0);
             }
@@ -390,29 +387,10 @@ fn zone(data: &[u8]) -> Option<DwpZone<'_>> {
     (z.file.is_some() || z.audio.is_some()).then_some(z)
 }
 
-/// A loop mode as a `.dwp` file counts it (the format doc, JefroB's `dwp.md`: 0 = no loop, 1 = sustain loop,
-/// 2 = one-shot), as a [`Zone`] counts it: always 0, no loop. FL Studio Mobile plays a `.dwp` zone once to
-/// its sample's end and then falls silent, even while the note is still held — proven from the owner's FLM
-/// recordings, where the sound ends well before the note does — so no file value enables looping here,
-/// whatever the file claims. (Zones built in code, SFZ regions and user samples, keep the internal counting,
-/// where > 1 loops.) A missing word reads 0 too, so the readers' fallback already agrees.
-fn file_loop_mode(_raw: i32) -> i32 {
-    0 // FL Studio Mobile memainkan zone .dwp sekali sampai habis, lalu diam
-}
-
-/// A [`Zone`]'s loop mode as a `.dwp` file counts it, for [`write`]: a looping zone (> 1) is written as the
-/// file's sustain (1), any other as 0, so a re-saved program keeps the data it was given. Reading no longer
-/// honours it ([`file_loop_mode`]): playback of a file zone is one pass to its end either way, as in FL
-/// Studio Mobile.
-fn written_loop_mode(mode: i32) -> i32 {
-    if mode > 1 { 1 } else { 0 }
-}
-
 /// A `.dwp` that [`read`] takes back: `"DwPr"`, version 38, then tag 1 holding one tag-3 zone per entry (0x1F4, 0x1F6,
 /// 0x1F7, 0x1FD) and tag 2. Each entry is the zone, its sample's file name, the sample's frames (≥ 1, or `read` drops
 /// the zone) and whether it is stereo. The zones play files: no lead-in, no embedded audio, and 0x1F7 says 16-bit
-/// 44100 Hz as factory files do (playback reads neither). Loop modes are written in the file's counting
-/// ([`written_loop_mode`]).
+/// 44100 Hz as factory files do (playback reads neither).
 pub fn write(zones: &[(Zone, &str, u32, bool)]) -> Vec<u8> {
     let record = |tag: u32, data: &[u8]| {
         [
@@ -439,7 +417,7 @@ pub fn write(zones: &[(Zone, &str, u32, bool)]) -> Vec<u8> {
             &(1 + u32::from(*stereo)).to_le_bytes(),
             &16u32.to_le_bytes(),
             &44_100f32.to_le_bytes(),
-            &written_loop_mode(z.loop_mode).to_le_bytes(),
+            &z.loop_mode.to_le_bytes(),
             &z.loop_start.to_le_bytes(),
             &z.loop_end.to_le_bytes(),
             &[0; 8],
@@ -585,7 +563,7 @@ fn cstm_zone(d: &[u8]) -> Zone {
         vel_high: d[4],
         gain: float(5, default.gain),
         pan: float(9, 0.5),
-        loop_mode: word(d, 13).map_or(0, |w| file_loop_mode(i32::from_le_bytes(w))),
+        loop_mode: word(d, 13).map_or(0, i32::from_le_bytes),
         loop_start: u32_at(d, 17).unwrap_or(0),
         loop_end: u32_at(d, 21).unwrap_or(0),
         floats: std::array::from_fn(|i| float(25 + 4 * i, default.floats[i])),
@@ -679,23 +657,5 @@ mod tests {
         let sample = zones[0].decode().expect("embedded audio decodes");
         assert_eq!(sample.sample_rate, 22_050);
         assert_eq!(sample.frames(), 1000);
-    }
-
-    /// The file counts loop modes 0 = none, 1 = sustain, 2 = one-shot, but no file value enables a loop
-    /// on read: FL Studio Mobile plays a file zone once to its end. Writing still counts a looping zone
-    /// as the file's sustain (1), so the data survives even though playback ignores it.
-    #[test]
-    fn file_loop_modes_translate_at_both_boundaries() {
-        assert_eq!(file_loop_mode(0), 0);
-        assert_eq!(file_loop_mode(1), 0);
-        assert_eq!(file_loop_mode(2), 0);
-        // An unknown file value is no loop too, as a missing word is.
-        assert_eq!(file_loop_mode(7), 0);
-        assert_eq!(file_loop_mode(-1), 0);
-        assert_eq!(written_loop_mode(0), 0);
-        assert_eq!(written_loop_mode(2), 1);
-        assert_eq!(written_loop_mode(1), 0);
-        // A written sustain reads back as no loop: the file keeps the data, playback plays one pass.
-        assert_eq!(file_loop_mode(written_loop_mode(2)), 0);
     }
 }
