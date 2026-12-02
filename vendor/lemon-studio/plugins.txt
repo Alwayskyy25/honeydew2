@@ -25,6 +25,9 @@ lemon-peak-controller
 citrus
 lemon-drum-sampler
 lemon-slicer
+# Honeydew's own plugins, not from upstream: the sync scripts must never delete these.
+lemon-newtone
+lemon-harmor
 os-engine/src/clock.rs
 os-engine/src/envelope.rs
 os-engine/src/laws.rs
