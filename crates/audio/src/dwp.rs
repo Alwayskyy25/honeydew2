@@ -133,7 +133,8 @@ struct Format {
 
 #[derive(Clone, Copy, Debug)]
 enum Embedded<'a> {
-    /// 0x205: interleaved PCM, 16-bit LE below 4 bytes per sample, else `f32`.
+    /// 0x205: planar PCM (all of the left channel, then all of the right, as FL Studio writes it), 16-bit LE below 4
+    /// bytes per sample, else `f32`.
     Pcm(&'a [u8]),
     /// 0x206: a FLAC stream, with or without a leading `u64` length.
     Flac(&'a [u8]),
@@ -215,6 +216,11 @@ impl DwpZone<'_> {
                 Source::flac(path, start, end, u64::from(self.lead_in), limit)
             }
             Embedded::Pcm(data) => {
+                // Stereo is planar (see `pcm`), which the streamer's interleaved PCM layout cannot read: it decodes into
+                // memory instead, as `None` here means.
+                if self.format?.channels != 1 {
+                    return None;
+                }
                 // As `pcm` reads it.
                 let format = self.format?;
                 let channels = format.channels as usize;
@@ -241,7 +247,9 @@ impl DwpZone<'_> {
     }
 }
 
-/// Interleaved PCM: the lead-in and 0x1F7's frames at most, `None` when that is more than `max_frames`.
+/// Planar PCM, as a `.dwp` stores it: each channel's frames in one block, the left block first, the right block after
+/// it (reading it interleaved plays the left channel at double speed, then the right). The lead-in and 0x1F7's frames at
+/// most, `None` when that is more than `max_frames`.
 fn pcm(bytes: &[u8], format: Format, lead_in: u32, max_frames: usize) -> Option<SampleData> {
     let channels = format.channels as usize;
     let wide = bytes.len() as u64 / (format.frames * channels as u64) >= 4;
@@ -250,11 +258,12 @@ fn pcm(bytes: &[u8], format: Format, lead_in: u32, max_frames: usize) -> Option<
     if !(1.0..=u32::MAX as f32).contains(&rate) {
         return None;
     }
-    let wanted = u64::from(lead_in) + format.frames;
-    let frames = bytes
-        .chunks_exact(width * channels)
-        .take(usize::try_from(wanted).unwrap_or(usize::MAX));
-    if frames.len() > max_frames {
+    // Frames a channel's block holds.
+    let total = bytes.len() / (width * channels);
+    let wanted = usize::try_from(u64::from(lead_in) + format.frames)
+        .unwrap_or(usize::MAX)
+        .min(total);
+    if wanted > max_frames {
         return None;
     }
     let value = |b: &[u8]| {
@@ -265,9 +274,10 @@ fn pcm(bytes: &[u8], format: Format, lead_in: u32, max_frames: usize) -> Option<
         }
     };
     let channel = |c: usize| -> std::sync::Arc<[f32]> {
-        frames
-            .clone()
-            .map(|frame| value(&frame[c * width..]))
+        bytes[c * total * width..]
+            .chunks_exact(width)
+            .take(wanted)
+            .map(&value)
             .collect()
     };
     let left = channel(0);

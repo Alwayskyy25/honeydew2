@@ -212,13 +212,13 @@ fn embedded_pcm_is_16_bit_below_4_bytes_per_sample_else_float() {
         format(6, 1, 32_000.0, (0, 0, 0)),
         pcm16(&samples),
     ]);
-    // 16-bit stereo, interleaved.
+    // 16-bit stereo, planar: the left block, then the right.
     let stereo = zone(&[
         format(2, 2, 44_100.0, (0, 0, 0)),
-        pcm16(&[100, -100, 200, -200]),
+        pcm16(&[100, 200, -100, -200]),
     ]);
     // Float stereo: 32 bytes for 4 frames · 2 channels is 4 bytes per sample.
-    let data: Vec<u8> = [0.5f32, -0.5, 0.25, -0.25, f32::NAN, 1.0, 0.0, 0.0]
+    let data: Vec<u8> = [0.5f32, 0.25, f32::NAN, 0.0, -0.5, -0.25, 1.0, 0.0]
         .iter()
         .flat_map(|s| s.to_le_bytes())
         .collect();

@@ -1,5 +1,6 @@
 Honeydew 0.5.6 fixes Citrus volume envelopes silencing operators, adds built-in presets for every effect, and opens the file picker to the full user library.
 
+- DW Sampler. Stereo samples stored in .dwp programs are now read in their correct channel layout, so their sound no longer repeats in the middle.
 - Library folders. Samples a song references are now also found in the folders registered under Settings → Library folders, by their path or by file name.
 - Loading. Opening a song loads its samples in the background behind the Loading screen with live progress, so playback no longer hitches while samples load.
 - Citrus. A switched-on volume envelope no longer silences operators other than OP1 (#180).
