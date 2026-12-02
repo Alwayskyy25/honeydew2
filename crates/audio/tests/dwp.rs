@@ -164,7 +164,8 @@ fn zones_come_from_tag_3_up_to_tag_2() {
         keys(60, (55, 70), (10, 100), 0.5, 0),
         record(0x1F5, b"Piano C4"),
         record(0x1F6, b"%ILSharedData%\\Pianos\\Piano C4.wav\0junk"),
-        format(1000, 2, 44_100.0, (2, 10, 900)),
+        // The file counts a sustain loop as 1; a zone here counts it as 2 (asserted below).
+        format(1000, 2, 44_100.0, (1, 10, 900)),
         record(0x1F8, &[5; 8]),
         floats([0.3, 0.0, 1.0, 0.6]),
         record(0x204, &[1; 8]),
@@ -194,6 +195,36 @@ fn zones_come_from_tag_3_up_to_tag_2() {
     // No 0x1F4: the zone defaults.
     assert_eq!(zones[1].zone.root, 48);
     assert!(zones[1].embedded() && zones[1].file.is_none());
+}
+
+/// The file counts loop modes 0 = none, 1 = sustain, 2 = one-shot; a zone here loops exactly when
+/// its mode is > 1. Both readers (a program's 0x1F7, a `CSTM` `ZONE`) translate at the boundary, so a
+/// real sustain zone finally loops and a one-shot no longer does; anything else is no loop.
+#[test]
+fn file_loop_modes_read_translated() {
+    let mode_of = |raw: i32| {
+        let bytes = program(&[zone(&[
+            format(100, 1, 44_100.0, (raw, 10, 90)),
+            record(0x1F6, b"a.wav"),
+        ])]);
+        dwp::read(&bytes).expect("a program")[0].zone.loop_mode
+    };
+    assert_eq!(mode_of(0), 0);
+    assert_eq!(mode_of(1), 2);
+    assert_eq!(mode_of(2), 0);
+    assert_eq!(mode_of(7), 0);
+
+    let cstm_mode_of = |raw: i32| {
+        let blob = [
+            &b"10WD"[..],
+            &cstm_zone(b"@L@\0a.wav", 60, 1.0, (raw, 5, 50), [0.0, 1.0, 1.0, 0.1]),
+        ]
+        .concat();
+        Cstm::read(&blob).zones[0].1.loop_mode
+    };
+    assert_eq!(cstm_mode_of(0), 0);
+    assert_eq!(cstm_mode_of(1), 2);
+    assert_eq!(cstm_mode_of(2), 0);
 }
 
 #[test]
@@ -402,7 +433,8 @@ fn cstm_reads_the_program_zones_and_midi() {
             b"@L@\0My Samples/a.wav",
             60,
             0.75,
-            (2, 5, 50),
+            // The blob counts a sustain loop as 1, as a `.dwp` does; the zone reads it as 2.
+            (1, 5, 50),
             [0.1, 1.0, 1.0, 0.2],
         ),
         &chunk(b"ZONE", &[0; 1064]),

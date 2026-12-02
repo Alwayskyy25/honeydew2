@@ -39,8 +39,12 @@ impl HoneydewApp {
                 }));
             }
             None => {
-                self.close_busy();
-                self.song_audio();
+                // Off the web the song's sounds load on a worker behind the loading screen
+                // (`app/song_load.rs`); with no worker to read with, on the spot as before.
+                if !self.start_song_load() {
+                    self.close_busy();
+                    self.song_audio();
+                }
             }
         }
     }

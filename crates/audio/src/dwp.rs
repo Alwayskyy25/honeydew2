@@ -22,6 +22,8 @@ pub struct Zone {
     /// Stored; playback never reads it.
     pub pan: f32,
     /// > 1 loops forward over `loop_start..loop_end` (frames); start = end takes the file's `smpl` loop.
+    /// > A file's own counting differs and is translated at the boundary ([`file_loop_mode`],
+    /// > [`written_loop_mode`]): in a `.dwp`, 1 is the sustain loop and 2 is one-shot.
     pub loop_mode: i32,
     pub loop_start: u32,
     pub loop_end: u32,
@@ -370,7 +372,7 @@ fn zone(data: &[u8]) -> Option<DwpZone<'_>> {
                     return None;
                 }
                 z.format = Some(format);
-                z.zone.loop_mode = word(d, 20).map_or(0, i32::from_le_bytes);
+                z.zone.loop_mode = word(d, 20).map_or(0, |w| file_loop_mode(i32::from_le_bytes(w)));
                 z.zone.loop_start = u32_at(d, 24).unwrap_or(0);
                 z.zone.loop_end = u32_at(d, 28).unwrap_or(0);
             }
@@ -387,10 +389,28 @@ fn zone(data: &[u8]) -> Option<DwpZone<'_>> {
     (z.file.is_some() || z.audio.is_some()).then_some(z)
 }
 
+/// A loop mode as a `.dwp` file counts it (the format doc, JefroB's `dwp.md`: 0 = no loop, 1 = sustain loop,
+/// 2 = one-shot, play to the end), as a [`Zone`] counts it: a zone loops exactly when its mode is > 1, so the
+/// file's sustain (1) becomes 2 and its one-shot (2) becomes 0 — a one-shot here plays to its end with no mode
+/// at all. Any other file value becomes 0, the readers' fallback for a missing word.
+fn file_loop_mode(raw: i32) -> i32 {
+    match raw {
+        1 => 2,
+        _ => 0,
+    }
+}
+
+/// A [`Zone`]'s loop mode as a `.dwp` file counts it, for [`write`]: the inverse of [`file_loop_mode`], so a
+/// re-saved program keeps its sustain loops in FL Studio (a looping zone, > 1, is written 1; any other, 0).
+fn written_loop_mode(mode: i32) -> i32 {
+    if mode > 1 { 1 } else { 0 }
+}
+
 /// A `.dwp` that [`read`] takes back: `"DwPr"`, version 38, then tag 1 holding one tag-3 zone per entry (0x1F4, 0x1F6,
 /// 0x1F7, 0x1FD) and tag 2. Each entry is the zone, its sample's file name, the sample's frames (≥ 1, or `read` drops
 /// the zone) and whether it is stereo. The zones play files: no lead-in, no embedded audio, and 0x1F7 says 16-bit
-/// 44100 Hz as factory files do (playback reads neither).
+/// 44100 Hz as factory files do (playback reads neither). Loop modes are written in the file's counting
+/// ([`written_loop_mode`]).
 pub fn write(zones: &[(Zone, &str, u32, bool)]) -> Vec<u8> {
     let record = |tag: u32, data: &[u8]| {
         [
@@ -417,7 +437,7 @@ pub fn write(zones: &[(Zone, &str, u32, bool)]) -> Vec<u8> {
             &(1 + u32::from(*stereo)).to_le_bytes(),
             &16u32.to_le_bytes(),
             &44_100f32.to_le_bytes(),
-            &z.loop_mode.to_le_bytes(),
+            &written_loop_mode(z.loop_mode).to_le_bytes(),
             &z.loop_start.to_le_bytes(),
             &z.loop_end.to_le_bytes(),
             &[0; 8],
@@ -563,7 +583,7 @@ fn cstm_zone(d: &[u8]) -> Zone {
         vel_high: d[4],
         gain: float(5, default.gain),
         pan: float(9, 0.5),
-        loop_mode: word(d, 13).map_or(0, i32::from_le_bytes),
+        loop_mode: word(d, 13).map_or(0, |w| file_loop_mode(i32::from_le_bytes(w))),
         loop_start: u32_at(d, 17).unwrap_or(0),
         loop_end: u32_at(d, 21).unwrap_or(0),
         floats: std::array::from_fn(|i| float(25 + 4 * i, default.floats[i])),
@@ -657,5 +677,22 @@ mod tests {
         let sample = zones[0].decode().expect("embedded audio decodes");
         assert_eq!(sample.sample_rate, 22_050);
         assert_eq!(sample.frames(), 1000);
+    }
+
+    /// The file counts loop modes 0 = none, 1 = sustain, 2 = one-shot; a zone here loops exactly when
+    /// its mode is > 1, so only the file's sustain becomes a loop, and writing is its inverse.
+    #[test]
+    fn file_loop_modes_translate_at_both_boundaries() {
+        assert_eq!(file_loop_mode(0), 0);
+        assert_eq!(file_loop_mode(1), 2);
+        assert_eq!(file_loop_mode(2), 0);
+        // An unknown file value falls back to no loop, as a missing word does.
+        assert_eq!(file_loop_mode(7), 0);
+        assert_eq!(file_loop_mode(-1), 0);
+        assert_eq!(written_loop_mode(0), 0);
+        assert_eq!(written_loop_mode(2), 1);
+        assert_eq!(written_loop_mode(1), 0);
+        // A sustain zone survives a write/read round trip as a loop.
+        assert_eq!(file_loop_mode(written_loop_mode(2)), 2);
     }
 }

@@ -251,6 +251,67 @@ fn loops_run_forward_over_start_to_end_while_loop_is_on() {
     assert_eq!(play(&mut user, 48, 1.0, 1200)[1100], 0.1);
 }
 
+/// A `.dwp` holding one embedded zone, laid out as the file format writes it; `looping` is the
+/// FILE's counting (0 = none, 1 = sustain, 2 = one-shot), not a zone's.
+fn program_bytes(looping: (i32, u32, u32), samples: &[i16]) -> Vec<u8> {
+    fn record(tag: u32, data: &[u8]) -> Vec<u8> {
+        [
+            &tag.to_le_bytes()[..],
+            &(data.len() as u64).to_le_bytes(),
+            data,
+        ]
+        .concat()
+    }
+    let mut format = (samples.len() as u64).to_le_bytes().to_vec();
+    format.extend(1u32.to_le_bytes());
+    format.extend(16u32.to_le_bytes());
+    format.extend(48_000f32.to_le_bytes());
+    format.extend(looping.0.to_le_bytes());
+    format.extend(looping.1.to_le_bytes());
+    format.extend(looping.2.to_le_bytes());
+    format.extend([0; 8]);
+    let pcm: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let zone = record(
+        3,
+        &[record(0x1F7, &format), record(0x205, &pcm), record(4, &[])].concat(),
+    );
+    let top = [record(6, &[0; 16]), record(1, &zone)].concat();
+    [&b"DwPr"[..], &38u32.to_le_bytes(), &top].concat()
+}
+
+#[test]
+fn a_parsed_sustain_zone_loops_and_a_one_shot_plays_to_its_end() {
+    use honeydew_audio::dwp;
+    // Three DC segments over 1000 frames (0.25, 0.5, 0.75 — exact as 16-bit PCM); the loop, when
+    // it runs, is the middle one, 200..400.
+    let mut samples = vec![8192i16; 200];
+    samples.extend([16384i16; 200]);
+    samples.extend([24576i16; 600]);
+    let parsed = |raw: i32| {
+        let bytes = program_bytes((raw, 200, 400), &samples);
+        let zones = dwp::read(&bytes).expect("a program");
+        let sample = zones[0].decode().expect("embedded audio");
+        zone(Arc::new(sample), zones[0].zone)
+    };
+    // The file's sustain (1) reads as a looping zone: held, the voice wraps inside 200..400, so
+    // the middle segment sounds on and the last is never reached.
+    let mut sustain = sampler(vec![parsed(1)]);
+    let out = play(&mut sustain, 48, 1.0, 3000);
+    assert_eq!(
+        (out[100], out[300], out[500], out[2999]),
+        (0.25, 0.5, 0.5, 0.5)
+    );
+    // The file's one-shot (2) reads as no loop: held, the voice plays straight through its
+    // segments to the sample's end and stops, though the note is still on.
+    let mut one_shot = sampler(vec![parsed(2)]);
+    let out = play(&mut one_shot, 48, 1.0, 1200);
+    assert_eq!(
+        (out[100], out[300], out[500], out[999]),
+        (0.25, 0.5, 0.75, 0.75)
+    );
+    assert_eq!((out[1000], out[1199]), (0.0, 0.0));
+}
+
 #[test]
 fn reverse_plays_from_the_end_and_never_loops() {
     let looping = Zone {

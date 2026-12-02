@@ -1,5 +1,7 @@
 Honeydew 0.5.6 fixes Citrus volume envelopes silencing operators, adds built-in presets for every effect, and opens the file picker to the full user library.
 
+- DW Sampler. .dwp sustain loops now play as written — long notes hold their level instead of fading away, and one-shot zones no longer repeat while a note is held.
+- Loading. Opening a song loads its samples in the background behind the Loading screen with live progress, so playback no longer hitches while samples load.
 - Citrus. A switched-on volume envelope no longer silences operators other than OP1 (#180).
 - Effects. Every effect module now ships built-in presets — 35 banks and 106 presets, including four for the Leveller (#185).
 - File picker. "My Files" shows the full user library — Audio, My MIDI, My Presets, My Racks, My Recordings, My Samples, My Songs, My SoundFonts, My Tracks — like FL Studio Mobile, not just My Samples.
