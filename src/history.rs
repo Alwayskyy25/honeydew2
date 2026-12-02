@@ -103,6 +103,8 @@ impl Snapshot {
             file,
             master_below,
             sections,
+            patterns,
+            last_pattern_id,
             sample_rate,
         } = song;
         let head = Song {
@@ -116,6 +118,8 @@ impl Snapshot {
             file: file.clone(),
             master_below: *master_below,
             sections: sections.clone(),
+            patterns: patterns.clone(),
+            last_pattern_id: *last_pattern_id,
             sample_rate: *sample_rate,
         };
         // The same index first, so that identical channels keep their own.
