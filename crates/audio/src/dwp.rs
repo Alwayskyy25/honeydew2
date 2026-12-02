@@ -22,8 +22,9 @@ pub struct Zone {
     /// Stored; playback never reads it.
     pub pan: f32,
     /// > 1 loops forward over `loop_start..loop_end` (frames); start = end takes the file's `smpl` loop.
-    /// > A file's own counting differs and is translated at the boundary ([`file_loop_mode`],
-    /// > [`written_loop_mode`]): in a `.dwp`, 1 is the sustain loop and 2 is one-shot.
+    /// > A `.dwp` file's own counting never enables a loop ([`file_loop_mode`]): FL Studio Mobile plays a
+    /// > file zone once to its end. Only zones built in code loop; [`write`] still counts a zone's mode as
+    /// > a file does ([`written_loop_mode`]).
     pub loop_mode: i32,
     pub loop_start: u32,
     pub loop_end: u32,
@@ -390,18 +391,19 @@ fn zone(data: &[u8]) -> Option<DwpZone<'_>> {
 }
 
 /// A loop mode as a `.dwp` file counts it (the format doc, JefroB's `dwp.md`: 0 = no loop, 1 = sustain loop,
-/// 2 = one-shot, play to the end), as a [`Zone`] counts it: a zone loops exactly when its mode is > 1, so the
-/// file's sustain (1) becomes 2 and its one-shot (2) becomes 0 — a one-shot here plays to its end with no mode
-/// at all. Any other file value becomes 0, the readers' fallback for a missing word.
-fn file_loop_mode(raw: i32) -> i32 {
-    match raw {
-        1 => 2,
-        _ => 0,
-    }
+/// 2 = one-shot), as a [`Zone`] counts it: always 0, no loop. FL Studio Mobile plays a `.dwp` zone once to
+/// its sample's end and then falls silent, even while the note is still held — proven from the owner's FLM
+/// recordings, where the sound ends well before the note does — so no file value enables looping here,
+/// whatever the file claims. (Zones built in code, SFZ regions and user samples, keep the internal counting,
+/// where > 1 loops.) A missing word reads 0 too, so the readers' fallback already agrees.
+fn file_loop_mode(_raw: i32) -> i32 {
+    0 // FL Studio Mobile memainkan zone .dwp sekali sampai habis, lalu diam
 }
 
-/// A [`Zone`]'s loop mode as a `.dwp` file counts it, for [`write`]: the inverse of [`file_loop_mode`], so a
-/// re-saved program keeps its sustain loops in FL Studio (a looping zone, > 1, is written 1; any other, 0).
+/// A [`Zone`]'s loop mode as a `.dwp` file counts it, for [`write`]: a looping zone (> 1) is written as the
+/// file's sustain (1), any other as 0, so a re-saved program keeps the data it was given. Reading no longer
+/// honours it ([`file_loop_mode`]): playback of a file zone is one pass to its end either way, as in FL
+/// Studio Mobile.
 fn written_loop_mode(mode: i32) -> i32 {
     if mode > 1 { 1 } else { 0 }
 }
@@ -679,20 +681,21 @@ mod tests {
         assert_eq!(sample.frames(), 1000);
     }
 
-    /// The file counts loop modes 0 = none, 1 = sustain, 2 = one-shot; a zone here loops exactly when
-    /// its mode is > 1, so only the file's sustain becomes a loop, and writing is its inverse.
+    /// The file counts loop modes 0 = none, 1 = sustain, 2 = one-shot, but no file value enables a loop
+    /// on read: FL Studio Mobile plays a file zone once to its end. Writing still counts a looping zone
+    /// as the file's sustain (1), so the data survives even though playback ignores it.
     #[test]
     fn file_loop_modes_translate_at_both_boundaries() {
         assert_eq!(file_loop_mode(0), 0);
-        assert_eq!(file_loop_mode(1), 2);
+        assert_eq!(file_loop_mode(1), 0);
         assert_eq!(file_loop_mode(2), 0);
-        // An unknown file value falls back to no loop, as a missing word does.
+        // An unknown file value is no loop too, as a missing word is.
         assert_eq!(file_loop_mode(7), 0);
         assert_eq!(file_loop_mode(-1), 0);
         assert_eq!(written_loop_mode(0), 0);
         assert_eq!(written_loop_mode(2), 1);
         assert_eq!(written_loop_mode(1), 0);
-        // A sustain zone survives a write/read round trip as a loop.
-        assert_eq!(file_loop_mode(written_loop_mode(2)), 2);
+        // A written sustain reads back as no loop: the file keeps the data, playback plays one pass.
+        assert_eq!(file_loop_mode(written_loop_mode(2)), 0);
     }
 }
