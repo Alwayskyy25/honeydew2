@@ -7,6 +7,7 @@ pub mod chords;
 mod drum_kit;
 mod file;
 mod lane;
+mod pattern;
 pub mod plugin;
 pub mod points;
 mod rack;
@@ -24,6 +25,7 @@ pub use file::{
 };
 pub use lane::MAX_PLAYS_A_PIXEL;
 pub use lane::{AutomationTarget, Clip, DrumGrid, Event, Lane, LaneKind};
+pub use pattern::{Pattern, PatternMember};
 pub use rack::{CommonParams, ModuleInstance, Rack};
 pub use section::Section;
 pub use tempo::{
@@ -237,6 +239,12 @@ pub struct Song {
     pub master_below: Option<i32>,
     /// The song's sections (Honeydew's own, #80), in the order they were made: `HDSe`s in the file.
     pub sections: Vec<Section>,
+    /// The song's pattern containers (Honeydew's own): named groups of existing clips across channels,
+    /// `HDPt`s in the file, which FL Studio Mobile skips. Playback never reads them ([`Pattern`]).
+    pub patterns: Vec<Pattern>,
+    /// The last pattern id given out (ids start at 1; 0 = none), never reused, as a lane's
+    /// [`last_clip_id`](Lane::last_clip_id). Raised on load to cover the ids a file holds.
+    pub last_pattern_id: u32,
     /// The project's sample rate (PR #87, Honeydew's own: an `HDSR` in the file), one of [`SAMPLE_RATES`], or 0 to
     /// follow the output's own rate (the default, as before). The live output asks for it, and may fall back to the
     /// device's rate; a render runs at it.
@@ -259,6 +267,8 @@ impl Default for Song {
             file: SongFileState::default(),
             master_below: None,
             sections: Vec::new(),
+            patterns: Vec::new(),
+            last_pattern_id: 0,
             sample_rate: 0,
         }
     }
@@ -406,6 +416,8 @@ impl Song {
                 c.output_bus = output_bus(&c.file.sends, &buses);
             }
         }
+        // Its clips are gone: pattern members that named them are pruned.
+        self.validate_patterns();
     }
 
     /// The channels' indices in rack order: the file's `RACK` order, which is the rack and mixer order. By kind

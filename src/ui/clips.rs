@@ -427,6 +427,9 @@ struct Drag {
     /// once every clip is back on its own track, so a drag back where it started changed nothing (no clip id, no
     /// undo step).
     before: Option<(Vec<ClipRef>, Vec<TrackLane>)>,
+    /// The drag is a pattern block's ([`crate::ui::pattern_block`]): its clips move together along the
+    /// timeline only, never between tracks — a member's track is part of the pattern.
+    pattern: bool,
 }
 
 /// A track (channel, lane) and its lane.
@@ -711,6 +714,8 @@ impl Clips {
         if let Some((b, dimmed)) = outline {
             paint_outline(&painter, &app.cx, b, dimmed);
         }
+        // Pattern brackets over the clips they group ([`crate::ui::pattern_block`]).
+        crate::ui::pattern_block::paint_brackets(&painter, &app.cx, app.song, rows, axis, m);
         self.line_slot = Some(painter.add(egui::Shape::Noop));
         // The selection overlay: one pulsing `text` box over every selected clip, gaps included, no outline. While a
         // marquee is live it is the only box drawn: the selection shows on its release; its frame still takes touches
@@ -1297,21 +1302,40 @@ impl Clips {
         (pressed && tap != Some(Tap::Away), nav)
     }
 
-    /// Starts dragging the selected clip's `part` from the press at `press`.
+    /// Starts dragging the selected clip's `part` from the press at `press`. A clip in a pattern drags
+    /// the whole block: every member clip moves with it, as a group drag moves its group.
     fn start(&mut self, app: &AppCtx, part: Part, press: Option<Pos2>, axis: TimeAxis) {
         let clip = self
             .selected
             .zip(self.selected.and_then(|r| find(app.song, r)));
         if let (Some((r, clip)), Some(press)) = (clip, press) {
+            let (clips, pattern) = match crate::ui::pattern_block::pattern_of(app.song, r) {
+                Some(id) => {
+                    let refs = (app.song.pattern(id)).map_or_else(Vec::new, |pattern| {
+                        crate::ui::pattern_block::member_refs(app.song, pattern)
+                    });
+                    let clips: Vec<(ClipRef, Span, Span)> = refs
+                        .iter()
+                        .filter_map(|&m| find(app.song, m).map(|c| (m, Span::of(c), Span::of(c))))
+                        .collect();
+                    if clips.len() > 1 {
+                        (clips, true)
+                    } else {
+                        (vec![(r, Span::of(clip), Span::of(clip))], !clips.is_empty())
+                    }
+                }
+                None => (vec![(r, Span::of(clip), Span::of(clip))], false),
+            };
             self.drag = Some(Drag {
                 part,
-                clips: vec![(r, Span::of(clip), Span::of(clip))],
+                clips,
                 from: axis.tick(press.x),
                 edited: false,
                 y: press.y,
                 rows_down: 0,
                 visit: None,
                 before: None,
+                pattern,
             });
         }
     }
@@ -1330,6 +1354,7 @@ impl Clips {
             rows_down: 0,
             visit: None,
             before: None,
+            pattern: false,
         });
     }
 
@@ -1372,9 +1397,12 @@ impl Clips {
             }
             return;
         }
-        // The rows first: the spans below go to the clips where they are now.
+        // The rows first: the spans below go to the clips where they are now. A pattern block never
+        // changes tracks: its members stay on theirs.
         let mut moved = false;
-        if let (Part::Body, Some(pos)) = (drag.part, pos) {
+        if let (Part::Body, Some(pos)) = (drag.part, pos)
+            && !drag.pattern
+        {
             let tracks = track_rows(app.song, app.settings.show_hidden_tracks);
             let index = |y: f32| {
                 let row = rows.iter().min_by(|a, b| {
@@ -1570,6 +1598,8 @@ impl Clips {
                 delete_clip(lane, r.id);
             }
         }
+        // A deleted clip leaves any pattern it was in (the pattern may dissolve with it).
+        app.song.validate_patterns();
         self.deselect();
         self.emptied = emptied(app.song, targets);
         app.song_edited(true);
@@ -1628,7 +1658,7 @@ impl Clips {
         };
         let playhead = app.snapshot.map_or(0, |s| s.transport_tick);
         let clips: Vec<&Clip> = targets.iter().filter_map(|&r| find(app.song, r)).collect();
-        let (name, items) = match self.page {
+        let (name, mut items) = match self.page {
             MorePage::Main => (
                 "clip_more",
                 more_items(&clips, playhead, can_combine(app.song, &targets)),
@@ -1636,6 +1666,21 @@ impl Clips {
             MorePage::Chop => ("clip_chop", chop_items()),
             MorePage::Tempo(bpm) => ("clip_tempo", tempo_items(bpm, app.song.tempo_bpm)),
         };
+        // Pattern containers, under the clip's own items: make one from the targets, or open / dissolve
+        // the one the first target belongs to.
+        if self.page == MorePage::Main {
+            let row = items.len();
+            let member = crate::ui::pattern_block::pattern_of(app.song, first).is_some();
+            items.push(PopupItem::new(MoreOp::MakePattern, 0, row, "Make pattern"));
+            items.push(PopupItem {
+                disabled: !member,
+                ..PopupItem::new(MoreOp::OpenPattern, 0, row + 1, "Open pattern")
+            });
+            items.push(PopupItem {
+                disabled: !member,
+                ..PopupItem::new(MoreOp::DissolvePattern, 0, row + 2, "Dissolve pattern")
+            });
+        }
         let result = popup::show(
             ui.ctx(),
             Id::new(name),
@@ -1674,9 +1719,33 @@ impl Clips {
                 self.set_selection(combined);
             }
         }
+        // A pattern made from the targets becomes the selection (its member clips, as a group).
+        if result.selected == Some(MoreOp::MakePattern)
+            && let Some(id) = crate::ui::pattern_block::make_pattern(app.song, &targets)
+        {
+            edited = true;
+            if let Some(pattern) = app.song.pattern(id) {
+                let refs = crate::ui::pattern_block::member_refs(app.song, pattern);
+                self.set_selection(refs);
+            }
+        }
+        if result.selected == Some(MoreOp::DissolvePattern)
+            && let Some(id) = crate::ui::pattern_block::pattern_of(app.song, first)
+        {
+            edited |= app.song.dissolve_pattern(id);
+        }
         edited |= self.audio_page(app, first, center, result.selected);
         if edited {
             app.song_edited(true);
+        }
+        // `Open pattern`: the pattern's first member's editor, where the other members show as ghosts.
+        if result.selected == Some(MoreOp::OpenPattern)
+            && let Some(id) = crate::ui::pattern_block::pattern_of(app.song, first)
+            && let Some(pattern) = app.song.pattern(id)
+            && let Some(&first_member) =
+                crate::ui::pattern_block::member_refs(app.song, pattern).first()
+        {
+            return Some(first_member.edit());
         }
         (result.selected == Some(MoreOp::ReplaceSample))
             .then(|| Nav::Open(Overlay::ReplaceSamplePicker(first.into())))
@@ -3112,6 +3181,11 @@ pub enum MoreOp {
     TempoHalf,
     TempoDouble,
     TempoMatch,
+    /// Pattern containers ([`crate::ui::pattern_block`]): group the targets into a new pattern, open the
+    /// pattern the first target belongs to (its first member's editor), dissolve that pattern.
+    MakePattern,
+    OpenPattern,
+    DissolvePattern,
 }
 
 /// What the `More...` dropdown shows: its menu, or the page a menu item opened in its place.
@@ -5663,6 +5737,7 @@ mod tests {
             rows_down: 0,
             visit: None,
             before: None,
+            pattern: false,
         };
         let scaling = drag(Part::Scale, vec![(r, span(4.0), span(6.0))]);
         assert_eq!(scaling.preview_scale(r), 1.5);

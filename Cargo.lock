@@ -1982,6 +1982,8 @@ dependencies = [
  "lemon-filter",
  "lemon-flanger",
  "lemon-formula-controller",
+ "lemon-harmor",
+ "lemon-newtone",
  "lemon-parametric-eq-2",
  "lemon-peak-controller",
  "lemon-phaser",
@@ -2436,6 +2438,39 @@ dependencies = [
  "nih_plug",
  "os-engine",
  "os-plugkit",
+]
+
+[[package]]
+name = "lemon-harmor"
+version = "0.0.1"
+dependencies = [
+ "honeydew-audio",
+ "nih_plug",
+ "os-engine",
+ "os-hostlink",
+ "os-model",
+ "os-plugkit",
+ "os-theme",
+ "os-ui",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lemon-newtone"
+version = "0.0.1"
+dependencies = [
+ "honeydew-audio",
+ "host-rfd",
+ "nih_plug",
+ "os-hostlink",
+ "os-plugkit",
+ "os-theme",
+ "os-ui",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

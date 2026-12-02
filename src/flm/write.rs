@@ -72,6 +72,27 @@ pub fn write(song: &Song) -> Result<Vec<u8>, FlmError> {
             writer.vstr32(section.name.as_bytes())
         })?;
     }
+    // Honeydew's pattern containers: an `HDPt` each — `u32` id, `f32` hue, `vstr32` name, `u32` member count,
+    // then a member each (`i32` channel id, `u32` lane index, `u8` lane kind, `i32` automation target
+    // instance and param, `u32` clip id) — which a reader that does not know it skips as an unknown chunk.
+    // Only when the song has patterns, so a patternless song's bytes are unchanged.
+    for pattern in &song.patterns {
+        writer.chunk(*b"HDPt", |writer| {
+            writer.u32(pattern.id)?;
+            writer.f32(pattern.hue)?;
+            writer.vstr32(pattern.name.as_bytes())?;
+            writer.u32(pattern.members.len() as u32)?;
+            for member in &pattern.members {
+                writer.i32(member.channel)?;
+                writer.u32(member.lane as u32)?;
+                writer.u8(member.kind as u8)?;
+                writer.i32(member.target.0)?;
+                writer.i32(member.target.1)?;
+                writer.u32(member.clip)?;
+            }
+            Ok(())
+        })?;
+    }
     // The project sample rate (PR #87): an `HDSR`, `u32` Hz, only when the song has one (0 follows the output).
     if song.sample_rate != 0 {
         writer.chunk(*b"HDSR", |writer| writer.u32(song.sample_rate))?;
