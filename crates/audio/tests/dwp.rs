@@ -164,9 +164,7 @@ fn zones_come_from_tag_3_up_to_tag_2() {
         keys(60, (55, 70), (10, 100), 0.5, 0),
         record(0x1F5, b"Piano C4"),
         record(0x1F6, b"%ILSharedData%\\Pianos\\Piano C4.wav\0junk"),
-        // The file counts a sustain loop as 1; a zone read from a file never loops (asserted below),
-        // though its loop points are kept as stored.
-        format(1000, 2, 44_100.0, (1, 10, 900)),
+        format(1000, 2, 44_100.0, (2, 10, 900)),
         record(0x1F8, &[5; 8]),
         floats([0.3, 0.0, 1.0, 0.6]),
         record(0x204, &[1; 8]),
@@ -189,43 +187,13 @@ fn zones_come_from_tag_3_up_to_tag_2() {
         (60, 55, 70, 10, 100)
     );
     assert_eq!((z.gain, z.pan), (0.5, 0.25));
-    assert_eq!((z.loop_mode, z.loop_start, z.loop_end), (0, 10, 900));
+    assert_eq!((z.loop_mode, z.loop_start, z.loop_end), (2, 10, 900));
     assert_eq!(z.floats, [0.3, 0.0, 1.0, 0.6]);
     assert_eq!(z.attack_release(), (0.3, 0.6));
 
     // No 0x1F4: the zone defaults.
     assert_eq!(zones[1].zone.root, 48);
     assert!(zones[1].embedded() && zones[1].file.is_none());
-}
-
-/// The file counts loop modes 0 = none, 1 = sustain, 2 = one-shot, but both readers (a program's
-/// 0x1F7, a `CSTM` `ZONE`) read every value as no loop: FL Studio Mobile plays a `.dwp` zone once to
-/// its sample's end and then falls silent, so a file zone never loops here either.
-#[test]
-fn file_loop_modes_read_translated() {
-    let mode_of = |raw: i32| {
-        let bytes = program(&[zone(&[
-            format(100, 1, 44_100.0, (raw, 10, 90)),
-            record(0x1F6, b"a.wav"),
-        ])]);
-        dwp::read(&bytes).expect("a program")[0].zone.loop_mode
-    };
-    assert_eq!(mode_of(0), 0);
-    assert_eq!(mode_of(1), 0);
-    assert_eq!(mode_of(2), 0);
-    assert_eq!(mode_of(7), 0);
-
-    let cstm_mode_of = |raw: i32| {
-        let blob = [
-            &b"10WD"[..],
-            &cstm_zone(b"@L@\0a.wav", 60, 1.0, (raw, 5, 50), [0.0, 1.0, 1.0, 0.1]),
-        ]
-        .concat();
-        Cstm::read(&blob).zones[0].1.loop_mode
-    };
-    assert_eq!(cstm_mode_of(0), 0);
-    assert_eq!(cstm_mode_of(1), 0);
-    assert_eq!(cstm_mode_of(2), 0);
 }
 
 #[test]
@@ -434,9 +402,7 @@ fn cstm_reads_the_program_zones_and_midi() {
             b"@L@\0My Samples/a.wav",
             60,
             0.75,
-            // The blob counts a sustain loop as 1, as a `.dwp` does; the zone reads it as no loop,
-            // though the loop points are kept as stored.
-            (1, 5, 50),
+            (2, 5, 50),
             [0.1, 1.0, 1.0, 0.2],
         ),
         &chunk(b"ZONE", &[0; 1064]),
@@ -466,7 +432,7 @@ fn cstm_reads_the_program_zones_and_midi() {
             zone.loop_start,
             zone.loop_end
         ),
-        (0.75, 0.5, 0, 5, 50)
+        (0.75, 0.5, 2, 5, 50)
     );
     assert_eq!(zone.floats, [0.1, 1.0, 1.0, 0.2]);
     assert_eq!(
@@ -714,17 +680,10 @@ fn a_written_program_reads_back() {
     ]);
     let zones = dwp::read(&bytes).expect("a program");
     let got: Vec<_> = zones.iter().map(|z| (z.zone, z.file.as_deref())).collect();
-    // Everything round-trips as written, loop points included — except the loop mode itself: the
-    // file holds the piano's loop as its sustain (1), and a zone read from a file never loops, so it
-    // comes back 0. Playback of a file zone is one pass to its end either way.
-    let read_back = Zone {
-        loop_mode: 0,
-        ..piano
-    };
     assert_eq!(
         got,
         [
-            (read_back, Some("Piano C4 v1.flac")),
+            (piano, Some("Piano C4 v1.flac")),
             (high, Some("Piano C5 v1.flac"))
         ]
     );

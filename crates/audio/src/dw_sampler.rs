@@ -69,23 +69,6 @@ const KILL_SECONDS: f32 = 0.001;
 const MAX_CUTOFF: f32 = 0.49;
 /// A zone gain is linear and kept within 0..16, so a hostile file cannot blow up the mix.
 const MAX_ZONE_GAIN: f32 = 16.0;
-/// The frames of loop tail a wrap crossfades into the loop's head (sample frames: about
-/// 2.7 ms at 48 kHz), capped at a quarter of the loop so short loops keep most of their
-/// cycle. A `.dwp` zone carries no crossfade value (see `dwp.rs`: every field is spoken
-/// for), so the window is fixed.
-const LOOP_FADE: f64 = 128.0;
-
-/// The crossfade window of the loop `start..end`: [`LOOP_FADE`], or a quarter of the loop
-/// when that is less, so the wrap's steady cycle `end - start - fade` stays positive.
-fn loop_fade(start: f64, end: f64) -> f64 {
-    (0.25 * (end - start)).min(LOOP_FADE)
-}
-
-/// Equal-power gains at `u` through a crossfade, (tail, head): all tail at 0, all head at 1.
-fn fade_gains(u: f64) -> (f32, f32) {
-    let angle = 0.5 * PI * u as f32;
-    (angle.cos(), angle.sin())
-}
 
 /// A zone with its sample, decoded or streamed from disk ([`crate::stream`]), as the engine hands it over.
 #[derive(Clone, Debug)]
@@ -890,13 +873,7 @@ impl Instrument for DwSampler {
                     if let Some((start, end)) = looped
                         && voice.pos >= end
                     {
-                        // The wrap lands past the loop's head by the crossfade window: the reads in
-                        // the window before `end` have already faded the tail into the head up to
-                        // there (see `read`), so the landing continues that head read and the seam
-                        // is continuous even where the loop's points are not level-matched. A
-                        // pass's steady cycle is therefore `end - start - fade`.
-                        let fade = loop_fade(start, end);
-                        voice.pos = start + fade + (voice.pos - end) % ((end - start) - fade);
+                        voice.pos = start + (voice.pos - start) % (end - start);
                         // A wrap reads the loop from its start: its head, then a new segment, unless it is all in
                         // memory.
                         let (from, to) = (start as usize, end.ceil() as usize);
@@ -992,35 +969,6 @@ fn read_disk(
     pos: f64,
     looped: Option<(f64, f64)>,
 ) -> Option<(f32, f32)> {
-    let tail = read_disk_curve(rings, voice, pos, looped)?;
-    let Some((start, end)) = looped else {
-        return Some(tail);
-    };
-    let fade = loop_fade(start, end);
-    let until = end - pos;
-    if !(0.0..fade).contains(&until) {
-        return Some(tail);
-    }
-    // The loop's last `fade` frames (see `read`): the tail fades out as the head fades in.
-    // The head frames are a head's or the ring's to give; without them the tail plays
-    // unfaded rather than not at all.
-    let Some(head) = read_disk_curve(rings, voice, start + (fade - until), looped) else {
-        return Some(tail);
-    };
-    let (tail_gain, head_gain) = fade_gains((fade - until) / fade);
-    Some((
-        tail_gain * tail.0 + head_gain * head.0,
-        tail_gain * tail.1 + head_gain * head.1,
-    ))
-}
-
-/// The curve read [`read_disk`] crossfades over: `None` when a frame is not there yet.
-fn read_disk_curve(
-    rings: &Rings,
-    voice: usize,
-    pos: f64,
-    looped: Option<(f64, f64)>,
-) -> Option<(f32, f32)> {
     let i = pos as usize;
     let t = (pos - i as f64) as f32;
     let [a, b, c, d] = cubic_frames(i, looped, None);
@@ -1047,33 +995,7 @@ fn read_disk_curve(
 
 /// The sample at `pos` by cubic interpolation; inside a loop the neighbours wrap (see
 /// [`cubic_frames`]). Mono returns the same value twice.
-///
-/// Inside a loop's last [`loop_fade`] frames the read crossfades: the tail fades out as
-/// the loop's head fades in (equal power), the head read at the position the wrap will
-/// land on (`start + fade` — see the wrap in `process`). At the wrap the output has
-/// wholly become that head read, so it continues exactly: the seam is continuous even
-/// where a file's loop points are not level- or phase-matched, which factory loops
-/// routinely are not. Outside that window the read is the plain curve.
 fn read(sample: &SampleData, pos: f64, looped: Option<(f64, f64)>) -> (f32, f32) {
-    let tail = read_curve(sample, pos, looped);
-    let Some((start, end)) = looped else {
-        return tail;
-    };
-    let fade = loop_fade(start, end);
-    let until = end - pos;
-    if !(0.0..fade).contains(&until) {
-        return tail;
-    }
-    let head = read_curve(sample, start + (fade - until), looped);
-    let (tail_gain, head_gain) = fade_gains((fade - until) / fade);
-    (
-        tail_gain * tail.0 + head_gain * head.0,
-        tail_gain * tail.1 + head_gain * head.1,
-    )
-}
-
-/// The curve read [`read`] crossfades over.
-fn read_curve(sample: &SampleData, pos: f64, looped: Option<(f64, f64)>) -> (f32, f32) {
     let i = pos as usize;
     let t = (pos - i as f64) as f32;
     let frames = cubic_frames(i, looped, Some(sample.left.len().saturating_sub(1)));
@@ -1116,22 +1038,6 @@ mod tests {
         // into its first, where linear would read 27.5.
         let looped = sample(vec![10.0, 20.0, 30.0, 40.0]);
         assert_eq!(read(&looped, 2.25, Some((1.0, 3.0))).0, 28.4375);
-        // The loop's last fade frames (a quarter of the loop, under the cap) crossfade
-        // into its head: at the window's first frame the read is still the plain curve
-        // across the seam, and just before the loop's end it has wholly become the head
-        // read at the wrap's landing point, so the wrap continues it.
-        let seam = sample(vec![0.0, 10.0, 20.0, 40.0]);
-        let at = |pos: f64| read(&seam, pos, Some((1.0, 3.0))).0;
-        assert_eq!(at(2.5), 15.0);
-        let wide = sample(vec![0.0, 10.0, 20.0, 30.0, 40.0]);
-        let at = |pos: f64| read(&wide, pos, Some((1.0, 4.0))).0;
-        // The fade is 0.75: the landing is 1.75, the loop's end is 4.
-        assert!(
-            (at(3.999) - at(1.75)).abs() < 0.05,
-            "{} vs {}",
-            at(3.999),
-            at(1.75)
-        );
     }
 
     #[test]
