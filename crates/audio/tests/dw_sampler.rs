@@ -287,10 +287,11 @@ fn program_bytes(looping: (i32, u32, u32), samples: &[i16]) -> Vec<u8> {
 }
 
 #[test]
-fn a_parsed_sustain_zone_loops_and_a_one_shot_plays_to_its_end() {
+fn parsed_file_zones_play_once_to_their_end() {
     use honeydew_audio::dwp;
-    // Three DC segments over 1000 frames (0.25, 0.5, 0.75 — exact as 16-bit PCM); the loop, when
-    // it runs, is the middle one, 200..400.
+    // Three DC segments over 1000 frames (0.25, 0.5, 0.75 — exact as 16-bit PCM); the file's loop
+    // points name the middle segment, 200..400, but a zone read from a file never loops: FL Studio
+    // Mobile plays it once to its end and then falls silent, as Honeydew now does.
     let mut samples = vec![8192i16; 200];
     samples.extend([16384i16; 200]);
     samples.extend([24576i16; 600]);
@@ -300,23 +301,18 @@ fn a_parsed_sustain_zone_loops_and_a_one_shot_plays_to_its_end() {
         let sample = zones[0].decode().expect("embedded audio");
         zone(Arc::new(sample), zones[0].zone)
     };
-    // The file's sustain (1) reads as a looping zone: held, the voice wraps inside 200..400, so
-    // the middle segment sounds on and the last is never reached.
-    let mut sustain = sampler(vec![parsed(1)]);
-    let out = play(&mut sustain, 48, 1.0, 3000);
-    assert_eq!(
-        (out[100], out[300], out[500], out[2999]),
-        (0.25, 0.5, 0.5, 0.5)
-    );
-    // The file's one-shot (2) reads as no loop: held, the voice plays straight through its
-    // segments to the sample's end and stops, though the note is still on.
-    let mut one_shot = sampler(vec![parsed(2)]);
-    let out = play(&mut one_shot, 48, 1.0, 1200);
-    assert_eq!(
-        (out[100], out[300], out[500], out[999]),
-        (0.25, 0.5, 0.75, 0.75)
-    );
-    assert_eq!((out[1000], out[1199]), (0.0, 0.0));
+    // The file's sustain (1) and its one-shot (2) play exactly alike: held, the voice plays straight
+    // through its segments to the sample's end and stops, though the note is still on.
+    for raw in [1, 2] {
+        let mut dw = sampler(vec![parsed(raw)]);
+        let out = play(&mut dw, 48, 1.0, 1200);
+        assert_eq!(
+            (out[100], out[300], out[500], out[999]),
+            (0.25, 0.5, 0.75, 0.75),
+            "file loop mode {raw}"
+        );
+        assert_eq!((out[1000], out[1199]), (0.0, 0.0), "file loop mode {raw}");
+    }
 }
 
 #[test]
