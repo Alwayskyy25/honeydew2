@@ -333,9 +333,15 @@ pub(crate) fn resolve_in(
 /// (Rizky, 2026-11-30): where the file the path names is not there, the library's own file of the
 /// same name stands in for it, as FLM puts in the sample it finds by name in its data. Only ever a
 /// file inside the same roots — a song still reads nothing outside its library.
+///
+/// The library folders the user added in SETTINGS (`library`, in the order added) are roots of
+/// the library too (Rizky, 2026-12-02): a project whose samples sit in one finds them at the
+/// same relative path there, and only then by name — the library's own roots keep their places
+/// ahead of the added folders at both steps.
 pub(crate) fn resolve_sample_in(
     user: Option<&Path>,
     content: Option<&Path>,
+    library: &[PathBuf],
     path: &ContentPath,
     by_name: &ByName,
 ) -> Option<PathBuf> {
@@ -351,13 +357,37 @@ pub(crate) fn resolve_sample_in(
     if built_in(path).is_some() || !ProjectFiles::stays_inside(Path::new(relative)) {
         return exact;
     }
-    by_name.find(user, content, path).or(exact)
+    if let Some(found) = exact_in_library(library, Path::new(relative)) {
+        return Some(found);
+    }
+    by_name.find(user, content, library, path).or(exact)
+}
+
+/// The file `relative` names under one of the library folders `library`, in the order added:
+/// the first that is a file there, with no link leading out of its folder (the `@R@` guard in
+/// [`resolve_in`]: where the file really is must be in the folder, every link followed; the
+/// folder itself may be a link, as the content folder may).
+fn exact_in_library(library: &[PathBuf], relative: &Path) -> Option<PathBuf> {
+    for root in library {
+        let path = root.join(relative);
+        if !path.is_file() {
+            continue;
+        }
+        let (Ok(real), Ok(at)) = (path.canonicalize(), root.canonicalize()) else {
+            continue;
+        };
+        if inside(&real, &at, FOLD_CASE) {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// The library's files by name, for [`resolve_sample_in`]'s fallback: every regular file under the
-/// user and content roots, keyed by lower-cased file name. Built on the first miss and rebuilt
-/// when a root's top level changes (a folder copied in, a download landed), so a reader keeps its
-/// own for its lifetime. Links are never followed: every file in it is physically inside a root.
+/// user and content roots, and under the library folders the user added, keyed by lower-cased
+/// file name. Built on the first miss and rebuilt when a root's top level changes (a folder
+/// copied in, a download landed), so a reader keeps its own for its lifetime. Links are never
+/// followed: every file in it is physically inside a root.
 pub(crate) struct ByName(Mutex<Option<ByNameIndex>>);
 
 /// One root's top level as [`stamp_of`] records it: the entries' names and change times.
@@ -368,6 +398,9 @@ type RootsStamp = Vec<(PathBuf, TopLevel)>;
 struct ByNameIndex {
     stamp: RootsStamp,
     files: HashMap<String, Vec<PathBuf>>,
+    /// The added library folders' files, held apart so the library's own roots are searched
+    /// first ([`ByName::find`]).
+    library_files: HashMap<String, Vec<PathBuf>>,
 }
 
 impl ByName {
@@ -377,11 +410,13 @@ impl ByName {
 
     /// The library's file of the name `path` carries, where there is one: a candidate in a folder
     /// of the same name as the folder the path names first, else the first found (the user root
-    /// before the content root, each walked in name order).
+    /// before the content root, each walked in name order). The added library folders are
+    /// searched after the library's own roots, by the same pick.
     fn find(
         &self,
         user: Option<&Path>,
         content: Option<&Path>,
+        library: &[PathBuf],
         path: &ContentPath,
     ) -> Option<PathBuf> {
         let text = match path {
@@ -394,36 +429,40 @@ impl ByName {
             .parent()
             .and_then(|folder| folder.file_name())
             .and_then(|folder| folder.to_str());
-        let stamp = stamp_of(user, content);
+        let stamp = stamp_of(user, content, library);
         let mut guard = self.0.lock().ok()?;
         let index = match guard.as_mut() {
             Some(index) if index.stamp == stamp => index,
-            _ => guard.insert(ByNameIndex::build(user, content, stamp)),
+            _ => guard.insert(ByNameIndex::build(user, content, library, stamp)),
         };
-        let candidates = index.files.get(&name)?;
-        let same_folder = |candidate: &Path| {
-            parent.is_some_and(|folder| {
-                candidate
-                    .parent()
-                    .and_then(|dir| dir.file_name())
-                    .is_some_and(|dir| dir.eq_ignore_ascii_case(folder))
-            })
+        let pick = |files: &HashMap<String, Vec<PathBuf>>| -> Option<PathBuf> {
+            let candidates = files.get(&name)?;
+            let same_folder = |candidate: &Path| {
+                parent.is_some_and(|folder| {
+                    candidate
+                        .parent()
+                        .and_then(|dir| dir.file_name())
+                        .is_some_and(|dir| dir.eq_ignore_ascii_case(folder))
+                })
+            };
+            let picked = candidates
+                .iter()
+                .find(|candidate| same_folder(candidate))
+                .or_else(|| candidates.first())?;
+            picked.is_file().then(|| picked.clone())
         };
-        let picked = candidates
-            .iter()
-            .find(|candidate| same_folder(candidate))
-            .or_else(|| candidates.first())?;
-        picked.is_file().then(|| picked.clone())
+        pick(&index.files).or_else(|| pick(&index.library_files))
     }
 }
 
 /// What a root's top level looks like now: its path, and its entries' names and change times,
 /// sorted by name. A folder copied into the root, or a file landed in one of its top folders,
 /// changes it; a change deeper down is picked up on the next reader instead.
-fn stamp_of(user: Option<&Path>, content: Option<&Path>) -> RootsStamp {
+fn stamp_of(user: Option<&Path>, content: Option<&Path>, library: &[PathBuf]) -> RootsStamp {
     [user, content]
         .into_iter()
         .flatten()
+        .chain(library.iter().map(PathBuf::as_path))
         .map(|root| {
             let mut entries: Vec<(String, Option<SystemTime>)> = std::fs::read_dir(root)
                 .map(|read| {
@@ -442,49 +481,78 @@ fn stamp_of(user: Option<&Path>, content: Option<&Path>) -> RootsStamp {
 }
 
 impl ByNameIndex {
-    /// Walks both roots (the user's files before the content's), in name order, without following
-    /// links. At most [`MAX_INDEXED`] files are held; past that the rest simply have no stand-in.
-    fn build(user: Option<&Path>, content: Option<&Path>, stamp: RootsStamp) -> Self {
-        const MAX_INDEXED: usize = 100_000;
+    /// Walks the library's own roots (the user's files before the content's) into `files`, then
+    /// the added library folders into `library_files`, in name order, without following links.
+    /// At most [`MAX_INDEXED`] files are held across every root; past that the rest simply have
+    /// no stand-in.
+    fn build(
+        user: Option<&Path>,
+        content: Option<&Path>,
+        library: &[PathBuf],
+        stamp: RootsStamp,
+    ) -> Self {
         let mut files: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut library_files: HashMap<String, Vec<PathBuf>> = HashMap::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut held = 0;
-        for root in [user, content].into_iter().flatten() {
-            let mut dirs = vec![root.to_path_buf()];
-            while let Some(dir) = dirs.pop() {
-                let Ok(read) = std::fs::read_dir(&dir) else {
-                    continue;
-                };
-                let mut entries: Vec<PathBuf> = read.flatten().map(|entry| entry.path()).collect();
-                entries.sort();
-                // The kind of each entry without following links: a linked folder is never
-                // walked into, a linked file never indexed.
-                let kinds: Vec<Option<std::fs::FileType>> = entries
-                    .iter()
-                    .map(|entry| {
-                        std::fs::symlink_metadata(entry)
-                            .map(|meta| meta.file_type())
-                            .ok()
-                    })
-                    .collect();
-                // Sub-folders onto the stack reversed, so they are walked in name order too.
-                for (entry, kind) in entries.iter().zip(&kinds).rev() {
-                    if kind.is_some_and(|kind| kind.is_dir()) {
-                        dirs.push(entry.clone());
-                    }
+        let own: Vec<&Path> = [user, content].into_iter().flatten().collect();
+        index_roots(&own, &mut files, &mut seen, &mut held);
+        let added: Vec<&Path> = library.iter().map(PathBuf::as_path).collect();
+        index_roots(&added, &mut library_files, &mut seen, &mut held);
+        Self {
+            stamp,
+            files,
+            library_files,
+        }
+    }
+}
+
+/// The most files a [`ByNameIndex`] holds, over every root it walks.
+const MAX_INDEXED: usize = 100_000;
+
+/// Walks `roots` in order, each in name order, without following links, indexing every regular
+/// file by its lower-cased name into `files`. `held` counts over every root walked (the one
+/// [`MAX_INDEXED`] cap) and `seen` keeps a file reached from two roots indexed once.
+fn index_roots(
+    roots: &[&Path],
+    files: &mut HashMap<String, Vec<PathBuf>>,
+    seen: &mut HashSet<PathBuf>,
+    held: &mut usize,
+) {
+    for root in roots {
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            let Ok(read) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<PathBuf> = read.flatten().map(|entry| entry.path()).collect();
+            entries.sort();
+            // The kind of each entry without following links: a linked folder is never
+            // walked into, a linked file never indexed.
+            let kinds: Vec<Option<std::fs::FileType>> = entries
+                .iter()
+                .map(|entry| {
+                    std::fs::symlink_metadata(entry)
+                        .map(|meta| meta.file_type())
+                        .ok()
+                })
+                .collect();
+            // Sub-folders onto the stack reversed, so they are walked in name order too.
+            for (entry, kind) in entries.iter().zip(&kinds).rev() {
+                if kind.is_some_and(|kind| kind.is_dir()) {
+                    dirs.push(entry.clone());
                 }
-                for (entry, kind) in entries.into_iter().zip(kinds) {
-                    let Some(kind) = kind else { continue };
-                    if kind.is_file() && held < MAX_INDEXED && seen.insert(entry.clone()) {
-                        held += 1;
-                        if let Some(name) = entry.file_name().and_then(|name| name.to_str()) {
-                            files.entry(name.to_lowercase()).or_default().push(entry);
-                        }
+            }
+            for (entry, kind) in entries.into_iter().zip(kinds) {
+                let Some(kind) = kind else { continue };
+                if kind.is_file() && *held < MAX_INDEXED && seen.insert(entry.clone()) {
+                    *held += 1;
+                    if let Some(name) = entry.file_name().and_then(|name| name.to_str()) {
+                        files.entry(name.to_lowercase()).or_default().push(entry);
                     }
                 }
             }
         }
-        Self { stamp, files }
     }
 }
 
@@ -687,8 +755,9 @@ pub(crate) mod tests {
         put(&content.join("Drum Samples/Kick/Kick.wav"), b"content");
         put(&tmp.0.join("My Samples/hat.wav"), b"exact");
         let by_name = ByName::new();
-        let find =
-            |path: &ContentPath| resolve_sample_in(Some(&tmp.0), Some(&content), path, &by_name);
+        let find = |path: &ContentPath| {
+            resolve_sample_in(Some(&tmp.0), Some(&content), &[], path, &by_name)
+        };
         // The exact file wins over a same-named one elsewhere.
         assert_eq!(
             find(&user("My Samples/hat.wav")),
@@ -713,6 +782,7 @@ pub(crate) mod tests {
             resolve_sample_in(
                 Some(&tmp.0),
                 Some(&content),
+                &[],
                 &user("My Kits/Zoo/Kick.wav"),
                 &by_name
             ),
@@ -727,6 +797,85 @@ pub(crate) mod tests {
         assert_eq!(find(&user("../Kick.wav")), None);
         assert_eq!(find(&user("My Samples/../../Kick.wav")), None);
         let outside_name = format!("honeydew-byo-outside-{}.wav", std::process::id());
+        let outside = std::env::temp_dir().join(&outside_name);
+        put(&outside, b"out");
+        assert!(
+            !find(&user(&format!("My Samples/{outside_name}")))
+                .is_some_and(|found| found.is_file()),
+            "a same-named file outside the roots is never stood in"
+        );
+        let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn a_sample_in_a_library_folder_resolves_by_its_path_then_by_name() {
+        // A project whose samples sit in a folder the user added in SETTINGS (Library
+        // folders) finds them there (Rizky, 2026-12-02): at the path the song names first,
+        // then by name — and the library's own roots keep their places ahead of the added
+        // folders at both steps.
+        let tmp = Temp::new("library-resolve");
+        let content = tmp.0.join(CONTENT_FOLDER);
+        let first = tmp.0.join("Phone Music");
+        let second = tmp.0.join("SD Card");
+        let libraries = vec![first.clone(), second.clone()];
+        // Only in the second library folder, at the path the song names.
+        put(&second.join("My Samples/Only Path.wav"), b"second");
+        // Only in the first library folder, at the path the song names.
+        put(&first.join("My Samples/Path.wav"), b"first");
+        // A namesake at the exact path in the user folder and in a library folder.
+        put(&tmp.0.join("My Samples/Both.wav"), b"user");
+        put(&first.join("My Samples/Both.wav"), b"library");
+        // The exact path in a library folder, and a by-name stand-in in the user folder.
+        put(&tmp.0.join("Elsewhere/Exact.wav"), b"by name");
+        put(&first.join("Kits/Exact.wav"), b"exact");
+        // Only in a library folder, under another folder: found by name.
+        put(&first.join("Deep/Named.wav"), b"named");
+        // A name both the user folder and a library folder hold, under other folders.
+        put(&tmp.0.join("A/Shared.wav"), b"user");
+        put(&first.join("B/Shared.wav"), b"library");
+        let by_name = ByName::new();
+        let find = |path: &ContentPath| {
+            resolve_sample_in(Some(&tmp.0), Some(&content), &libraries, path, &by_name)
+        };
+        // The exact path in a library folder, the second one here.
+        assert_eq!(
+            find(&user("My Samples/Only Path.wav")),
+            Some(second.join("My Samples/Only Path.wav"))
+        );
+        assert_eq!(
+            find(&user("My Samples/Path.wav")),
+            Some(first.join("My Samples/Path.wav"))
+        );
+        // The exact file in the user folder still wins over a library folder's namesake.
+        assert_eq!(
+            find(&user("My Samples/Both.wav")),
+            Some(tmp.0.join("My Samples/Both.wav"))
+        );
+        // The exact path in a library folder beats a by-name stand-in in the user folder.
+        assert_eq!(
+            find(&user("Kits/Exact.wav")),
+            Some(first.join("Kits/Exact.wav"))
+        );
+        // In the order added: the same path in the first folder now wins over the second's.
+        put(&first.join("My Samples/Only Path.wav"), b"first");
+        assert_eq!(
+            find(&user("My Samples/Only Path.wav")),
+            Some(first.join("My Samples/Only Path.wav"))
+        );
+        // By name, in a library folder.
+        assert_eq!(
+            find(&user("Elsewhere/Named.wav")),
+            Some(first.join("Deep/Named.wav"))
+        );
+        // By name, the library's own roots still come before the added folders.
+        assert_eq!(
+            find(&user("Nowhere/Shared.wav")),
+            Some(tmp.0.join("A/Shared.wav"))
+        );
+        // A rejected path earns nothing from a library folder either, and a same-named file
+        // outside every root is never stood in.
+        assert_eq!(find(&user("../Named.wav")), None);
+        let outside_name = format!("honeydew-lib-outside-{}.wav", std::process::id());
         let outside = std::env::temp_dir().join(&outside_name);
         put(&outside, b"out");
         assert!(

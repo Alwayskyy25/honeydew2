@@ -38,6 +38,7 @@ use crate::project_files::{
     resolve_sample_in,
 };
 use crate::song::{ModuleInstance, SamplerSlot, Song};
+use crate::ui::main_menu::library::library_folders;
 
 /// Reads the file a content path names: `None` when it is missing.
 pub type Reader<'a> = dyn Fn(&ContentPath) -> Option<Vec<u8>> + 'a;
@@ -1284,11 +1285,12 @@ pub fn disk_reader(files: &ProjectFiles) -> Option<WorkerReader> {
     let content = files.content_dir();
     let factory = files.factory;
     let by_name = ByName::new();
+    let library = library_folders();
     Some(Box::new(move |path| {
         if built_in(path).is_some() {
             return bundled(factory, path);
         }
-        let path = resolve_sample_in(Some(&user), content.as_deref(), path, &by_name)?;
+        let path = resolve_sample_in(Some(&user), content.as_deref(), &library, path, &by_name)?;
         let file = (!special(&path)).then(|| std::fs::File::open(path).ok())??;
         // One that says it is longer fails at once, as the library's read does (`read_file_limited`), and one that
         // turns out longer at the cap.
@@ -1304,10 +1306,11 @@ pub fn disk_locator(files: &ProjectFiles) -> Option<Locator> {
     let user = files.disk_user_dir()?.to_owned();
     let content = files.content_dir();
     let by_name = ByName::new();
+    let library = library_folders();
     Some(Arc::new(move |path| {
-        let path = built_in(path)
-            .is_none()
-            .then(|| resolve_sample_in(Some(&user), content.as_deref(), path, &by_name))??;
+        let path = built_in(path).is_none().then(|| {
+            resolve_sample_in(Some(&user), content.as_deref(), &library, path, &by_name)
+        })??;
         path.is_file().then_some(path)
     }))
 }
@@ -1663,14 +1666,19 @@ fn zone_file(program: &ContentPath, name: &str) -> ContentPath {
 /// a regular file is read.
 pub fn reader(files: &ProjectFiles) -> impl Fn(&ContentPath) -> Option<Vec<u8>> + '_ {
     let by_name = ByName::new();
+    let library = library_folders();
     move |path| {
         if built_in(path).is_some() {
             return bundled(files.factory, path);
         }
         let path = match files.disk_user_dir() {
-            Some(user) => {
-                resolve_sample_in(Some(user), files.content_dir().as_deref(), path, &by_name)?
-            }
+            Some(user) => resolve_sample_in(
+                Some(user),
+                files.content_dir().as_deref(),
+                &library,
+                path,
+                &by_name,
+            )?,
             None => files.resolve(path)?,
         };
         (!special(&path)).then(|| files.read_user_file(&path).ok())?
