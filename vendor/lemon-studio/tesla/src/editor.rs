@@ -207,8 +207,6 @@ pub enum Cmd {
     New,
     Open,
     Save(Depth),
-    /// Export the current sample into the sample library (no dialog; see `Logic::export_library`).
-    Export,
     About,
     Properties,
     Format(Format),
@@ -417,6 +415,20 @@ enum Drag {
     CurvePoint(usize),
 }
 
+/// What the host saves that the user changes in the editor (`Logic::take_edit`): the document's version, file and
+/// envelopes, its toggles, the recording settings. Not where the view is (playback scrolls it), not the editor's size,
+/// not the armed switch (the host's record button moves it), not a state the host loaded (`loaded`).
+#[derive(Clone, PartialEq)]
+struct EditMark {
+    version: u64,
+    path: String,
+    env: env::Envs,
+    view: state::View,
+    rec: state::Rec,
+    ignore: (bool, bool),
+    loaded: u64,
+}
+
 pub struct Logic {
     pub shared: Arc<Shared>,
     pub view: ViewState,
@@ -436,6 +448,8 @@ pub struct Logic {
     spectrum: Vec<u32>,
     spectrum_key: Option<(u64, u64, u64, u64, usize, usize, u8, u8)>,
     loaded: u64,
+    /// What the host was last told the editor's edits had made (`take_edit`).
+    told: Option<EditMark>,
 }
 
 impl Logic {
@@ -458,6 +472,7 @@ impl Logic {
             spectrum: Vec::new(),
             spectrum_key: None,
             loaded,
+            told: None,
         }
     }
 
@@ -483,6 +498,27 @@ impl Logic {
 
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
+    }
+
+    fn edit_mark(&self) -> EditMark {
+        let (version, path, env, mut view) = self.shared.with_doc(|d| (d.version, d.path.clone(), d.env.clone(), d.view.clone()));
+        (view.start, view.len, view.w, view.h) = (0.0, 0.0, 0, 0);
+        let mut rec = self.shared.rec();
+        rec.armed = false;
+        let ignore = (self.shared.ignore_host_sel.load(Ordering::Relaxed), self.shared.ignore_own_sel.load(Ordering::Relaxed));
+        EditMark { version, path, env, view, rec, ignore, loaded: self.shared.loaded.load(Ordering::Acquire) }
+    }
+
+    /// Whether the host is to be told that the user edited what it saves since the last call (host link `Edited`):
+    /// once a drag is let go and no tool panel is open (an effect's preview edits the document and takes it back). A
+    /// state the host loaded is no edit.
+    pub fn take_edit(&mut self) -> bool {
+        if self.drag.is_some() || self.view.amp.is_some() {
+            return false;
+        }
+        let now = self.edit_mark();
+        let told = self.told.replace(now.clone());
+        told.is_some_and(|t| t.loaded == now.loaded && t != now)
     }
 
     fn at(&self, x: f32, y: f32) -> Option<Target> {
@@ -2117,7 +2153,6 @@ impl Logic {
                 m.add(item("Load sample...").shortcut("Ctrl+O"), Cmd::Open);
                 m.add(item("Save sample as...").shortcut("Ctrl+S").enabled(has), Cmd::Save(Depth::Own));
                 m.add(item("Save sample as 24Bit .wav file...").enabled(has), Cmd::Save(Depth::Int24));
-                m.add(item("Export to sample library").enabled(has), Cmd::Export);
                 m.sep(Cmd::None);
                 m.add(item("About Tesla"), Cmd::About);
             }
@@ -2326,11 +2361,6 @@ impl Logic {
             Cmd::Save(depth) => {
                 if self.doc(|d| d.frames()) > 0 {
                     acts.push(Act::Save(depth));
-                }
-            }
-            Cmd::Export => {
-                if self.doc(|d| d.frames()) > 0 {
-                    self.export_library();
                 }
             }
             Cmd::About => self.hint = about(),
@@ -2562,30 +2592,6 @@ impl Logic {
     /// The suggested file name for Save.
     pub fn save_name(&self) -> String {
         self.doc(|d| format!("{}.wav", file_stem(&d.title())))
-    }
-
-    /// Exports the current sample (or the selection, as Send and drag-out use) into the sample library,
-    /// under its Save name and with no dialog: written through `os_plugkit::save_file`, which on Honeydew
-    /// keeps it in the user library (My Recordings), where the sample picker and every other plugin can
-    /// load it. The library counterpart of drag-out, for hosts with no drag source.
-    pub fn export_library(&mut self) {
-        let name = self.save_name();
-        self.export_to(Path::new(&name));
-    }
-
-    /// The export itself, to an explicit path (the library export passes the sample's Save name).
-    pub fn export_to(&mut self, path: &Path) {
-        let Some(s) = self.doc(|d| d.copy()) else {
-            self.hint = "Nothing to export".into();
-            return;
-        };
-        match os_plugkit::save_file(path, wav::write(&s, Depth::Own)) {
-            Ok(()) => {
-                let shown = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "sample.wav".into());
-                self.hint = format!("Exported {shown} to the sample library");
-            }
-            Err(e) => self.hint = format!("Could not export: {e}"),
-        }
     }
 
     /// Pastes WAV bytes from the system clipboard, or the editor's own clipboard without them.
@@ -3026,6 +3032,9 @@ mod win32 {
                     os_hostlink::to_host(self.hwnd as isize, os_hostlink::Cmd::Changed, 0);
                 }
             }
+            if self.logic.take_edit() && self.logic.hosted {
+                os_hostlink::to_host(self.hwnd as isize, os_hostlink::Cmd::Edited, 0);
+            }
         }
 
         fn run(&mut self, acts: Vec<Act>) {
@@ -3150,7 +3159,7 @@ mod win32 {
                     self.run(acts);
                     1
                 }
-                Cmd::Changed | Cmd::Note | Cmd::Automate | Cmd::Audio | Cmd::Notes => 0,
+                Cmd::Changed | Cmd::Note | Cmd::Automate | Cmd::Audio | Cmd::Notes | Cmd::Edited => 0,
             }
         }
 
@@ -3422,6 +3431,9 @@ mod gui {
                 self.link.set_hint(&self.logic.hint);
                 self.link.to_host(Cmd::Changed, 0);
             }
+            if self.logic.take_edit() {
+                self.link.to_host(Cmd::Edited, 0);
+            }
             self.logic.hosted = self.link.hosted();
             // The host's frame was dragged to a new size.
             if let Some((w, h)) = self.link.take_size_request() {
@@ -3692,6 +3704,35 @@ mod tests {
         assert_eq!(l.doc(|d| d.sample.cues[0].name.clone()), "kick");
         l.typed(&Prompt::Tempo, "128");
         assert_eq!(l.doc(|d| d.sample.tempo), 128.0);
+    }
+
+    /// The host hears of what the user changed in what it saves: a tool, a toggle; not zooming or scrolling, not
+    /// while a tool panel previews, not a state it loaded.
+    #[test]
+    fn edits_are_told_to_the_host() {
+        let mut l = logic();
+        load(&mut l, sine(4410));
+        assert!(!l.take_edit(), "the first look only notes what there is");
+        l.pick(&MenuReq::Main(MenuId::Zoom), Cmd::ZoomIn, 0.0, 0.0);
+        assert!(!l.take_edit(), "zooming is no edit");
+        let (x, y) = centre(&l, Target::Tool(1));
+        l.down(x, y, Btn::Left, Mods::default(), false);
+        l.up(Btn::Left);
+        assert!(l.take_edit(), "Normalize");
+        assert!(!l.take_edit(), "once");
+        l.pick(&MenuReq::Main(MenuId::Tools), Cmd::Tool(ToolCmd::Amp), 0.0, 0.0);
+        paint(&mut l);
+        l.set_amp_value(AmpCtl::Volume, 1.0);
+        let (x, y) = centre(&l, Target::Amp(AmpCtl::Preview));
+        l.down(x, y, Btn::Left, Mods::default(), false);
+        assert!(!l.take_edit(), "not while the panel previews");
+        let (x, y) = centre(&l, Target::Amp(AmpCtl::Accept));
+        l.down(x, y, Btn::Left, Mods::default(), false);
+        assert!(l.view.amp.is_none());
+        assert!(l.take_edit(), "accepted");
+        l.shared.restore(l.shared.saved());
+        l.poll();
+        assert!(!l.take_edit(), "a state the host loaded");
     }
 
     #[test]
@@ -4576,25 +4617,6 @@ mod tests {
         // The time at the lane's left: left of its text, on the backing; over it, the spectrogram.
         assert!(bright(lane.x + 2.0, lane.bottom() - 9.0) <= 0x58, "{:x}", bright(lane.x + 2.0, lane.bottom() - 9.0));
         assert!(bright(lane.x + 2.0, lane.bottom() - 20.0) > 0x58, "{:x}", bright(lane.x + 2.0, lane.bottom() - 20.0));
-    }
-
-    /// The library export writes the current sample as a readable, non-silent WAV.
-    #[test]
-    fn export_writes_the_sample_to_a_wav() {
-        let mut l = logic();
-        load(&mut l, sine(4410));
-        let path = std::env::temp_dir().join("tesla-export-test.wav");
-        l.export_to(&path);
-        let bytes = std::fs::read(&path).expect("the export wrote a file");
-        let back = wav::read(&bytes).expect("the exported WAV reads back");
-        assert_eq!(back.frames(), 4410);
-        let peak = back.ch.iter().flatten().fold(0.0f32, |m, v| m.max(v.abs()));
-        assert!(peak > 0.2, "exported sample should be audible, peak {peak}");
-        assert!(l.hint.contains("Exported"), "hint: {}", l.hint);
-        // The File menu offers the export whenever a sample is loaded.
-        let m = l.menu(&MenuReq::Main(MenuId::File));
-        assert_eq!(m.find("Export to sample library"), Some(Cmd::Export));
-        let _ = std::fs::remove_file(&path);
     }
 
     /// Sending names the arranger, in the tool's hint and in the answer.
