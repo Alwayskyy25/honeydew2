@@ -450,7 +450,8 @@ pub struct DwSampler {
     /// Keys held, oldest first.
     held: [u8; 128],
     held_count: usize,
-    /// The last note's key, where the next glide starts.
+    /// The last note's key, where the next glide starts. Honeydew change (#201): a slide moves it to the highest held
+    /// key plus the slide pitch, so the next note glides on from where the slide left it.
     last: Option<f32>,
     rng: u32,
     bend: f32,
@@ -912,9 +913,13 @@ impl Instrument for DwSampler {
     /// Slides add to every voice's pitch, velocity and note pan.
     fn set_slide(&mut self, pitch: f32, pan: f32, velocity: f32) {
         let finite = |value: f32| if value.is_finite() { value } else { 0.0 };
+        let p = finite(pitch);
         for voice in &mut self.voices {
-            voice.slide = [finite(pitch), finite(pan), finite(velocity)];
+            voice.slide = [p, finite(pan), finite(velocity)];
             voice.pan = pan_gains((voice.note_pan + voice.slide[1]).clamp(0.0, 1.0));
+        }
+        if let Some(&anchor) = self.held[..self.held_count].iter().max() {
+            self.last = Some(f32::from(anchor) + p);
         }
     }
 
