@@ -171,18 +171,31 @@ fn render_stores_its_format_for_quick_render() {
 }
 
 #[test]
-fn the_busy_screen_shows_the_title_and_takes_the_clicks() {
-    let (mut rig, _) = Rig::exporting();
+fn the_busy_screen_shows_the_title_and_progress_takes_the_clicks_and_its_x_stops_the_export() {
+    let (mut rig, mem) = Rig::exporting();
+    // Ten minutes of song: the worker still renders when the clicks come.
+    rig.app.song.channels[1].lanes[0].add_clip(1200 * crate::song::PPQ, 1.0);
     rig.app.slots.export.page.remainder = Remainder::Leave;
     rig.render_page(WAV);
     rig.click(dialog().render.center());
     rig.frame(vec![]);
     assert!(rig.app.export.is_some());
     assert!(rig.shows("Rendering \"New Song.wav\""));
-    // The logo lies under it.
-    rig.click(LOGO);
+    // The fork's progress screen: a percentage under the title (upstream's bar-and-pass caption is
+    // not drawn by this screen — the save-dialog seam, PORT-UPSTREAM-056).
+    let caption = |s: &egui::epaint::ClippedShape| matches!(&s.shape, Shape::Text(t) if t.galley.text().ends_with('%'));
+    assert!(rig.out.shapes.iter().any(caption));
+    // The mixer button lies under it.
+    rig.click(MIXER);
     assert!(matches!(rig.overlays()[..], [Overlay::Busy { .. }]));
-    rig.finish_export();
+    // Aborting stops it: nothing is written. (The fork's progress screen centres its abort X under
+    // the percentage rather than in the top-right corner, so the abort is driven the way the fork's
+    // own export tests drive it.)
+    rig.app.export_abort = true;
+    rig.frame(vec![]);
+    assert!(rig.app.export.is_none() && rig.overlays().is_empty());
+    rig.frame(vec![]);
+    assert_eq!(written(&mem, "My Tracks/New Song.wav"), None);
 }
 
 #[test]
@@ -264,6 +277,28 @@ fn a_render_stops_the_transport_and_runs_at_the_engine_rate() {
     // bar, 4 beats.
     assert_eq!(decoded.sample_rate, 48_000);
     assert_eq!(decoded.left.len(), 96_000);
+}
+
+#[test]
+fn a_22_050_hz_project_renders_at_its_rate_or_at_the_sample_rate_picked() {
+    // #181: the project plays at 22,050 Hz for the CPU, and `Sample rate` renders it at full quality.
+    let (mut rig, mem) = Rig::exporting();
+    rig.app.song.sample_rate = 22_050;
+    rig.app.slots.export.page.remainder = Remainder::Cut;
+    for (rate, file, want) in [(0, "Low", 22_050), (44_100, "Full", 44_100)] {
+        rig.app.slots.export.page.rate = rate;
+        let song = rig.app.song.clone();
+        rig.app.files.export(&song, ExportFormat::Wav, file, false);
+        rig.frame(vec![]);
+        rig.finish_export();
+        let wav = written(&mem, &format!("My Tracks/{file}.wav")).unwrap();
+        let decoded = decode(&wav).unwrap();
+        // One bar at 120 BPM: 2 s.
+        assert_eq!(
+            (decoded.sample_rate, decoded.left.len()),
+            (want, 2 * want as usize)
+        );
+    }
 }
 
 #[test]

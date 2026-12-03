@@ -284,7 +284,7 @@ fn the_busy_titles_go_rendering_processing_then_encoding() {
 fn a_job_reports_its_progress_and_the_renders_peaks() {
     let song = note_song();
     let mut job = job(&song, Wav, cut(false));
-    assert_eq!(job.progress(), 0.0);
+    assert_eq!(job.progress().done, 0.0);
     // Pass 1 measures the whole render's columns as it goes: all there from the start, all silent so far.
     let peaks = job.peaks().expect("pass 1's peaks");
     assert_eq!(peaks.len(), 200);
@@ -293,7 +293,7 @@ fn a_job_reports_its_progress_and_the_renders_peaks() {
     let mut last = 0.0;
     while !job.title().starts_with("Encoding") {
         assert!(job.step(&mut || true).is_none());
-        let now = job.progress();
+        let now = job.progress().done;
         assert!(now >= last, "the progress went back: {last} -> {now}");
         last = now;
     }
@@ -312,7 +312,7 @@ fn a_job_reports_its_progress_and_the_renders_peaks() {
             Some(done) => panic!("{done:?}"),
         }
     }
-    assert_eq!(job.progress(), 1.0);
+    assert_eq!(job.progress().done, 1.0);
     assert!(job.peaks().is_none(), "no file under way once done");
 }
 
@@ -320,7 +320,7 @@ fn a_job_reports_its_progress_and_the_renders_peaks() {
 fn a_split_jobs_progress_counts_its_stems() {
     let song = stems_song(&[("One", true), ("Two", true)]);
     let mut job = stems_job(&song, split(false));
-    assert_eq!(job.progress(), 0.0);
+    assert_eq!(job.progress().done, 0.0);
     // Run to the first stem: half the job, and between stems there is no file under way.
     loop {
         match job.step(&mut || true) {
@@ -329,7 +329,7 @@ fn a_split_jobs_progress_counts_its_stems() {
             Some(done) => panic!("{done:?}"),
         }
     }
-    assert_eq!(job.progress(), 0.5);
+    assert_eq!(job.progress().done, 0.5);
     assert!(job.peaks().is_none(), "between stems");
     let (_, _, done) = run(job);
     assert!(matches!(done, Done::Stems), "{done:?}");
@@ -345,11 +345,11 @@ fn a_slice_runs_whole_blocks_until_it_is_spent_and_ends_with_its_stage() {
     assert_eq!(job.title(), "Processing \"Song.flac\"");
     assert!(job.step(&mut || false).is_none());
     assert_eq!(job.title(), "Encoding \"Song.flac\"");
-    // Spent at once: one block per slice.
+    // Spent at once: one block per slice, then a step that ends the file where the job was made.
     while job.step(&mut || true).is_none() {
         slices += 1;
     }
-    assert_eq!(slices, 15);
+    assert_eq!(slices, 16);
 }
 
 #[test]
@@ -1066,6 +1066,41 @@ fn a_stem_is_handed_over_before_the_next_one_is_built() {
     );
     assert!(job.step(&mut || true).is_none());
     assert!(matches!(job.stage, Stage::Rendering(_)));
+}
+
+/// `job` run as the app runs it ([`Exporting`]): the stems it handed over, how it ended, and whether it went to its
+/// worker thread.
+fn run_away(job: Job) -> (Vec<Stem>, Done, bool) {
+    let (ctx, mut exporting) = (Context::default(), Exporting::new(job));
+    let (mut stems, mut away) = (Vec::new(), false);
+    loop {
+        let done = exporting.poll(&ctx);
+        away |= exporting.away();
+        match done {
+            None => {}
+            Some(Done::Stem(name, bytes)) => stems.push((name, bytes)),
+            Some(done) => return (stems, done, away),
+        }
+    }
+}
+
+#[test]
+fn the_worker_writes_the_bytes_of_the_slices() {
+    // #198: the job renders on a worker thread, and writes what it writes run here in slices: the mix, and stems.
+    let leave = RenderPage {
+        remainder: Remainder::Leave,
+        ..cut(true)
+    };
+    let (stems, done, away) = run_away(job(&note_song(), Flac, leave));
+    assert!(away, "it went to its worker");
+    let (want, Done::File(got)) = (file(job(&note_song(), Flac, leave)), done) else {
+        panic!("the file")
+    };
+    assert!(stems.is_empty() && got == want);
+    let song = stems_song(&[("Lead", true), ("Bass", true)]);
+    let (stems, done, away) = run_away(stems_job(&song, split(false)));
+    assert!(away && matches!(done, Done::Stems), "{done:?}");
+    assert_eq!(stems, run(stems_job(&song, split(false))).1);
 }
 
 /// Today's export of `song` with `page` (and `solo`): the single pass held whole, pushed 1024 frames at a time into
