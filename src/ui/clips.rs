@@ -629,7 +629,20 @@ impl Clips {
                 let silent =
                     preview.is_some_and(|k| (k.channel, k.lane, k.id) != (r.channel, r.lane, r.id));
                 let scale = self.drag.as_ref().map_or(1.0, |d| d.preview_scale(r));
-                let wave = audio_wave(&mut app.audio.samples, app.files, clip, tempo, scale);
+                // A Scale drag in flight draws the clip as FL Studio Mobile does: the whole waveform is
+                // stretched with the handle (not cut off at the old length or repeated), so the clip's loop and
+                // offset are scaled for the preview by the factor the stretch will really reach (its clamp
+                // included, as `stretch_clip` applies it).
+                let mut wave = audio_wave(&mut app.audio.samples, app.files, clip, tempo, 1.0);
+                let mut previewed = None;
+                if scale != 1.0
+                    && let Some((source, _)) = &wave
+                    && let Some((shown, axis)) = scaled_preview(clip, source, tempo, scale)
+                {
+                    wave = audio_wave(&mut app.audio.samples, app.files, clip, tempo, axis);
+                    previewed = Some(shown);
+                }
+                let clip = previewed.as_ref().unwrap_or(clip);
                 let channel = &app.song.channels[r.channel];
                 let pick = self.pick.filter(|p| p.0 == r).map_or(0, |p| p.1);
                 let look = Look {
@@ -2373,6 +2386,26 @@ fn path_stem(path: &ContentPath) -> &str {
         Some(at) if at > 0 => &file[..at],
         _ => file,
     }
+}
+
+/// `clip` as a Scale drag in flight shows it: its loop and content offset grown by the factor `k` of the third
+/// handle's drag, clamped as [`stretch_clip`] clamps the stretch (`source` is the clip's sample), so the waveform
+/// that [`waveform`] draws stretches live with the handle. With the factor the stretch really reaches; `None` for a
+/// clip without a sample or one that `k` leaves as it is.
+fn scaled_preview(clip: &Clip, source: &Waveform, tempo: f64, k: f64) -> Option<(Clip, f64)> {
+    let slot = clip.file.sample.as_deref()?;
+    let (frames, rate) = (source.data.frames(), source.data.sample_rate);
+    let src = frames as f64 * tempo / (60.0 * f64::from(rate));
+    let stretch = stretch_of(slot);
+    let [lo, hi] = audio_editor::STRETCH;
+    let axis = (stretch * src * k).clamp(lo * src, hi * src) / (stretch * src);
+    if !axis.is_finite() || axis <= 0.0 || axis == 1.0 {
+        return None;
+    }
+    let mut shown = clip.clone();
+    shown.loop_len_beats *= axis;
+    shown.offset_beats = wrap(shown.offset_beats * axis, shown.loop_len_beats);
+    Some((shown, axis))
 }
 
 /// An audio clip's sample with its summary ([`SampleCache::waveform`]), decoded on first sight as the audio editor's
