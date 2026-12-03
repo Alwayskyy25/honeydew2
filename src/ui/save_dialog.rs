@@ -20,7 +20,8 @@
 //! the render page: the title `<name>.<ext>` (with Split on, the stems' folder `<name> - Multitrack <ext>`) over a dim
 //! `Estimated length:`, then two columns split by a faint vertical divider — `Normalize level`, the `Range:` menu
 //! button and `Split mixer tracks` on the left, `High quality`, the `Tail:` menu button and (only while Split is
-//! on) `Enable master FX` on the right — `Render` under them, and `Back` (the arrow icon) at the band's top left,
+//! on) `Enable master FX` on the right — `Render` under them, the `Sample rate:` menu button (#181: `Project`,
+//! the project's rate, or 44,100 or 48,000 Hz) under `Render` on the left, and `Back` (the arrow icon) at the band's top left,
 //! the close X at its top right — FL Studio Mobile's layout, whose format descriptions the format page also
 //! carries. The band is
 //! modal: a backdrop under it takes every click elsewhere, and only the close X, Escape, `Save` (or Enter in the field),
@@ -56,6 +57,9 @@ const FLM_DESCRIPTION: &str = "Honeydew Song";
 /// The range menu's and the remainder menu's items, in order.
 const RANGES: [&str; 3] = ["Full song", "Trim initial silence", "Selection"];
 const REMAINDERS: [&str; 3] = ["Leave remainder", "Cut remainder", "Wrap remainder"];
+/// The `Sample rate` spinner's items (#181), and the rates they render at: 0 is the project's.
+const RATES: [&str; 3] = ["Project", "44,100 Hz", "48,000 Hz"];
+pub const EXPORT_RATES: [u32; 3] = [0, 44_100, 48_000];
 /// The `Estimated length:` line's alpha: dim, but not the disabled look.
 const DIM_ALPHA: f32 = 0.5;
 /// A format tab's light under the mouse, and the divider: `text` at these alphas.
@@ -198,6 +202,8 @@ pub struct RenderPage {
     pub split: bool,
     /// `Enable master FX`: shown only while `split` is on, and kept while hidden.
     pub master_effects: bool,
+    /// `Sample rate` (#181): one of [`EXPORT_RATES`], 0 for the project's rate.
+    pub rate: u32,
 }
 
 impl RenderPage {
@@ -295,7 +301,7 @@ impl SaveDialog {
             Page::Formats if self.shows_version() => l.save_version,
             Page::Formats if self.shows_toggle() => l.flp_audio,
             Page::Formats => l.save,
-            Page::Render => l.render,
+            Page::Render => l.render.union(l.rate),
         });
         let id = Id::new("save_dialog");
         // The dialog base: the screen dimmed at α 0.6, then a `moduleFill` band, from the first frame; below the band
@@ -582,6 +588,18 @@ impl SaveDialog {
             &[],
         );
         r.remainder = [Remainder::Leave, Remainder::Cut, Remainder::Wrap][remainder];
+        let mut rate = EXPORT_RATES.iter().position(|&x| x == r.rate).unwrap_or(0);
+        dropdown(
+            ui,
+            cx,
+            id.with("rate"),
+            l.rate,
+            "Sample rate",
+            &RATES,
+            &mut rate,
+            &[],
+        );
+        r.rate = EXPORT_RATES[rate];
 
         let back = ui.interact(l.back, id.with("back"), Sense::click());
         draw_icon(ui.painter(), l.back, IconId::Previous, text, 0.7, m);
@@ -674,6 +692,9 @@ pub struct DialogLayout {
     /// The range and the remainder menu button (caption and box in the one rect): `Range` in the left column,
     /// `Tail` in the right, on the row between the toggle rows; `Render` under them.
     pub spinners: [Rect; 2],
+    /// The `Sample rate` menu button (caption and box in the one rect), in the left column under the
+    /// `Render` button.
+    pub rate: Rect,
     pub render: Rect,
     /// `Back`, the arrow icon in a square the close X's size, mirroring it at the band's top left.
     pub back: Rect,
@@ -805,6 +826,9 @@ pub fn layout(screen: Rect, m: &Metrics) -> DialogLayout {
             col_rect(left_col_x, RENDER_ROW_2),
             col_rect(right_col_x, RENDER_ROW_2),
         ],
+        // `Sample rate` (#181): a menu-width row in the left column under the Render button, inside
+        // the band the page grows for it ([`DialogLayout::band_for`] on `render.union(rate)`).
+        rate: col_rect(left_col_x, (8.5, 1.25)),
         render: row(RENDER_BTN_ROW, btn_w, 0.0, 1)[0],
         back,
     }
@@ -893,6 +917,7 @@ mod tests {
             high_quality: true,
             split: true,
             master_effects: true,
+            rate: 48_000,
         };
         assert_eq!(
             last.reopened(),
@@ -926,6 +951,7 @@ mod tests {
         all.extend(l.formats.map(|r| ("format", r)));
         all.extend(l.toggles.map(|r| ("toggle", r)));
         all.extend(l.spinners.map(|r| ("spinner", r)));
+        all.push(("rate", l.rate));
         all
     }
 
@@ -938,7 +964,7 @@ mod tests {
         for (what, r) in rects(&l) {
             // `Render` sits on its own row under the band's rows: the band grows for it as it is drawn
             // ([`DialogLayout::band_for`]).
-            let band = if what == "render" {
+            let band = if what == "render" || what == "rate" {
                 l.band_for(r)
             } else {
                 l.band
@@ -975,8 +1001,8 @@ mod tests {
             let mid = screen.center().x;
             for (what, r) in rects(&l) {
                 // `Render` sits on its own row under the band's rows: the band grows for it as it is drawn
-                // ([`DialogLayout::band_for`]).
-                let band = if what == "render" {
+                // ([`DialogLayout::band_for`]). The `rate` menu button hangs under it the same way.
+                let band = if what == "render" || what == "rate" {
                     l.band_for(r)
                 } else {
                     l.band
@@ -1161,7 +1187,7 @@ mod tests {
             all.extend(l.spinners);
             all.push(l.render);
             for (i, a) in all.iter().enumerate() {
-                let band = l.band_for(l.render);
+                let band = l.band_for(l.render.union(l.rate));
                 assert!(
                     band.contains_rect(*a),
                     "{a:?} is outside {band:?} on {screen:?}"
@@ -1173,7 +1199,7 @@ mod tests {
                     );
                 }
             }
-            for r in l.spinners {
+            for r in l.spinners.into_iter().chain([l.rate]) {
                 assert!(
                     r.width() >= MIN_MENU_W * U,
                     "{r:?} is too narrow on {screen:?}"
@@ -1450,6 +1476,33 @@ mod tests {
     }
 
     #[test]
+    fn the_sample_rate_menu_sets_the_render_rate() {
+        let l = layout(SCREEN, &metrics());
+        let mut rig = Rig::new();
+        rig.save_as(Wav);
+        // Drawn with its caption, at the project's rate until picked otherwise (#181).
+        assert!(rig.drawn().iter().any(|t| t.starts_with("Sample rate:")));
+        assert!(rig.drawn().iter().any(|t| t == "Project"));
+        assert_eq!(rig.dialog.render.rate, 0);
+        pick(&mut rig, l.rate, "48,000 Hz");
+        assert_eq!(rig.dialog.render.rate, 48_000);
+        // `Render` carries the picked rate out in its page.
+        let expected = RenderPage {
+            rate: 48_000,
+            ..RenderPage::default()
+        };
+        assert_eq!(rig.dialog.render, expected);
+        assert_eq!(
+            rig.click(l.render.center()),
+            Some(DialogAction::Render(expected))
+        );
+        pick(&mut rig, l.rate, "44,100 Hz");
+        assert_eq!(rig.dialog.render.rate, 44_100);
+        pick(&mut rig, l.rate, "Project");
+        assert_eq!(rig.dialog.render.rate, 0);
+    }
+
+    #[test]
     fn a_kept_selection_range_without_a_selection_reads_as_full_song() {
         let mut rig = Rig::with(SaveDialog {
             format: Wav,
@@ -1615,7 +1668,7 @@ mod tests {
         base(&mut Rig::new(), l.band_for(l.save_version));
         let mut render = Rig::new();
         render.dialog.page = Page::Render;
-        base(&mut render, l.band_for(l.render));
+        base(&mut render, l.band_for(l.render.union(l.rate)));
         base(
             &mut Rig::with(SaveDialog {
                 preset: Some(PresetKind::Rack),

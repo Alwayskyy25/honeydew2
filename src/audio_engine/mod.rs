@@ -156,6 +156,9 @@ pub struct SongAudioEngine {
     mixer: Mixer,
     /// Enabled by the audio command; the pool itself is prepared by the UI.
     multi_core: bool,
+    /// Chase notes (PR #199, a Honeydew deviation, off unless the setting sends it): a re-sync starts the notes that
+    /// cover the playhead ([`Self::trigger_covered`]).
+    truncated_notes: bool,
     /// Per channel, its instruments in rack order, by instance id.
     instruments: Vec<Vec<(i32, InstrumentModule)>>,
     /// Per channel, its pad sampler; `None` without drum slots.
@@ -199,6 +202,8 @@ pub struct SongAudioEngine {
     held_keys: Vec<u128>,
     /// Scratch for a re-sync ([`Self::resync`]), shaped as `held`: what covers the new beat ([`cover`]).
     cover: Vec<Vec<[u8; 128]>>,
+    /// Per cover row and key, the velocity and pan of the note-on that covers it (chase notes).
+    cover_vels: Vec<Vec<[(f32, f32); 128]>>,
     cover_pads: Vec<Vec<u8>>,
     cover_keys: Vec<u128>,
     /// The re-syncs that replayed the events for their cover: a seek or Mute change that found something held.
@@ -207,6 +212,10 @@ pub struct SongAudioEngine {
     checkpoints: Checkpoints,
     /// The actions the covers replayed, all told.
     cover_events: u64,
+    /// The last cover [`Self::cover_to`] worked out (one checkpoint) and its action index: the next re-sync to the
+    /// same place copies it. With chase notes on, every loop wrap re-syncs to the loop start, and only the first
+    /// replays the actions up to it on the audio thread.
+    kept_cover: (Checkpoints, Option<usize>),
     /// Per channel, the keys sounding at its input ([`AudioRenderer::sounding`]).
     sounding: Vec<u128>,
     meter_keys: Vec<ModuleKey>,
@@ -490,10 +499,18 @@ impl SongAudioEngine {
             bridge.audio.effect(channel, id).is_some()
         });
         let checkpoints = Checkpoints::new(&actions, &instruments, &held, &held_pads);
+        let cover_vels: Vec<Vec<[(f32, f32); 128]>> = held
+            .iter()
+            .map(|rows| vec![[(0.0, 0.5); 128]; rows.len()])
+            .collect();
+        // Its room, so the audio thread's saves never allocate.
+        let mut kept_cover = Checkpoints::default();
+        kept_cover.save(&held, &held_pads, &vec![0; count], &cover_vels);
         let mut engine = Self {
             audio: bridge.audio,
             mixer,
             multi_core: false,
+            truncated_notes: false,
             instruments,
             kits,
             clips,
@@ -531,11 +548,13 @@ impl SongAudioEngine {
             routing,
             midi_sends,
             cover: held.clone(),
+            cover_vels,
             cover_pads: held_pads.clone(),
             cover_keys: vec![0; count],
             cover_replays: 0,
             checkpoints,
             cover_events: 0,
+            kept_cover: (kept_cover, None),
             held,
             held_pads,
             held_keys: vec![0; count],
@@ -858,7 +877,7 @@ impl SongAudioEngine {
             }
             let instruments = &self.instruments;
             let (keys, pads, input) = (&mut self.held, &mut self.held_pads, &mut self.held_keys);
-            hold(&event, instruments, keys, pads, input, true);
+            hold(&event, instruments, keys, pads, input, None, true);
             self.action_index += 1;
         }
     }
@@ -1099,6 +1118,9 @@ fn tap_keys(
 impl AudioRenderer for SongAudioEngine {
     fn set_multi_core(&mut self, on: bool) {
         self.multi_core = on;
+    }
+    fn set_truncated_notes(&mut self, on: bool) {
+        self.truncated_notes = on;
     }
     fn render(&mut self, output: &mut [f32], channels: usize) {
         output.fill(0.0);
@@ -1666,17 +1688,32 @@ impl SongAudioEngine {
     /// The re-sync's cover ([`cover`]) of the first `index` actions: the nearest checkpoint at or before it, and the
     /// actions after it.
     fn cover_to(&mut self, index: usize) {
-        let from = self.checkpoints.restore(
-            index,
+        let (keys, pads, input, vels) = (
             &mut self.cover,
             &mut self.cover_pads,
             &mut self.cover_keys,
+            &mut self.cover_vels,
         );
+        let (kept, at) = &mut self.kept_cover;
+        if *at == Some(index) {
+            kept.load(0, keys, pads, input, vels);
+            return;
+        }
+        let from = self.checkpoints.restore(index, keys, pads, input, vels);
         for event in &self.actions[from..index] {
-            let (keys, pads, input) = (&mut self.cover, &mut self.cover_pads, &mut self.cover_keys);
-            hold(event, &self.instruments, keys, pads, input, false);
+            hold(
+                event,
+                &self.instruments,
+                keys,
+                pads,
+                input,
+                Some(vels),
+                false,
+            );
         }
         self.cover_events += (index - from) as u64;
+        kept.save(keys, pads, input, vels);
+        *at = Some(index);
     }
 
     /// A running count-in `(done, end, beats)` counted at `from_bpm`, at the live tempo: its beats kept, its end on its
@@ -1814,7 +1851,8 @@ impl SongAudioEngine {
 
     /// The position re-sync at the playhead, while the transport rolls: a seek, right after a loop wrap, at play start
     /// (once a count-in ends) and after a song edit that re-syncs (a clip Mute or Unmute, a note moved:
-    /// [`AudioRenderer::take_over`]). A jump never re-triggers a note. The steps, on every channel:
+    /// [`AudioRenderer::take_over`]). A jump never re-triggers a note, unless chase notes are on
+    /// ([`Self::trigger_covered`]). The steps, on every channel:
     /// - 1: every param returns to its initial value (the saved or live one), but a MIDI CC (7–133, the pedal's too)
     ///   keeps its value and a live Pitch Bend or Aftertouch is no initial value;
     /// - 3: each key or pad the sequencer holds that no unmuted note covers gets its note-off
@@ -1834,18 +1872,91 @@ impl SongAudioEngine {
     /// except what the note-offs read (instruments, drum slots), which takes its initial value before step 3 when
     /// anything is held ([`Self::note_off_params_to_initial`]). Allocates nothing. A re-sync that finds something held
     /// (a seek while playing, an edit) replays the events from the nearest checkpoint before the playhead, at most
-    /// [`CHECKPOINT_SPAN`]; the loop wrap and play start hold nothing and skip it.
+    /// [`CHECKPOINT_SPAN`]; the loop wrap and play start hold nothing and skip it, unless chase notes are on: then
+    /// every loop wrap after the first copies the cover it kept ([`Self::kept_cover`]).
     fn resync(&mut self) {
         let frame = self.frame;
         self.action_index = self.actions.partition_point(|event| event.frame < frame);
-        if self.holds_any() {
-            self.note_off_params_to_initial();
-            self.cover_replays += 1;
-            self.cover_to(self.action_index);
-            self.release_uncovered(true, true);
+        let had_held = self.holds_any();
+        if had_held || self.truncated_notes {
+            if had_held {
+                self.note_off_params_to_initial();
+            }
+            if had_held || self.action_index > 0 {
+                self.cover_replays += 1;
+                self.cover_to(self.action_index);
+            } else {
+                let (keys, pads, input) =
+                    (&mut self.cover, &mut self.cover_pads, &mut self.cover_keys);
+                cover(&[], &self.instruments, keys, pads, input);
+            }
+            if had_held {
+                self.release_uncovered(true, true);
+            }
         }
         self.restore_params(frame, true);
+        if self.truncated_notes {
+            self.trigger_covered();
+        }
         self.relaunch_clips();
+    }
+
+    /// Chase notes, the re-sync's last step before the audio clips: each key the cover holds and the sequencer does
+    /// not, that no action starts at the playhead, gets a note-on with its covering note's velocity and pan (a notes
+    /// lane's pad centred, as in playback), and the sequencer holds it from now on, so the covering note's note-off
+    /// ends it. A Honeydew deviation (PR #199, off by default): FL Studio Mobile never starts a note mid-span.
+    fn trigger_covered(&mut self) {
+        for channel in 0..self.cover.len() {
+            let mut covered_keys = self.cover_keys[channel];
+            for key in 0..=127u8 {
+                if covered_keys >> key & 1 == 1 {
+                    let starts =
+                        |action| matches!(action, Action::Key { key: k, on: true } if k == key);
+                    if self.starts_now(channel, starts) {
+                        covered_keys &= !(1 << key);
+                    }
+                }
+            }
+            self.sounding[channel] |= covered_keys;
+            self.held_keys[channel] |= covered_keys;
+
+            for row in 0..self.cover[channel].len() {
+                let id = self.instruments[channel]
+                    .get(row)
+                    .map_or(KIT, |(id, _)| *id);
+                for key in 0..=127u8 {
+                    let k = usize::from(key);
+                    let covered = self.cover[channel][row][k];
+                    let held = self.held[channel][row][k];
+                    if covered == 0 || held > 0 {
+                        continue;
+                    }
+                    let starts = |action| match action {
+                        Action::NoteOn {
+                            instance_id,
+                            key: k,
+                            ..
+                        } => instance_id == id && k == key,
+                        _ => false,
+                    };
+                    if self.starts_now(channel, starts) {
+                        continue;
+                    }
+                    let (velocity, pan) = self.cover_vels[channel][row][k];
+                    if id == KIT {
+                        if let Some(kit) = self.kit(channel) {
+                            kit.note_on(key, velocity, 0.5);
+                        }
+                    } else if let Some(module) = self
+                        .instrument(channel, id)
+                        .filter(|module| module.hears(key))
+                    {
+                        module.instrument.note_on(key, velocity, pan);
+                    }
+                    self.held[channel][row][k] = covered;
+                }
+            }
+        }
     }
 
     /// Step 1 of the re-sync for what the note-offs of step 3 read: every instrument's params (a MiniSynth latches its
@@ -2185,6 +2296,9 @@ impl SongAudioEngine {
     }
 }
 
+/// Per key, a note-on's velocity and pan (chase notes).
+type NoteVels = [(f32, f32); 128];
+
 /// The actions between two of the cover's checkpoints: a re-sync replays at most this many.
 const CHECKPOINT_SPAN: usize = 4096;
 
@@ -2196,6 +2310,7 @@ struct Checkpoints {
     keys: Vec<[u8; 128]>,
     pads: Vec<u8>,
     input: Vec<u128>,
+    vels: Vec<[(f32, f32); 128]>,
 }
 
 impl Checkpoints {
@@ -2208,15 +2323,28 @@ impl Checkpoints {
     ) -> Self {
         let (mut keys, mut pads) = (keys.to_vec(), pads.to_vec());
         let mut input = vec![0; keys.len()];
+        let mut vels: Vec<Vec<[(f32, f32); 128]>> = keys
+            .iter()
+            .map(|rows| vec![[(0.0, 0.5); 128]; rows.len()])
+            .collect();
         cover(&[], instruments, &mut keys, &mut pads, &mut input);
         let mut checkpoints = Self::default();
         for span in actions.as_chunks::<CHECKPOINT_SPAN>().0 {
             for event in span {
-                hold(event, instruments, &mut keys, &mut pads, &mut input, false);
+                hold(
+                    event,
+                    instruments,
+                    &mut keys,
+                    &mut pads,
+                    &mut input,
+                    Some(&mut vels),
+                    false,
+                );
             }
             checkpoints.keys.extend(keys.iter().flatten());
             checkpoints.pads.extend(pads.iter().flatten());
             checkpoints.input.extend(&input);
+            checkpoints.vels.extend(vels.iter().flatten().copied());
         }
         checkpoints
     }
@@ -2229,16 +2357,37 @@ impl Checkpoints {
         keys: &mut [Vec<[u8; 128]>],
         pads: &mut [Vec<u8>],
         input: &mut [u128],
+        vels: &mut [Vec<[(f32, f32); 128]>],
     ) -> usize {
         let Some(at) = (index / CHECKPOINT_SPAN).checked_sub(1) else {
             keys.iter_mut().flatten().for_each(|row| *row = [0; 128]);
             pads.iter_mut().flatten().for_each(|count| *count = 0);
             input.fill(0);
+            vels.iter_mut()
+                .flatten()
+                .for_each(|row| *row = [(0.0, 0.5); 128]);
             return 0;
         };
+        self.load(at, keys, pads, input, vels);
+        (at + 1) * CHECKPOINT_SPAN
+    }
+
+    /// Sets `keys`, `pads`, `input` and `vels` to checkpoint `at`.
+    fn load(
+        &self,
+        at: usize,
+        keys: &mut [Vec<[u8; 128]>],
+        pads: &mut [Vec<u8>],
+        input: &mut [u128],
+        vels: &mut [Vec<[(f32, f32); 128]>],
+    ) {
         let width = keys.iter().map(Vec::len).sum::<usize>();
         let rows = keys.iter_mut().flatten();
         rows.zip(&self.keys[at * width..])
+            .for_each(|(row, saved)| *row = *saved);
+        vels.iter_mut()
+            .flatten()
+            .zip(&self.vels[at * width..])
             .for_each(|(row, saved)| *row = *saved);
         let width = pads.iter().map(Vec::len).sum::<usize>();
         let counts = pads.iter_mut().flatten();
@@ -2246,7 +2395,25 @@ impl Checkpoints {
             .zip(&self.pads[at * width..])
             .for_each(|(count, saved)| *count = *saved);
         input.copy_from_slice(&self.input[at * input.len()..(at + 1) * input.len()]);
-        (at + 1) * CHECKPOINT_SPAN
+    }
+
+    /// The only checkpoint, 0, set to `keys`, `pads`, `input` and `vels`. Allocates nothing once it has held a cover
+    /// of this shape.
+    fn save(
+        &mut self,
+        keys: &[Vec<[u8; 128]>],
+        pads: &[Vec<u8>],
+        input: &[u128],
+        vels: &[Vec<[(f32, f32); 128]>],
+    ) {
+        self.keys.clear();
+        self.keys.extend(keys.iter().flatten());
+        self.pads.clear();
+        self.pads.extend(pads.iter().flatten());
+        self.input.clear();
+        self.input.extend(input);
+        self.vels.clear();
+        self.vels.extend(vels.iter().flatten());
     }
 }
 
@@ -2262,7 +2429,7 @@ fn cover(
     pads.iter_mut().flatten().for_each(|count| *count = 0);
     input.fill(0);
     for event in actions {
-        hold(event, instruments, keys, pads, input, false);
+        hold(event, instruments, keys, pads, input, None, false);
     }
 }
 
@@ -2271,13 +2438,15 @@ fn cover(
 /// and in `input` the keys at the channel's input (the last event of each). `played`: the sequencer's own hold, where a
 /// hit without a note-off (a step lane's, a length-0 or Repeat hit) holds its pad until something releases it.
 /// Otherwise a re-sync's cover: a step lane's earlier hit covers its pad to its clip's end ([`Action::StepCover`]), and
-/// other hits without a note-off cover nothing.
+/// other hits without a note-off cover nothing. `vels` (chase notes): per row and key, the last note-on's velocity and
+/// pan.
 fn hold(
     event: &ScheduledAction,
     instruments: &[Vec<(i32, InstrumentModule)>],
     keys: &mut [Vec<[u8; 128]>],
     pads: &mut [Vec<u8>],
     input: &mut [u128],
+    vels: Option<&mut [Vec<NoteVels>]>,
     played: bool,
 ) {
     let channel = event.channel;
@@ -2295,13 +2464,24 @@ fn hold(
         }
         (
             Action::NoteOn {
-                instance_id, key, ..
+                instance_id,
+                key,
+                velocity,
+                pan,
             },
             _,
-        ) => (
-            row(instance_id).and_then(|r| keys[channel][r].get_mut(usize::from(key))),
-            up,
-        ),
+        ) => {
+            let r = row(instance_id);
+            if let (Some(r), Some(v)) = (r, vels)
+                && let Some(slot) = v[channel][r].get_mut(usize::from(key))
+            {
+                *slot = (velocity, pan);
+            }
+            (
+                r.and_then(|r| keys[channel][r].get_mut(usize::from(key))),
+                up,
+            )
+        }
         (Action::NoteOff { instance_id, key }, _) => (
             row(instance_id).and_then(|r| keys[channel][r].get_mut(usize::from(key))),
             down,
@@ -2380,6 +2560,44 @@ mod tests {
         assert_eq!(engine.cover_replays, 0);
         engine.seek(u64::from(PPQ));
         assert_eq!(engine.cover_replays, 1);
+    }
+
+    /// Chase notes (PR #199): every loop wrap starts the note spanning the loop start, but only the first replays the
+    /// actions up to the start: the later wraps copy the cover it kept, so a wrap costs no replay on the audio thread.
+    #[test]
+    fn chase_notes_replay_the_actions_once_for_every_loop_wrap() {
+        let mut song = Song {
+            tempo_bpm: 120.0,
+            play_loop: Some((PPQ, 2 * PPQ)),
+            ..Song::default()
+        };
+        song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+        let clip = song.channels[1].lanes[0].add_clip(0, 4.0);
+        for (beat, len_beats, key) in [(0.0, 1.5, 60), (0.25, 0.25, 64)] {
+            clip.events.push(Event::Note {
+                pos: (beat * f64::from(PPQ)) as u32,
+                len_beats,
+                key,
+                velocity: Event::DEFAULT_VELOCITY,
+                pan: Event::DEFAULT_PAN,
+                slide: false,
+            });
+        }
+        let mut engine = SongAudioEngine::new(&song, 48_000.0).unwrap();
+        engine.set_truncated_notes(true);
+        engine.play();
+        let mut output = vec![0.0; 1000 * 2];
+        engine.render(&mut output, 2);
+        let replayed = engine.cover_events;
+        assert!(replayed > 0);
+        // Four wraps, each starting C4 again.
+        for wrap in 0..4 {
+            for _ in 0..24 {
+                engine.render(&mut output, 2);
+            }
+            assert_eq!(engine.sounding(1), 1 << 60, "{wrap}");
+        }
+        assert_eq!(engine.cover_events, replayed);
     }
 
     /// A playing transport outside the play loop goes back into it at once, from before its start (Play or a seek
@@ -3245,7 +3463,8 @@ mod tests {
         /// Voices sounding at 0.2 each from their note-on; a note-off starts a release of two
         /// process calls that only `process` runs down, as a real instrument's voices are freed
         /// only where they render. State: the note-ons heard, and the voices (key, release left).
-        struct Probe(Arc<Mutex<(usize, Vec<(u8, Option<usize>)>)>>);
+        type ProbeState = (usize, Vec<(u8, Option<usize>)>);
+        struct Probe(Arc<Mutex<ProbeState>>);
         impl Instrument for Probe {
             fn set_parameter(&mut self, _: usize, _: f32) {}
             fn note_on(&mut self, key: u8, _: f32, _: f32) {

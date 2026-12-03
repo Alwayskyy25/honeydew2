@@ -266,9 +266,9 @@ pub struct HoneydewApp {
     /// The audio editor's region op waiting to be saved (`app/audio_edit.rs`).
     audio_edit: Option<audio_edit::Pending>,
     /// The audio export rendering behind the busy screen (`app/export.rs`).
-    export: Option<crate::project_files::export::Job>,
-    /// The export progress screen's X (or Escape) was pressed: the export under way is cancelled at its next
-    /// slice ([`AppCtx::export_abort`], handed over each frame like `midi_rescan`).
+    export: Option<crate::project_files::export::Exporting>,
+    /// The export progress screen's X (or Escape) was pressed: the export under way is cancelled
+    /// ([`AppCtx::export_abort`], handed over each frame like `midi_rescan`).
     export_abort: bool,
     /// `Restore demo songs` behind its loading screen (`app/demo_restore.rs`).
     demo_restore: Option<demo_restore::DemoRestore>,
@@ -481,6 +481,8 @@ impl HoneydewApp {
             ..Self::default()
         };
         app.audio.set_multi_core(app.settings.multi_core);
+        app.audio
+            .set_truncated_notes(app.settings.play_truncated_notes);
         sample_cache::set_memory_limit(app.settings.sample_memory_limit);
         app.history.limit = history::set_size_limit(app.settings.version_size_limit);
         // The song the app starts with is created now (MET`created`).
@@ -580,6 +582,10 @@ impl HoneydewApp {
             }
             if self.settings.multi_core != self.settings_saved.multi_core {
                 self.audio.set_multi_core(self.settings.multi_core);
+            }
+            if self.settings.play_truncated_notes != self.settings_saved.play_truncated_notes {
+                self.audio
+                    .set_truncated_notes(self.settings.play_truncated_notes);
             }
             // The next loads plan with it.
             sample_cache::set_memory_limit(self.settings.sample_memory_limit);
@@ -769,8 +775,9 @@ impl HoneydewApp {
                 self.slots.keyboard_settings.editor = chord_editor;
                 let editor = &mut self.slots.drum_editor;
                 (editor.step.fold, editor.grid.fold) = folds;
-                // The clip selection, the timeline's scroll and the ruler's gesture belong to the old song too.
-                self.main_screen.clips = Default::default();
+                // The clip selection, the timeline's scroll and the ruler's gesture belong to the old song too; the clip
+                // clipboard stays (#208).
+                self.main_screen.clips.song_replaced();
                 self.main_screen.cancel_hold();
                 self.main_screen.region = Default::default();
                 self.main_screen.scroll_x = 0.0;
@@ -2234,7 +2241,7 @@ impl HoneydewApp {
         self.plugins_frame(ctx, snapshot.as_ref().map_or(0, |s| s.transport_tick));
         let was_playing = self.main_screen.playing;
         let was_recording = self.recording();
-        // A slice of the export under way, which stops the transport (`app/export.rs`).
+        // The export under way taken in, which stops the transport (`app/export.rs`).
         self.export_slice(ctx);
         // The latency calibration's test stops the transport and holds it.
         if matches!(self.calibration, Some(input::Calibrating::Running(_))) {
@@ -2915,7 +2922,7 @@ impl HoneydewApp {
             );
             crate::ui::performance::overlay(ctx, &cx, self.now, work, p, at);
         }
-        // The song file the next start opens again.
+        // The song file the next start opens again; not the new song a start shows before it opens that (#187).
         let file = self.files.song_file().unwrap_or(std::path::Path::new(""));
         if std::path::Path::new(&self.settings.last_song) != file {
             self.settings.last_song = file.to_string_lossy().into_owned();
@@ -2933,15 +2940,7 @@ impl HoneydewApp {
         self.keep_settings(ctx);
         // The playhead follows the audio, and a lit level meter falls to rest at the meters' release, stopped too (#41);
         // otherwise egui repaints only on input.
-        let lit = |s: &OutputSnapshot| {
-            (s.module_meters.iter()).any(|m| {
-                m.value
-                    .peak_left
-                    .max(m.value.peak_right)
-                    .max(m.value.input_peak)
-                    > 0.0
-            })
-        };
+        let lit = |s: &OutputSnapshot| s.module_meters.iter().any(|m| m.value.lit());
         // Issue #72: at rest, the audio can still move with no input to repaint for while a key sounds or for a while
         // after a command went to it (a meter lights up to the output's latency later): a frame every 50 ms then.
         let sent = self.audio.sent();
