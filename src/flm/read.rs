@@ -30,7 +30,7 @@ use crate::song::points::{Shape, ShapeKind};
 use crate::song::{
     AutomationTarget, CHANNEL_ID_LIMIT, Channel, ChannelKind, Clip, ClipFileState, DrumGrid,
     DrumKit, Event, KeyboardState, Lane, LaneKind, MetaState, MidiSend, Modulation, ModuleInstance,
-    PPQ, Pattern, PatternMember, Raw, RawChunk, SamplerSlot, SendState, Song, SynthKind, TimeSig,
+    PPQ, Raw, RawChunk, SamplerSlot, SendState, Song, SynthKind, TimeSig,
 };
 use honeydew_audio::dwp::Cstm;
 
@@ -420,18 +420,6 @@ impl Reader {
                         None => self.unknown(&chunk, &mut song.file.unknown_chunks)?,
                     }
                 }
-                // A pattern container (`flm::write`): its members are checked against the channels
-                // once they are all read ([`Song::validate_patterns`] below); a broken one, or one
-                // whose id an earlier `HDPt` took, is kept as unknown.
-                b"HDPt" => {
-                    self.charge(2 * size_of::<Pattern>() + chunk.payload.len(), &chunk.path)?;
-                    match pattern(&chunk) {
-                        Some(pattern) if !song.patterns.iter().any(|p| p.id == pattern.id) => {
-                            song.patterns.push(pattern)
-                        }
-                        _ => self.unknown(&chunk, &mut song.file.unknown_chunks)?,
-                    }
-                }
                 // The project sample rate (PR #87, `flm::write`): a rate it does not offer is kept as unknown.
                 b"HDSR" => match <[u8; 4]>::try_from(chunk.payload).map(u32::from_le_bytes) {
                     Ok(rate) if crate::song::SAMPLE_RATES.contains(&rate) => {
@@ -522,9 +510,6 @@ impl Reader {
                 clip.fit_loop(bar);
             }
         }
-        // Pattern members name channels, lanes and clips that only exist now: re-resolve their lanes
-        // and prune the ones whose channel, lane or clip is not in the file, so a pattern never dangles.
-        song.validate_patterns();
         Ok(song)
     }
 
@@ -1260,46 +1245,6 @@ fn head(chunk: &Chunk<'_>, song: &mut Song) -> Result<Option<i32>, FlmError> {
     }
     song.file.head_extra = reader.rest().to_vec();
     Ok(Some(next as i32))
-}
-
-/// An `HDPt` (`flm::write`); `None` for a short one, a bad lane kind or a bad hue, which the reader keeps
-/// as unknown. Members are not checked here: their channels are read later ([`Song::validate_patterns`]).
-fn pattern(chunk: &Chunk<'_>) -> Option<Pattern> {
-    let mut r = chunk.reader();
-    let (id, hue) = (r.u32().ok()?, r.f32().ok()?);
-    let name = text(r.vstr32().ok()?);
-    let count = r.u32().ok()? as usize;
-    // A member is 21 bytes; a count the payload cannot hold is a broken chunk, not a big pattern.
-    if count > r.remaining() / 21 || !hue.is_finite() {
-        return None;
-    }
-    let mut members = Vec::with_capacity(count);
-    for _ in 0..count {
-        let channel = r.i32().ok()?;
-        let lane = r.u32().ok()? as usize;
-        let kind = match r.u8().ok()? {
-            0 => LaneKind::Notes,
-            1 => LaneKind::Automation,
-            2 => LaneKind::Audio,
-            3 => LaneKind::Drums,
-            _ => return None,
-        };
-        let target = (r.i32().ok()?, r.i32().ok()?);
-        let clip = r.u32().ok()?;
-        members.push(PatternMember {
-            channel,
-            lane,
-            kind,
-            target,
-            clip,
-        });
-    }
-    Some(Pattern {
-        id,
-        name,
-        hue,
-        members,
-    })
 }
 
 /// `META`: fields that are cut short take their loader defaults.

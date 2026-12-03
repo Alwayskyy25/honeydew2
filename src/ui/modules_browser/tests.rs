@@ -91,7 +91,6 @@ const SPEC: &[(&str, &[&str])] = &[
         "LEMON STUDIO",
         &[
             "Citrus",
-            "Harmor",
             "Lemon Drum Sampler",
             "Lemon Sampler",
             "Lemon Slicer",
@@ -103,7 +102,6 @@ const SPEC: &[(&str, &[&str])] = &[
             "Lemon Filter",
             "Lemon Flanger",
             "Lemon Formula Controller",
-            "Lemon NewTone",
             "Lemon Parametric EQ",
             "Lemon Peak Controller",
             "Lemon Phaser",
@@ -237,7 +235,6 @@ fn where_no_instrument_goes_the_list_leaves_out_instrument_the_synths_and_the_no
             "Citrus",
             "Lemon Drum Sampler",
             "Lemon Slicer",
-            "Harmor",
         ];
         let notes = [
             "NOTE EFFECT",
@@ -916,7 +913,6 @@ fn top_level_lists_the_actions_then_the_instruments_then_the_effects_each_by_typ
             "SoundFont Player",
             // The built-in plugins, which have no type id of their own: by name.
             "Citrus",
-            "Harmor",
             "Lemon Drum Sampler",
             "Lemon Sampler",
             "Lemon Slicer",
@@ -973,7 +969,6 @@ fn top_level_lists_the_actions_then_the_instruments_then_the_effects_each_by_typ
             "Lemon Filter",
             "Lemon Flanger",
             "Lemon Formula Controller",
-            "Lemon NewTone",
             "Lemon Parametric EQ",
             "Lemon Peak Controller",
             "Lemon Phaser",

@@ -126,55 +126,6 @@ pub fn float32_wav<C: AsRef<[f32]>>(rate: u32, channels: &[C]) -> Vec<u8> {
     out
 }
 
-/// A RIFF `cue ` chunk holding one cue point per position in
-/// `positions` (frame offsets into the file's audio). Each point is
-/// the standard 24-byte record: identifier (its index), `dwPosition`
-/// (the position), the `data` chunk id, and zero chunk/block starts
-/// with `dwSampleOffset` repeating the position — the layout
-/// `sample::decode` reads back into `SampleMeta::cues`.
-pub fn cue_chunk(positions: &[u32]) -> Vec<u8> {
-    let size = 4 + 24 * positions.len();
-    let mut out = Vec::with_capacity(8 + size);
-    out.extend_from_slice(b"cue ");
-    out.extend_from_slice(&(size as u32).to_le_bytes());
-    out.extend_from_slice(&(positions.len() as u32).to_le_bytes());
-    for (i, &pos) in positions.iter().enumerate() {
-        out.extend_from_slice(&(i as u32).to_le_bytes()); // dwIdentifier
-        out.extend_from_slice(&pos.to_le_bytes()); // dwPosition
-        out.extend_from_slice(b"data"); // fccChunk
-        out.extend_from_slice(&0u32.to_le_bytes()); // dwChunkStart
-        out.extend_from_slice(&0u32.to_le_bytes()); // dwBlockStart
-        out.extend_from_slice(&pos.to_le_bytes()); // dwSampleOffset
-    }
-    out
-}
-
-/// [`float32_wav`] with a `cue ` chunk (see [`cue_chunk`]) before the
-/// data, carrying e.g. NewTone note-region markers.
-pub fn float32_wav_with_cues<C: AsRef<[f32]>>(
-    rate: u32,
-    channels: &[C],
-    positions: &[u32],
-) -> Vec<u8> {
-    let frames = channels.iter().map(|c| c.as_ref().len()).min().unwrap_or(0);
-    let data_len = frames * channels.len() * 4;
-    let mut out = header(
-        3,
-        channels.len() as u16,
-        rate,
-        32,
-        data_len as u64,
-        &cue_chunk(positions),
-    );
-    out.reserve(data_len);
-    for i in 0..frames {
-        for c in channels {
-            out.extend_from_slice(&c.as_ref()[i].to_le_bytes());
-        }
-    }
-    out
-}
-
 /// A `LIST` `INFO` chunk of `tags`, Vorbis comment fields as INFO ids: `TITLE` INAM, `ARTIST` IART, `ALBUM` IPRD,
 /// `GENRE` IGNR, `DATE` ICRD, `COMMENT` ICMT, `ENCODER` ISFT; each text in UTF-8, zero-terminated, its chunk padded to
 /// an even size. Other fields are left out; with none there is no chunk.

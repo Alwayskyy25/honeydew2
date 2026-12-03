@@ -62,8 +62,6 @@ mod song_load;
 pub(crate) mod live;
 // Audio files dropped on the app.
 mod file_drop;
-// Harmor resynthesis / image-synthesis analysis jobs.
-mod harmor_maps;
 // The desktop's sound library: its install and the notice at start.
 #[cfg(all(not(target_arch = "wasm32"), not(mobile)))]
 mod sounds;
@@ -305,8 +303,6 @@ pub struct HoneydewApp {
     gated: Vec<(f64, usize, u8)>,
     /// Audio files dropped on the app, decoding (`app/file_drop.rs`).
     importing: Option<file_drop::Importing>,
-    /// Harmor analyses running on the worker (`app/harmor_maps.rs`).
-    harmor_jobs: Vec<harmor_maps::Job>,
     #[cfg(all(not(target_arch = "wasm32"), not(mobile)))]
     control: Option<control::Bridge>,
     /// `Install sound library…` running (`app/sounds.rs`).
@@ -396,7 +392,6 @@ impl Default for HoneydewApp {
             fresh: Vec::new(),
             gated: Vec::new(),
             importing: None,
-            harmor_jobs: Vec::new(),
             #[cfg(all(not(target_arch = "wasm32"), not(mobile)))]
             control: None,
             #[cfg(all(not(target_arch = "wasm32"), not(mobile)))]
@@ -3078,8 +3073,6 @@ mod tests {
     mod song_load;
     // Audio files dropped on the app.
     mod file_drop;
-    // Editor drags (Tesla / NewTone / Harmor) and their drop targets.
-    mod editor_drag;
     // A finger's tap in the web build.
     mod web_touch;
     // A start opens the last song again.

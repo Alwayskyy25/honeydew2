@@ -28,7 +28,6 @@ use os_ui::kit::menu::{self as kmenu, MenuLayout};
 use crate::metrics::Metrics;
 use crate::plugins;
 use crate::plugins::builtin::Builtin;
-use crate::ui::file_drag::{self, DropTarget, EditorAudio, EditorOrigin};
 use crate::ui::{Finger, MOUSE, fingers, focus_lost, gesture};
 
 /// Two presses closer than this (seconds and points) are a double click: a finger's second tap lands a little off.
@@ -177,47 +176,6 @@ pub(crate) fn show(
         (card.pressed, card.finger, card.long_menu) = (None, None, false);
     }
     embed::pump(editor);
-    // Design §6.4: an editor drag-out posted while this card's editor ran
-    // (Tesla's drag-out button, the Harmor / NewTone DRAG handles) seeds
-    // the app's editor drag now, while the initiating press may still be
-    // down, so that press carries the drag. This card polls first for its
-    // own editor: cards drawn earlier in the frame ran before the post
-    // existed.
-    for path in embed::take_drag_out() {
-        let origin = match plugin.clap_id() {
-            "org.openstudio.tesla" => EditorOrigin::Tesla,
-            "org.openstudio.lemon-newtone" => EditorOrigin::NewTone,
-            _ => EditorOrigin::HarmorResynth,
-        };
-        let label = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        file_drag::start_editor_audio(
-            &ctx,
-            EditorAudio {
-                path,
-                label,
-                origin,
-            },
-        );
-    }
-    // Design §4.3: the Lemon Sampler's and Harmor's cards are drop
-    // targets for an editor drag (the file goes to their editor as a
-    // drop; Harmor treats it as a resynthesis source).
-    if matches!(
-        plugin.clap_id(),
-        "org.openstudio.open-sampler" | "org.openstudio.lemon-harmor"
-    ) {
-        file_drag::register_target(
-            ui,
-            rect,
-            DropTarget::LemonCard {
-                channel_id,
-                module: instance_id,
-            },
-        );
-    }
     // Issue #72: only what changed goes into the texture (a whole frame is megabytes, a knob turn a small patch of
     // it); all of it into a new texture or at a new size.
     let (shown, whole) = (card.size, card.texture.is_none());

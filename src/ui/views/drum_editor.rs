@@ -722,25 +722,6 @@ fn show_pads(pads: &mut Pads, ui: &mut egui::Ui, app: &mut AppCtx, channel: usiz
         color,
         locked,
     );
-    // Design §4.3: each pad is an editor drag's drop target — its slot
-    // takes the WAV (a pad past the kit's slots grows a new one).
-    {
-        let ppp = app.cx.m.ppp();
-        let screen_w = ui.ctx().content_rect().width() * ppp;
-        let grid = drums::pad_grid(keyboard * ppp, screen_w, app.cx.m.u_px());
-        for pad in 0..drums::PAD_COUNT {
-            let slot = drums::pad_slot(kit, pad);
-            let rect = egui::Rect::from_center_size(
-                grid.centres[pad] / ppp,
-                egui::vec2(2.0 * grid.r / ppp, 2.0 * grid.r / ppp),
-            );
-            crate::ui::file_drag::register_target(
-                &ui,
-                rect,
-                crate::ui::file_drag::DropTarget::DrumSlot { channel, slot },
-            );
-        }
-    }
     let (now, mut pressed, mut swap) = (ui.input(|i| i.time), Vec::new(), None);
     for action in actions {
         let command = match action {

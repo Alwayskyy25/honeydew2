@@ -71,54 +71,6 @@ pub enum Dropped {
     Library(PathBuf, Place),
     /// Library audio files sent to the playlist ([`send`]): no place, as off the playlist.
     Sent(Vec<PathBuf>),
-    /// An editor's audio ([`start_editor_audio`]) dropped on the playlist (`None`: off it, cancelled).
-    Editor(EditorAudio, Option<Place>),
-    /// An editor's audio dropped on a registered non-playlist target ([`register_target`]).
-    EditorTarget(EditorAudio, DropTarget),
-}
-
-/// Which editor an [`EditorAudio`] payload came from (design §4.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EditorOrigin {
-    /// The built-in audio clip editor.
-    AudioClipEditor,
-    /// Lemon NewTone's editor (its loaded sample, corrected: the render of its current edits).
-    NewTone,
-    /// Tesla's editor (its held take, via the §6.4 drag-out channel).
-    Tesla,
-    /// Harmor's editor (its resynthesis source).
-    HarmorResynth,
-}
-
-/// Audio an editor hands to a drag (design §4.2): always a real WAV file
-/// on disk, rendered from the source module's current settings before the
-/// drag starts, so the drop side needs no new decode path.
-#[derive(Clone, Debug, PartialEq)]
-pub struct EditorAudio {
-    /// The WAV file the payload carries.
-    pub path: PathBuf,
-    /// Shown following the pointer.
-    pub label: String,
-    /// The editor it came from.
-    pub origin: EditorOrigin,
-}
-
-/// A non-playlist drop target for an editor drag (design §4.3). Targets
-/// register their rect each frame while drawn ([`register_target`]); the
-/// smallest registered rect under the pointer wins.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DropTarget {
-    /// The rack view's background: a new sampler channel holding the WAV.
-    Rack,
-    /// A DW Sampler module's card: the module loads the WAV as its sample.
-    DwSampler { channel: usize, module: i32 },
-    /// A drum pad of a drums channel: the pad's slot (its index in the
-    /// kit, resolved where the pads are drawn) takes the WAV.
-    DrumSlot { channel: usize, slot: usize },
-    /// A Lemon plugin's card (Lemon Sampler, Harmor): the file is handed
-    /// to its editor as a drop (Harmor: resynthesis source of its current
-    /// image).
-    LemonCard { channel_id: i32, module: i32 },
 }
 
 /// What lives between frames, in the context's memory.
@@ -126,16 +78,8 @@ pub enum DropTarget {
 struct State {
     /// The in-app drag: the file and its row's name.
     dragged: Option<(PathBuf, String)>,
-    /// An editor drag ([`EditorAudio`]) under way.
-    editor: Option<EditorAudio>,
-    /// The editor drag is armed, not live: it was seeded while the pointer
-    /// was up (an editor button that fires on release, design §6.4 Q4), so
-    /// it waits for the next press before it can drop.
-    armed: bool,
     /// The drop target the playlist found, with the frame it found it in and its shapes.
     target: Option<(u64, Place, Vec<Shape>)>,
-    /// The non-playlist targets registered this frame ([`register_target`]).
-    targets: Vec<(u64, Rect, DropTarget)>,
     /// The curtain's p.
     p: f32,
     /// The files [`send`] hands over.
@@ -173,53 +117,9 @@ pub fn send(ctx: &Context, paths: Vec<PathBuf>) {
     ctx.request_repaint();
 }
 
-/// Starts an editor drag ([`EditorAudio`], design §4.2): seeded by a
-/// Lemon card that took a drag-out (design §6.4) or by an editor's DRAG
-/// handle. When the initiating press is still down it is live at once and
-/// that press carries it; when the pointer is already up (the editor's
-/// button fired on release) it arms, and the next press-drag carries it —
-/// its label chip shows meanwhile. One drag under way stays.
-pub fn start_editor_audio(ctx: &Context, audio: EditorAudio) {
-    let mut s = state(ctx);
-    if s.dragged.is_none() && s.editor.is_none() {
-        s.armed = !ctx.input(|i| i.pointer.primary_down());
-        s.editor = Some(audio);
-        keep(ctx, s);
-        ctx.request_repaint();
-    }
-}
-
-/// An editor drag is under way (armed or live).
-pub fn editor_dragging(ctx: &Context) -> bool {
-    state(ctx).editor.is_some()
-}
-
-/// Registers a non-playlist drop target's rect for this frame (design
-/// §4.3): call while the target is drawn. Only an editor drag reads them.
-pub fn register_target(ui: &Ui, rect: Rect, target: DropTarget) {
-    let ctx = ui.ctx();
-    let mut s = state(ctx);
-    let frame = ctx.cumulative_frame_nr();
-    s.targets.retain(|t| t.0 == frame);
-    s.targets.push((frame, rect, target));
-    keep(ctx, s);
-}
-
-/// The registered target under `pos` in `targets` (frame-tagged): the
-/// smallest rect containing it wins, so a card inside the rack view beats
-/// the rack itself.
-fn target_at(targets: &[(u64, Rect, DropTarget)], frame: u64, pos: Pos2) -> Option<DropTarget> {
-    targets
-        .iter()
-        .filter(|t| t.0 == frame && t.1.contains(pos))
-        .min_by(|a, b| (a.1.area()).total_cmp(&b.1.area()))
-        .map(|t| t.2)
-}
-
 /// An in-app drag is under way: the browser's list does not scroll with it.
 pub fn dragging(ctx: &Context) -> bool {
-    let s = state(ctx);
-    s.dragged.is_some() || s.editor.is_some()
+    state(ctx).dragged.is_some()
 }
 
 /// Whether the press on the browser row `response` starts a drag of it this frame: held past its long press
@@ -273,7 +173,6 @@ pub fn playlist(
     let pos = ui.input(|i| match &s.dragged {
         // Not the latest position, which a finger's lift clears in its release frame (`PointerGone`).
         Some(_) => i.pointer.interact_pos(),
-        None if s.editor.is_some() && !s.armed => i.pointer.interact_pos(),
         None if hovering(i, is_audio) || !audio_dropped(i).is_empty() => i.pointer.hover_pos(),
         None => None,
     });
@@ -413,7 +312,7 @@ pub fn end_frame(ctx: &Context, cx: &UiCtx) -> Option<Dropped> {
     let mut s = state(ctx);
     let frame = ctx.cumulative_frame_nr();
     let place = (s.target.take()).filter(|t| t.0 == frame);
-    let (hover, dt, files, down, pointer, interact) = ctx.input(|i| {
+    let (hover, dt, files, down, pointer) = ctx.input(|i| {
         let p = &i.pointer;
         (
             hovering(i, known),
@@ -421,25 +320,8 @@ pub fn end_frame(ctx: &Context, cx: &UiCtx) -> Option<Dropped> {
             audio_dropped(i),
             p.primary_down(),
             p.latest_pos(),
-            p.interact_pos(),
         )
     });
-    // An armed editor drag goes live on the next press (design §6.4 Q4).
-    if s.editor.is_some() && s.armed && down {
-        s.armed = false;
-    }
-    // The non-playlist target under the pointer, for a live editor drag.
-    let editor_target = match (&s.editor, s.armed, interact) {
-        (Some(_), false, Some(pos)) => target_at(&s.targets, frame, pos),
-        _ => None,
-    };
-    let editor_rect = editor_target.and_then(|t| {
-        s.targets
-            .iter()
-            .find(|x| x.0 == frame && x.2 == t)
-            .map(|x| x.1)
-    });
-    s.targets.retain(|t| t.0 == frame);
     let goal = if hover { 1.0 } else { 0.0 };
     s.p += (goal - s.p) * (1.0 - (-dt / TAU_S).exp());
     if (goal - s.p).abs() < 1e-3 {
@@ -472,44 +354,6 @@ pub fn end_frame(ctx: &Context, cx: &UiCtx) -> Option<Dropped> {
     if let Some((_, _, shapes)) = &place {
         painter.extend(shapes.iter().cloned());
     }
-    if let Some(rect) = editor_rect {
-        let accent = c.accent.to_color32();
-        painter.rect(
-            rect,
-            m.u(0.15),
-            accent.gamma_multiply(0.18),
-            Stroke::new(2.0 * m.t(), accent),
-            StrokeKind::Inside,
-        );
-    }
-    // An editor drag's label follows the pointer like a library drag's;
-    // armed (waiting for a press), it chips at the top of the screen.
-    if let Some(audio) = &s.editor {
-        let at = if s.armed {
-            Some(pos2(
-                screen.center().x,
-                screen.top() + m.u(LABEL_GAP + LABEL_H),
-            ))
-        } else {
-            pointer
-        };
-        if let Some(at) = at {
-            let font = m.font_id(FontSize::Pt18);
-            let ink = c.text.to_color32();
-            let galley = painter.layout_no_wrap(audio.label.clone(), font, ink);
-            let size = vec2(galley.size().x + 2.0 * m.u(LABEL_PAD), m.u(LABEL_H));
-            let rect = Rect::from_center_size(at - vec2(0.0, m.u(LABEL_GAP) + size.y / 2.0), size);
-            let fill = c.menu_fill.to_color32();
-            painter.rect(
-                rect,
-                m.u(0.15),
-                fill,
-                Stroke::new(m.t(), ink),
-                StrokeKind::Inside,
-            );
-            painter.galley(rect.center() - galley.size() / 2.0, galley, ink);
-        }
-    }
     if let (Some((_, name)), Some(at)) = (&s.dragged, pointer) {
         let font = m.font_id(FontSize::Pt18);
         let ink = c.text.to_color32();
@@ -531,14 +375,6 @@ pub fn end_frame(ctx: &Context, cx: &UiCtx) -> Option<Dropped> {
         Some(Dropped::External(files, place))
     } else if !s.sent.is_empty() {
         Some(Dropped::Sent(std::mem::take(&mut s.sent)))
-    } else if !down && !s.armed && s.editor.is_some() {
-        let audio = s.editor.take().expect("editor drag");
-        ctx.request_repaint();
-        Some(match (place, editor_target) {
-            (Some(place), _) => Dropped::Editor(audio, Some(place)),
-            (None, Some(target)) => Dropped::EditorTarget(audio, target),
-            (None, None) => Dropped::Editor(audio, None),
-        })
     } else if !down && s.dragged.is_some() {
         let (path, _) = s.dragged.take().expect("dragged");
         ctx.request_repaint();
@@ -596,59 +432,5 @@ mod tests {
         rows[3].3 = 32.0;
         let at = |x, y| place(&song, (&rows, 64.0), pos2(x, y), 100.0, axis, beat);
         assert_eq!(at(132.0, 240.0), Some((insert(3, 128), 224.0)));
-    }
-
-    #[test]
-    fn an_editor_payload_carries_its_wav_label_and_origin() {
-        let audio = EditorAudio {
-            path: PathBuf::from("/tmp/Tesla/Take 1.wav"),
-            label: "Take 1.wav".into(),
-            origin: EditorOrigin::Tesla,
-        };
-        assert_eq!(audio.path.extension().unwrap(), "wav");
-        assert_eq!(audio.label, "Take 1.wav");
-        assert_eq!(audio.origin, EditorOrigin::Tesla);
-    }
-
-    #[test]
-    fn the_smallest_registered_target_under_the_pointer_wins() {
-        let frame = 7;
-        let rack = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 800.0));
-        let card = Rect::from_min_size(pos2(40.0, 100.0), vec2(300.0, 120.0));
-        let targets = vec![
-            (frame, rack, DropTarget::Rack),
-            (
-                frame,
-                card,
-                DropTarget::DwSampler {
-                    channel: 1,
-                    module: 2,
-                },
-            ),
-            // Last frame's registration is stale and never matches.
-            (
-                frame - 1,
-                rack,
-                DropTarget::DrumSlot {
-                    channel: 2,
-                    slot: 3,
-                },
-            ),
-        ];
-        // Over the card: the card, not the rack behind it.
-        assert_eq!(
-            target_at(&targets, frame, pos2(100.0, 150.0)),
-            Some(DropTarget::DwSampler {
-                channel: 1,
-                module: 2
-            })
-        );
-        // Over the rack only: the rack.
-        assert_eq!(
-            target_at(&targets, frame, pos2(10.0, 700.0)),
-            Some(DropTarget::Rack)
-        );
-        // Outside everything: nothing.
-        assert_eq!(target_at(&targets, frame, pos2(900.0, 10.0)), None);
     }
 }

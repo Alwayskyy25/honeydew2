@@ -60,7 +60,6 @@ use crate::song::{
 };
 use crate::theme::channel_color;
 use crate::ui::ctrl_menu::{CtrlAction, Touch};
-use crate::ui::file_drag::{self, DropTarget};
 use crate::ui::gesture;
 use crate::ui::layout::{self, Node, Size};
 use crate::ui::modules_browser::{InsertAt, Takes, add_module, paste_module};
@@ -1520,9 +1519,6 @@ impl RackPanel {
         let px = rect * ppp;
         let rack = Rect::from_min_max(px.min.round(), px.max.round());
         let rect = rack / ppp;
-        // Design §4.3: the rack is an editor drag's background target (a
-        // new sampler channel); its cards register smaller rects over it.
-        file_drag::register_target(ui, rect, DropTarget::Rack);
         let mut actions = RackActions::default();
         self.channel_id = channel.id;
         // The links of the channel's `CCLK`: its bound controls' `Unlink from MIDI CC`.
@@ -1637,18 +1633,6 @@ impl RackPanel {
             let id = module.instance_id;
             let slide = self.slides.get(&id).map_or(0.0, |o| o * u);
             let card = card.translate(vec2(0.0, slide)) / ppp;
-            // Design §4.3: a DW Sampler card (type 1) takes an editor
-            // drag's WAV as its sample.
-            if module.type_id == 1 {
-                file_drag::register_target(
-                    ui,
-                    card,
-                    DropTarget::DwSampler {
-                        channel: index,
-                        module: id,
-                    },
-                );
-            }
             // The held card goes on taking its press wherever it is.
             if held != Some(id) && !ui.clip_rect().intersects(card) {
                 continue;

@@ -78,7 +78,7 @@ fn views(song: &mut Song, local: Option<&Song>) {
     let from = local.unwrap_or(&default);
     local_fields!(Song, song, from; play_loop;
         title, tempo_bpm, time_sig, channels, key_root, key_scale, file, master_below, sections,
-        patterns, last_pattern_id, sample_rate);
+        sample_rate);
     let to = &mut song.file;
     let from = &from.file;
     local_fields!(SongFileState, to, from;
@@ -187,8 +187,7 @@ pub fn merge(base: &Song, current: &Song, edited: &Song) -> Result<Song, Conflic
     let (b, c, e) = (shared(base), shared(current), shared(edited));
     let mut out = c.clone();
     fields!(Song, b, c, e, out, "song";
-        title, tempo_bpm, time_sig, key_root, key_scale, play_loop, master_below, sections, patterns,
-        last_pattern_id, sample_rate;
+        title, tempo_bpm, time_sig, key_root, key_scale, play_loop, master_below, sections, sample_rate;
         channels, file);
     out.file = merge_file(&b.file, &c.file, &e.file)?;
     let bar = out.time_sig.bar_beats();
@@ -201,8 +200,6 @@ pub fn merge(base: &Song, current: &Song, edited: &Song) -> Result<Song, Conflic
         "channels",
         true,
     )?;
-    // The merged channels may no longer hold a merged pattern's members: prune the dead ones.
-    out.validate_patterns();
     validate(&out)?;
     keep_local(&mut out, current);
     Ok(out)

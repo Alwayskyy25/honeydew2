@@ -7,9 +7,6 @@ Lemon Studio (https://github.com/ItsAlphaNeon/Lemon-Studio, GPL-3.0-or-later, `L
 its clean-room VST 2 interface.
 
 They are path dependencies (the root `Cargo.toml`), not workspace members: their own lints and tests stay theirs.
-`lemon-autotune` is Honeydew's own plugin, not from upstream (it is marked as such in `plugins.txt`): the sync
-scripts must never delete it. So is `lemon-harmor`: Honeydew's port of MobileDAW's Harmor additive synthesizer
-(parameter contract `js/harmor/schema.js`, DSP `native/engine/harmor.{h,cpp}` of that project), marked the same way.
 `os-vst3` and `os-vst2` are the desktop build's only; `os-host` and `os-clap` every build's, for the built-in plugins. `os-engine` is also a dependency of `crates/audio` on every platform, for the effects. The hosts'
 tests need Lemon's engine and plugins, so their dev-dependencies are not carried; run them in Lemon Studio.
 
@@ -94,11 +91,7 @@ change)` or `(vendored addition)` in the code:
   keeps the file in `My Recordings` and puts it on a new audio track at the playhead (#117, `embed::take_sent`). Its
   other places (the selected channel, a new Lemon Slicer channel) stay unanswered. And Tesla's `Notes` (`Convert to
   score and dump to piano roll`), its notes kept for the thread (`take_scored`): Honeydew writes them into a new clip
-  on the selected channel at the playhead (#167, `embed::take_scored`). And a drag-out channel (`post_drag_out` /
-  `take_drag_out`, re-exported as `embed::take_drag_out`): Tesla's drag-out button and the Harmor / Autotune editors'
-  waveform-strip DRAG handles post the WAV they wrote, and Honeydew's Lemon card takes it the same frame and seeds
-  its in-app editor drag with it (FEATURE-HARMOR-DESIGN §4.2/§6.4); Tesla's embed shell posts it instead of the old
-  clipboard fallback.
+  on the selected channel at the playhead (#167, `embed::take_scored`).
 - Lemon Sampler: in the browser, a sample's effects are computed at once instead of on a thread (`os_plugkit::spawn`).
 - Lemon Delay: its About menu's line names no other maker's product (Honeydew shows none).
 - Lemon Parametric EQ (#95): its embedded editor's spectrum reads the signal behind the newest sample on a clock at

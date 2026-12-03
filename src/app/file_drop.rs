@@ -26,12 +26,12 @@ use eframe::egui;
 
 use super::{HoneydewApp, SongEdit};
 use crate::metrics::Metrics;
-use crate::project_files::{IMPORT_FAILED, load_pick};
+use crate::project_files::IMPORT_FAILED;
 use crate::song::{Channel, ChannelKind, Clip, Event, Lane, LaneKind, PPQ, SynthKind};
 use crate::ui::UiCtx;
 use crate::ui::clips::{ClipRef, end_tick};
-use crate::ui::file_drag::{self, DropTarget, Dropped, EditorAudio, EditorOrigin, Place};
-use crate::ui::views::sample_picker::{self, Decoded, drop_clip, drop_decode};
+use crate::ui::file_drag::{self, Dropped, Place};
+use crate::ui::views::sample_picker::{Decoded, drop_clip, drop_decode};
 use crate::ui::views::{Nav, Overlay, preset_picker};
 
 /// The loading screen's title.
@@ -55,8 +55,6 @@ impl HoneydewApp {
     /// After the screens, each frame: the drag's curtain, drop target and name ([`file_drag::end_frame`]); a drop
     /// starts its import, and an import whose decode landed makes its clips. A drop while one imports is dropped.
     pub(super) fn file_drop(&mut self, ctx: &egui::Context, m: &Metrics, tick: u64) {
-        // Harmor analyses running on the worker (`app/harmor_maps.rs`).
-        self.harmor_maps_poll(ctx);
         // #117: what Tesla sent to the arranger this frame (the module docs).
         for sent in os_plugkit::embed::take_sent() {
             let bytes = std::fs::read(&sent).ok();
@@ -67,23 +65,6 @@ impl HoneydewApp {
         for notes in os_plugkit::embed::take_scored() {
             self.place_score(&notes, tick);
         }
-        // Drag-outs no Lemon card took this frame (design §6.4: cards poll
-        // first, in `lemon_card::show`; this is the fallback, Tesla's
-        // origin).
-        for path in os_plugkit::embed::take_drag_out() {
-            let label = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            file_drag::start_editor_audio(
-                ctx,
-                EditorAudio {
-                    path,
-                    label,
-                    origin: EditorOrigin::Tesla,
-                },
-            );
-        }
         let cx = UiCtx {
             theme: &self.theme,
             m,
@@ -91,20 +72,6 @@ impl HoneydewApp {
         if let Some(dropped) = file_drag::end_frame(ctx, &cx)
             && self.importing.is_none()
         {
-            // Editor drags (design §4) resolve before the file flows.
-            let dropped = match dropped {
-                Dropped::Editor(audio, Some(place)) => {
-                    // Kept in My Recordings first, as a Tesla send is, so
-                    // the clip's file outlives the editor's temp file.
-                    let kept = self.keep_editor_file(&audio);
-                    Dropped::Library(kept, place)
-                }
-                Dropped::Editor(_, None) => return,
-                Dropped::EditorTarget(audio, target) => {
-                    return self.editor_drop_target(audio, target, tick);
-                }
-                other => other,
-            };
             let (paths, place) = match dropped {
                 // ponytail: the copies are made on the UI thread, before the loading screen can show; move them to the
                 // worker if dropping very large files stalls the window.
@@ -114,7 +81,6 @@ impl HoneydewApp {
                 }
                 Dropped::Library(path, place) => (vec![path], Some(place)),
                 Dropped::Sent(paths) => (paths, None),
-                Dropped::Editor(..) | Dropped::EditorTarget(..) => unreachable!("resolved above"),
             };
             if !paths.is_empty() {
                 self.importing = Some(Importing {
@@ -211,103 +177,6 @@ impl HoneydewApp {
         };
         (self.main_screen.clips).make_current(song, &mut self.selected_channel, at);
         self.song_edited(SongEdit::Final, tick);
-    }
-
-    /// Keeps an editor drag's WAV in the user's `My Recordings` (as a
-    /// Tesla send is kept), so module and slot references to it stay
-    /// inside the library; the payload's own path when that fails.
-    fn keep_editor_file(&mut self, audio: &EditorAudio) -> PathBuf {
-        let bytes = std::fs::read(&audio.path).ok();
-        bytes
-            .and_then(|b| self.files.keep_saved(&audio.path, b))
-            .unwrap_or_else(|| audio.path.clone())
-    }
-
-    /// An editor drag dropped on a non-playlist target (design §4.3).
-    /// A new channel (the rack) is an ordinary song edit, one undo step;
-    /// a module's or slot's sample load is rack state with no undo step,
-    /// exactly as the sample pickers' loads are; a Lemon card's editor
-    /// loads the file itself (its state is the plugin's own, as a file
-    /// it opens).
-    pub(super) fn editor_drop_target(&mut self, audio: EditorAudio, target: DropTarget, tick: u64) {
-        match target {
-            DropTarget::LemonCard { channel_id, module } => {
-                if let Some(editor) = crate::plugins::lemon_open(channel_id, module) {
-                    os_plugkit::embed::input(
-                        editor as _,
-                        os_plugkit::embed::Input::Drop {
-                            path: audio.path.to_string_lossy().into_owned(),
-                        },
-                        (false, false, false),
-                    );
-                }
-            }
-            DropTarget::Rack => {
-                let path = self.keep_editor_file(&audio);
-                let song = &mut self.song;
-                let Some(index) = song.insert_channel(
-                    song.channels.len(),
-                    ChannelKind::Synth(SynthKind::DwSampler),
-                ) else {
-                    return self.navigate(Nav::Open(preset_picker::channel_limit_message()));
-                };
-                self.selected_channel = index;
-                let module = song.channels[index]
-                    .rack
-                    .modules
-                    .first()
-                    .map(|m| m.instance_id);
-                if let Some(module) = module {
-                    let shorthand = sample_picker::module_path(&self.files, &path);
-                    let module = song.channels[index].rack.get_mut(module);
-                    if let Some(module) = module
-                        && load_pick(module, &path, &[], shorthand).is_ok()
-                    {
-                        self.audio.samples.forget_missing();
-                        self.song_edited(SongEdit::Final, tick);
-                    }
-                }
-            }
-            DropTarget::DwSampler { channel, module } => {
-                let path = self.keep_editor_file(&audio);
-                let shorthand = sample_picker::module_path(&self.files, &path);
-                let module = self
-                    .song
-                    .channels
-                    .get_mut(channel)
-                    .and_then(|c| c.rack.get_mut(module));
-                if let Some(module) = module
-                    && load_pick(module, &path, &[], shorthand).is_ok()
-                {
-                    self.audio.samples.forget_missing();
-                    self.song_edited(SongEdit::Final, tick);
-                }
-            }
-            DropTarget::DrumSlot { channel, slot } => {
-                let path = self.keep_editor_file(&audio);
-                // A slot past the kit's end grows a new slot.
-                let mut grew = false;
-                let taken = self
-                    .song
-                    .channels
-                    .get_mut(channel)
-                    .and_then(|c| c.drum_kit.as_mut())
-                    .is_some_and(|kit| {
-                        let at = (slot < kit.slots.len()).then_some(slot);
-                        grew = at.is_none();
-                        sample_picker::load_sample(kit, at, &path, &self.files).is_some()
-                    });
-                if taken {
-                    // Rack state (no undo step), as a pad pick is; a
-                    // grown slot is a song change, as Add Drum's pick is.
-                    if grew {
-                        self.files.song_changed();
-                    }
-                    self.audio.samples.forget_missing();
-                    self.song_edited(SongEdit::Final, tick);
-                }
-            }
-        }
     }
 
     /// Makes the clips of a drop's decoded files `picks`, in drop order, at `place` (see the module docs): one final
