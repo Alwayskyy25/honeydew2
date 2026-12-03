@@ -2,7 +2,10 @@
 //! queue handed back, starting and reopening the stream, and whether the stream has failed.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
 
 use honeydew_audio::device::{
     AudioCommand, AudioOutput, AudioRenderer, BufferMode, OutputSnapshot,
@@ -67,6 +70,31 @@ pub trait AudioSink {
         input: Option<&LiveInput>,
         mode: BufferMode,
     ) -> Result<(), String>;
+    /// Hands the sink the inputs a watchdog reopen rebuilds from ([`Recovery`]), refreshed by the link at every
+    /// engine build and reopen. The default has no watchdog: nothing to hand.
+    fn set_recovery(&mut self, _recovery: Recovery) {}
+    /// Marks a recovery reopen by the link itself: a device sink's watchdog stands down while it is set, so the
+    /// two never reopen at once. The default has no watchdog.
+    fn set_recovering(&mut self, _on: bool) {}
+}
+
+/// What a watchdog reopen rebuilds the engine from: the last engine the link built, as the frame path's reopen in
+/// [`AudioLink::start_keeping`] builds it — the song and the samples it was built from, the input it monitors, the
+/// output's buffer mode, and the runtime state a fresh engine is sent again (the metronome and its flag, the
+/// multi-core choice, the screen-only settings with the channel ids they were recorded against). The link
+/// refreshes it at every build and reopen ([`AudioLink::refresh_recovery`]), so a stream that dies while no
+/// frames run comes back playing the current song.
+#[derive(Clone)]
+pub struct Recovery {
+    song: Song,
+    samples: SampleCache,
+    input: Option<LiveInput>,
+    mode: BufferMode,
+    metronome: Option<(bool, bool, f32)>,
+    metronome_flag: Option<(bool, f32)>,
+    multi_core: bool,
+    settings: Vec<(usize, i32, u32, f32)>,
+    channel_ids: Vec<i32>,
 }
 
 impl AudioSink for AudioOutput<SongAudioEngine> {
@@ -131,7 +159,7 @@ pub fn open_device_with_mode(
     match AudioOutput::start_with_mode_at(mode, song.sample_rate, |rate| {
         SongAudioEngine::with_samples(song, rate as f32, samples)
     }) {
-        Ok(output) => Some(Box::new(output)),
+        Ok(output) => Some(Box::new(DeviceSink::new(output))),
         Err(err) => {
             warn(&format!("audio is off: {err:?}"));
             None
@@ -156,6 +184,266 @@ pub fn buffer_mode(sound_mode: u8, low_latency: u8) -> BufferMode {
         1 => BufferMode::Fast,
         _ => BufferMode::Native,
     })
+}
+
+/// A device output and its watchdog's shared state: the output both threads drive (the link per frame, the
+/// watchdog once a second), what a watchdog reopen rebuilds from, and the flags that keep the two from reopening
+/// at once and stop the watchdog with the sink. The audio callback never touches any of it (it holds its own
+/// state), so the locks are short and never on the audio thread.
+struct DeviceShared {
+    output: Mutex<AudioOutput<SongAudioEngine>>,
+    recovery: Mutex<Option<Recovery>>,
+    /// A recovery reopen is under way, the watchdog's or the link's: the other stands down.
+    recovering: AtomicBool,
+    /// The sink was dropped (the app is closing): the watchdog ends.
+    stop: AtomicBool,
+}
+
+/// A lock that survives a poisoned mutex: a panic in one reopen must not wedge every later command and snapshot.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The device output as the link's sink, with a watchdog thread ([`watchdog`]) that reopens a stream which
+/// failed or stopped calling back while no frames run. The frame path's reopen ([`AudioLink::start_keeping`])
+/// only runs in a frame, and on Android no frame runs while the screen is off or the app is paused: a stream
+/// that dies then stayed dead — total silence — until the phone woke. The watchdog is that reopen, off the
+/// frame loop. The web has no threads (and starts audio only from a gesture): there is no watchdog there, and
+/// the frame path serves it as before.
+struct DeviceSink {
+    shared: Arc<DeviceShared>,
+    #[cfg(not(target_arch = "wasm32"))]
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DeviceSink {
+    fn new(output: AudioOutput<SongAudioEngine>) -> Self {
+        let shared = Arc::new(DeviceShared {
+            output: Mutex::new(output),
+            recovery: Mutex::new(None),
+            recovering: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let thread = std::thread::Builder::new()
+            .name("audio watchdog".into())
+            .spawn({
+                let shared = shared.clone();
+                move || watchdog(shared)
+            })
+            .ok();
+        Self {
+            shared,
+            #[cfg(not(target_arch = "wasm32"))]
+            thread,
+        }
+    }
+}
+
+impl Drop for DeviceSink {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl AudioSink for DeviceSink {
+    fn send(&mut self, cmd: Command) -> Result<(), Command> {
+        <AudioOutput<SongAudioEngine> as AudioSink>::send(&mut lock(&self.shared.output), cmd)
+    }
+
+    fn snapshot(&mut self) -> OutputSnapshot {
+        <AudioOutput<SongAudioEngine> as AudioSink>::snapshot(&mut lock(&self.shared.output))
+    }
+
+    fn sent(&self) -> u64 {
+        <AudioOutput<SongAudioEngine> as AudioSink>::sent(&lock(&self.shared.output))
+    }
+
+    fn sample_rate(&self) -> u32 {
+        <AudioOutput<SongAudioEngine> as AudioSink>::sample_rate(&lock(&self.shared.output))
+    }
+
+    fn reopen(
+        &mut self,
+        song: &Song,
+        samples: &SampleCache,
+        input: Option<&LiveInput>,
+        mode: BufferMode,
+    ) -> Result<(), String> {
+        <AudioOutput<SongAudioEngine> as AudioSink>::reopen(
+            &mut lock(&self.shared.output),
+            song,
+            samples,
+            input,
+            mode,
+        )
+    }
+
+    fn set_recovery(&mut self, recovery: Recovery) {
+        *lock(&self.shared.recovery) = Some(recovery);
+    }
+
+    fn set_recovering(&mut self, on: bool) {
+        self.shared.recovering.store(on, Ordering::Release);
+    }
+}
+
+/// How long the callback's frame counter may stand still before the stream counts as dead: it advances with
+/// every callback, playing or stopped, so a standstill well past any buffer is a stream that stopped calling
+/// back without an error to report — the failure no flag sees.
+#[cfg(not(target_arch = "wasm32"))]
+const STALL_AFTER: Duration = Duration::from_millis(3_000);
+
+/// How often the watchdog looks: the frame path's own retry cadence (the app reopens a second after a failure).
+#[cfg(not(target_arch = "wasm32"))]
+const WATCHDOG_TICK: Duration = Duration::from_millis(1_000);
+
+/// Tells a stream that stopped calling back from one merely quiet: the frame counter it last saw, and when it
+/// last advanced.
+#[cfg(not(target_arch = "wasm32"))]
+struct StallWatch {
+    frames: u64,
+    since: Instant,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StallWatch {
+    fn new(frames: u64, now: Instant) -> Self {
+        Self { frames, since: now }
+    }
+
+    /// The counter now: true when it has stood still past [`STALL_AFTER`]. A counter that moved — or went back,
+    /// a fresh stream's — starts the wait over.
+    fn stalled(&mut self, frames: u64, now: Instant) -> bool {
+        if frames != self.frames {
+            self.frames = frames;
+            self.since = now;
+        }
+        now.duration_since(self.since) > STALL_AFTER
+    }
+
+    /// The stream was reopened (or one is under way): its counter starts over, so the watch does too.
+    fn reset(&mut self, frames: u64, now: Instant) {
+        self.frames = frames;
+        self.since = now;
+    }
+}
+
+/// The stream watchdog: while the output is open — its being open is the stream's being supposed to be alive;
+/// a deliberate close drops the sink, which stops this thread — it looks once a second ([`WATCHDOG_TICK`]) for a
+/// stream that failed (a stopping error was reported) or stopped calling back ([`StallWatch`]), and reopens it
+/// from the link's last [`Recovery`], as the frame path does. It stands down while the link reopens (the
+/// `recovering` flag, and a re-check under the output lock before its own reopen), sleeps between looks, and a
+/// failed reopen is retried on the next look, at the frame path's cadence.
+#[cfg(not(target_arch = "wasm32"))]
+fn watchdog(shared: Arc<DeviceShared>) {
+    let mut stall = StallWatch::new(lock(&shared.output).frames(), Instant::now());
+    while !shared.stop.load(Ordering::Acquire) {
+        // The tick in slices, so a dropped sink stops the thread within a slice, not a whole tick.
+        for _ in 0..10 {
+            if shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(WATCHDOG_TICK / 10);
+        }
+        if shared.recovering.load(Ordering::Acquire) {
+            // The link is reopening: the counter its stream leaves behind is the baseline.
+            stall.reset(lock(&shared.output).frames(), Instant::now());
+            continue;
+        }
+        let dead = {
+            let output = lock(&shared.output);
+            output.failed() || stall.stalled(output.frames(), Instant::now())
+        };
+        if !dead {
+            continue;
+        }
+        if shared.recovering.swap(true, Ordering::AcqRel) {
+            continue; // The link got there first.
+        }
+        let recovery = lock(&shared.recovery).clone();
+        if let Some(recovery) = recovery {
+            let mut output = lock(&shared.output);
+            // Again, under the lock: the link may have reopened since the check above.
+            if output.failed() || stall.stalled(output.frames(), Instant::now()) {
+                match reopen_recovery(&mut output, &recovery) {
+                    Ok(()) => warn("the audio stream failed; the watchdog reopened it"),
+                    Err(err) => warn(&format!(
+                        "the watchdog could not reopen the audio stream: {err}"
+                    )),
+                }
+            }
+            stall.reset(output.frames(), Instant::now());
+        }
+        shared.recovering.store(false, Ordering::Release);
+    }
+}
+
+/// A watchdog reopen: a fresh stream and engine from `recovery`, as [`AudioSink::reopen`] builds them, with the
+/// runtime state a fresh engine is sent again, as the frame path's reopen sends it ([`AudioLink::resend_metronome`],
+/// [`AudioLink::resend_settings`]). The transport — the tick, Play or Stop — is the output's own to restore
+/// ([`AudioOutput::reopen_with_mode_at`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn reopen_recovery(
+    output: &mut AudioOutput<SongAudioEngine>,
+    recovery: &Recovery,
+) -> Result<(), String> {
+    AudioOutput::reopen_with_mode_at(output, recovery.mode, recovery.song.sample_rate, |rate| {
+        SongAudioEngine::with_input(
+            &recovery.song,
+            rate as f32,
+            &recovery.samples,
+            recovery.input.as_ref(),
+        )
+    })
+    .map_err(|err| format!("{err:?}"))?;
+    if recovery.multi_core {
+        let _ = output.send(AudioCommand::SetMultiCore(true));
+    }
+    if let Some((on, click, level)) = recovery.metronome {
+        let _ = output.send(AudioCommand::Metronome { on, click, level });
+    }
+    if let Some((on, level)) = recovery.metronome_flag {
+        let _ = output.send(AudioCommand::MetronomeFlag { on, level });
+    }
+    for cmd in screen_settings(&recovery.song, &recovery.channel_ids, &recovery.settings) {
+        let _ = output.send(cmd);
+    }
+    Ok(())
+}
+
+/// The screen-only settings of `settings` (recorded against `channel_ids`) as commands for an engine built from
+/// `song`, re-keyed by channel id: [`AudioLink::resend_settings`] for an engine the watchdog builds.
+#[cfg(not(target_arch = "wasm32"))]
+fn screen_settings(
+    song: &Song,
+    channel_ids: &[i32],
+    settings: &[(usize, i32, u32, f32)],
+) -> Vec<Command> {
+    let mut commands = Vec::new();
+    for &(channel, instance_id, key, value) in settings {
+        let channel = channel_ids
+            .get(channel)
+            .and_then(|id| song.channels.iter().position(|c| c.id == *id));
+        let module = channel.and_then(|c| song.channels.get(c)?.rack.get(instance_id));
+        if let (Some(channel), Some(module)) = (channel, module)
+            && settings::screen_only(module.type_id, key)
+        {
+            commands.push(AudioCommand::SetSetting {
+                channel,
+                instance_id,
+                key,
+                value,
+            });
+        }
+    }
+    commands
 }
 
 #[cfg(test)]
@@ -586,11 +874,22 @@ impl AudioLink {
                 self.send(AudioCommand::Play);
             }
             self.resend_settings(song);
+            self.refresh_recovery(song);
             return;
         };
         // A new stream counts its commands afresh.
         self.seeking = None;
-        match sink.reopen(song, &self.samples, self.input.as_ref(), mode) {
+        // The watchdog may have reopened the stream since the last poll (it works while no frames run): then
+        // there is nothing to reopen, only the state below to restore. While this reopen runs the watchdog
+        // stands down (`set_recovering`), so the two never reopen at once.
+        sink.set_recovering(true);
+        let reopened = if sink.snapshot().stream_failed {
+            sink.reopen(song, &self.samples, self.input.as_ref(), mode)
+        } else {
+            Ok(())
+        };
+        sink.set_recovering(false);
+        match reopened {
             Ok(()) => {
                 self.stream_failed = false;
                 self.requested_rate = Some(song.sample_rate);
@@ -603,8 +902,32 @@ impl AudioLink {
                     AudioCommand::Stop
                 });
                 self.resend_settings(song);
+                self.refresh_recovery(song);
             }
             Err(err) => warn(&format!("the audio stream is still off: {err}")),
+        }
+    }
+
+    /// Hands the sink the inputs a watchdog reopen rebuilds from, as of the last engine built: called at every
+    /// build and reopen, so a stream that dies with the screen off comes back playing the current song, not the
+    /// one the output opened with.
+    fn refresh_recovery(&mut self, song: &Song) {
+        if self.sink.is_none() {
+            return;
+        }
+        let recovery = Recovery {
+            song: song.clone(),
+            samples: self.samples.clone(),
+            input: self.input.clone(),
+            mode: self.buffer_mode(),
+            metronome: self.metronome,
+            metronome_flag: self.metronome_flag,
+            multi_core: self.multi_core,
+            settings: self.settings.clone(),
+            channel_ids: self.channel_ids.clone(),
+        };
+        if let Some(sink) = &mut self.sink {
+            sink.set_recovery(recovery);
         }
     }
 
@@ -624,6 +947,7 @@ impl AudioLink {
         }
         self.stream_failed = false;
         self.requested_rate = Some(song.sample_rate);
+        self.refresh_recovery(song);
     }
 
     /// Reopens the running output in place, the transport kept (iOS: after an interruption, or when a device came or
@@ -640,6 +964,7 @@ impl AudioLink {
         self.stream_failed = reopened.is_err();
         if reopened.is_ok() {
             self.requested_rate = Some(song.sample_rate);
+            self.refresh_recovery(song);
         }
     }
 
@@ -662,6 +987,7 @@ impl AudioLink {
         } else {
             self.stream_failed = false;
             self.requested_rate = Some(song.sample_rate);
+            self.refresh_recovery(song);
         }
     }
 
@@ -679,6 +1005,7 @@ impl AudioLink {
             self.requested_rate = Some(song.sample_rate);
             self.built_input.clone_from(&self.input);
             self.resend_metronome();
+            self.refresh_recovery(song);
         }
     }
 
@@ -871,6 +1198,7 @@ impl AudioLink {
                 }
                 // Channels may have moved; a module built afresh lacks what the screen alone holds.
                 self.resend_settings(song);
+                self.refresh_recovery(song);
                 true
             }
             (Ok(mut engine), _, _) => {
@@ -892,6 +1220,7 @@ impl AudioLink {
                     self.send(AudioCommand::Play);
                 }
                 self.resend_settings(song);
+                self.refresh_recovery(song);
                 true
             }
             (Err(err), _, _) => {
@@ -1223,6 +1552,41 @@ mod tests {
     use super::*;
     use crate::flm::chunk::ContentPath;
     use crate::song::{ChannelKind, SynthKind};
+
+    /// A stream whose callbacks stop (no error reported) counts as stalled once its frame counter has stood
+    /// still past the threshold.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_stream_that_stops_calling_back_is_stalled_after_three_seconds() {
+        let t0 = Instant::now();
+        let mut watch = StallWatch::new(1_000, t0);
+        assert!(!watch.stalled(1_000, t0 + Duration::from_millis(2_900)));
+        assert!(watch.stalled(1_000, t0 + Duration::from_millis(3_100)));
+    }
+
+    /// A live stream's counter advances with every callback, playing or stopped: it never counts as stalled.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_stream_that_keeps_calling_back_is_never_stalled() {
+        let t0 = Instant::now();
+        let mut watch = StallWatch::new(0, t0);
+        for i in 1..20u64 {
+            assert!(!watch.stalled(i * 512, t0 + Duration::from_millis(500 * i)));
+        }
+    }
+
+    /// A reopened stream's counter starts over (here: back to 0 from a large count, which reads as a move, not a
+    /// standstill), and the watch starts over with it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_reopened_stream_starts_the_stall_watch_over() {
+        let t0 = Instant::now();
+        let mut watch = StallWatch::new(9_999, t0);
+        assert!(watch.stalled(9_999, t0 + Duration::from_millis(3_100)));
+        watch.reset(0, t0 + Duration::from_millis(3_100));
+        assert!(!watch.stalled(0, t0 + Duration::from_millis(6_000)));
+        assert!(watch.stalled(0, t0 + Duration::from_millis(6_300)));
+    }
 
     /// The link keeps MIDI CCs 0 to 127 (params 7 to 133), not Pitch Bend (4) or channel pressure (5), which a re-sync
     /// and Stop reset.
