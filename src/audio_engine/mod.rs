@@ -61,7 +61,8 @@ fn rack_rests(active: bool, in_peak: f32, quiet: u64, hold: u64) -> bool {
 
 /// Whether a channel's rack stands still for a segment because its strip takes it out of the mix
 /// ([`SongAudioEngine::out`]): its voices and effect tails freeze where they stand and resume
-/// when the channel is back in, as a sleeping rack's do. A channel another channel keys from
+/// when the channel is back in, as a sleeping rack's do, and its instruments hear no note-on
+/// while it stands ([`SongAudioEngine::apply_actions`]). A channel another channel keys from
 /// never stands: the key hears its rack output whatever its strip does ([`tap_keys`]).
 fn rack_skips(out: bool, keyed: &[usize]) -> bool {
     out && keyed.is_empty()
@@ -761,6 +762,16 @@ impl SongAudioEngine {
             && self.actions[self.action_index].frame <= self.frame
         {
             let event = self.actions[self.action_index];
+            // Whether the channel's rack stands still at this event: out of the mix and keying
+            // nothing ([`rack_skips`]). Its instruments never hear their note-ons while it stands:
+            // a voice started then could neither advance nor be freed until the channel is back in,
+            // so every note of the out stretch would pile up frozen at its attack and sound all at
+            // once on the channel's return — a blast, then normal again. The note-offs still go
+            // out and [`hold`] still counts the notes, so the held bookkeeping, the sustain pedal's
+            // counts and the re-syncs' cover stay as they were; a note whose note-on fell here
+            // sounds only if the playhead crosses its start with the channel back in. The pads and
+            // the audio clips render on outside the racks, so their events always go out.
+            let stands = rack_skips(self.out[event.channel], self.mixer.keyed(event.channel));
             match event.action {
                 Action::NoteOn {
                     instance_id: KIT,
@@ -779,9 +790,11 @@ impl SongAudioEngine {
                     velocity,
                     pan,
                 } => {
-                    let module = self.instrument(event.channel, instance_id);
-                    if let Some(module) = module.filter(|module| module.hears(key)) {
-                        module.instrument.note_on(key, velocity, pan);
+                    if !stands {
+                        let module = self.instrument(event.channel, instance_id);
+                        if let Some(module) = module.filter(|module| module.hears(key)) {
+                            module.instrument.note_on(key, velocity, pan);
+                        }
                     }
                 }
                 Action::NoteOff { instance_id, key } => {
@@ -3218,6 +3231,126 @@ mod tests {
         assert!(state.lock().unwrap().0 > slept_at);
         assert!(output.iter().any(|&sample| sample.abs() > 0.1));
         assert_eq!(engine.quiet[1], 0);
+    }
+
+    /// A channel out of the mix (a Solo elsewhere) hears no note-on while it is out: a voice
+    /// started then could neither advance nor be freed, so the notes of the solo stretch used
+    /// to pile up frozen at their attack and sound all at once on the solo's end — a blast,
+    /// then normal again. The note sounding when the channel went out sounds on, and the first
+    /// block back in peaks exactly as a never-soloed engine's does there.
+    #[test]
+    fn an_out_channel_hears_no_note_on_until_it_is_back_in() {
+        use std::sync::Mutex;
+
+        /// Voices sounding at 0.2 each from their note-on; a note-off starts a release of two
+        /// process calls that only `process` runs down, as a real instrument's voices are freed
+        /// only where they render. State: the note-ons heard, and the voices (key, release left).
+        struct Probe(Arc<Mutex<(usize, Vec<(u8, Option<usize>)>)>>);
+        impl Instrument for Probe {
+            fn set_parameter(&mut self, _: usize, _: f32) {}
+            fn note_on(&mut self, key: u8, _: f32, _: f32) {
+                let mut state = self.0.lock().unwrap();
+                state.0 += 1;
+                state.1.push((key, None));
+            }
+            fn note_off(&mut self, key: u8) {
+                for (at, release) in &mut self.0.lock().unwrap().1 {
+                    if *at == key && release.is_none() {
+                        *release = Some(2);
+                    }
+                }
+            }
+            fn all_notes_off(&mut self) {
+                for (_, release) in &mut self.0.lock().unwrap().1 {
+                    *release = Some(2);
+                }
+            }
+            fn reset(&mut self) {}
+            fn process(&mut self, left: &mut [f32], right: &mut [f32], _: ProcessContext) {
+                let mut state = self.0.lock().unwrap();
+                let level = 0.2 * state.1.len() as f32;
+                left.fill(level);
+                right.fill(level);
+                for (_, release) in &mut state.1 {
+                    if let Some(calls) = release {
+                        *calls = calls.saturating_sub(1);
+                    }
+                }
+                state.1.retain(|(_, release)| *release != Some(0));
+            }
+            fn active(&self) -> bool {
+                !self.0.lock().unwrap().1.is_empty()
+            }
+        }
+
+        let mut song = Song {
+            tempo_bpm: 120.0,
+            ..Song::default()
+        };
+        song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+        song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+        let clip = song.channels[1].lanes[0].add_clip(0, 8.0);
+        let note = |beat: f64, len_beats: f64, key: u8| Event::Note {
+            pos: (beat * f64::from(PPQ)) as u32,
+            len_beats,
+            key,
+            velocity: Event::DEFAULT_VELOCITY,
+            pan: Event::DEFAULT_PAN,
+            slide: false,
+        };
+        // One note held across the whole stretch, and four short ones inside the solo below.
+        clip.events.push(note(0.0, 6.0, 60));
+        for (beat, key) in [(2.0, 62), (2.5, 64), (3.0, 65), (3.5, 67)] {
+            clip.events.push(note(beat, 0.25, key));
+        }
+        let probe = |engine: &mut SongAudioEngine| {
+            let state = Arc::new(Mutex::new((0, Vec::new())));
+            engine.instruments[1][0].1.instrument = Box::new(Probe(state.clone()));
+            state
+        };
+        let (mut heard, mut plain) = (
+            SongAudioEngine::new(&song, 48_000.0).unwrap(),
+            SongAudioEngine::new(&song, 48_000.0).unwrap(),
+        );
+        let (heard_state, plain_state) = (probe(&mut heard), probe(&mut plain));
+        let mut block = vec![0.0; 1000 * 2];
+        let peak = |block: &[f32]| block.iter().fold(0.0_f32, |p, &s| p.max(s.abs()));
+        // 24 000 frames a beat: both engines to beat 1.5, the held note sounding.
+        for engine in [&mut heard, &mut plain] {
+            engine.play();
+            for _ in 0..36 {
+                engine.render(&mut block, 2);
+            }
+        }
+        assert_eq!(heard_state.lock().unwrap().0, 1);
+        assert!(peak(&block) > 0.05);
+        // Solo the other channel: channel 1 is out of the mix until beat 4, while its four
+        // short notes start and end. Its output stays silence, and it hears none of them.
+        heard.set_param(2, 0, 3, 1.0);
+        assert!(heard.out[1]);
+        for _ in 0..60 {
+            heard.render(&mut block, 2);
+            assert!(block.iter().all(|&sample| sample == 0.0));
+            plain.render(&mut block, 2);
+        }
+        assert_eq!(
+            heard_state.lock().unwrap().0,
+            1,
+            "the out stretch's note-ons"
+        );
+        assert_eq!(plain_state.lock().unwrap().0, 5);
+        // The solo ends: the first block back in holds only the held note, at the peak of the
+        // engine that was never soloed — no stockpile of the four notes that fell while out.
+        heard.set_param(2, 0, 3, 0.0);
+        assert!(!heard.out[1]);
+        heard.render(&mut block, 2);
+        let back = peak(&block);
+        plain.render(&mut block, 2);
+        assert!(
+            (back - peak(&block)).abs() < 1e-6,
+            "{back} against the plain peak"
+        );
+        assert!(back > 0.05, "the held note sounds on");
     }
 
     /// A param set that moves another of its effect (Tremolo, ID 46: Max below Min lowers Min) leaves what the effect
