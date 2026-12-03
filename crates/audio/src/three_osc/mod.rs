@@ -329,7 +329,8 @@ struct Pool {
     /// D (TDIV byte 0).
     d: f32,
     order: u64,
-    /// The pitch, velocity and pan of the last note started or glided to (Porta glides all three).
+    /// The pitch, velocity and pan of the last note started or glided to (Porta glides all three). Honeydew change
+    /// (#201): a slide moves it to the highest held voice plus the slide's offsets.
     last: Option<[f32; 3]>,
     rng: u32,
 }
@@ -707,6 +708,25 @@ impl Instrument for ThreeOsc {
             voice.slide = value;
         }
         self.slide = (!self.keys.is_empty()).then_some((self.keys.len(), value));
+        if let Some(v) = self
+            .pool
+            .voices
+            .iter()
+            .filter(|v| v.active && v.held)
+            .max_by_key(|v| v.note.key)
+        {
+            self.pool.last = Some([
+                f32::from(v.note.key) + v.note.pitch + value[0],
+                (v.note.velocity + value[2]).clamp(0.0, 1.0),
+                (v.note.pan + value[1]).clamp(0.0, 1.0),
+            ]);
+        } else if let Some(k) = self.keys.iter().filter(|k| k.on).max_by_key(|k| k.key) {
+            self.pool.last = Some([
+                f32::from(k.key) + value[0],
+                (k.velocity + value[2]).clamp(0.0, 1.0),
+                (k.pan + value[1]).clamp(0.0, 1.0),
+            ]);
+        }
     }
 
     /// Enable off freezes the voices; On resumes them.
