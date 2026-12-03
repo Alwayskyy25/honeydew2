@@ -573,6 +573,9 @@ struct Shared {
     origin: AtomicI64,
     /// The commands the audio thread has taken from the queue ([`OutputSnapshot::taken`]).
     taken: AtomicU64,
+    /// The stream frames rendered so far ([`CallbackState::frames`]): it advances with every callback, playing or
+    /// stopped, so a reader can tell a stream that stopped calling back (no error reported) from a live one.
+    frames: AtomicU64,
     /// Each sub-block's transport tick, as the meters' visual frames ([`OutputSnapshot::heard_tick`]).
     ticks: Box<[Visual]>,
 }
@@ -918,6 +921,18 @@ impl<R: AudioRenderer> AudioOutput<R> {
         self.sample_rate
     }
 
+    /// Whether the stream has failed (a stopping error was reported for it), without a snapshot's meter work: a
+    /// watchdog reads it between frames.
+    pub fn failed(&self) -> bool {
+        self.shared.failed.load(Ordering::Acquire)
+    }
+
+    /// The stream frames rendered so far ([`Shared::frames`]): grows while the stream lives, playing or stopped,
+    /// and stands still once its callbacks stop, with or without an error to say so.
+    pub fn frames(&self) -> u64 {
+        self.shared.frames.load(Ordering::Acquire)
+    }
+
     /// The commands queued so far, ReplaceSong included: the audio thread has taken them all once the snapshot's
     /// [`OutputSnapshot::taken`] reaches this count.
     pub fn sent(&self) -> u64 {
@@ -1221,6 +1236,7 @@ impl<R: AudioRenderer> CallbackState<R> {
         let frames = output.len() / channels.max(1);
         if frames > 0 {
             self.frames += frames as u64;
+            self.shared.frames.store(self.frames, Ordering::Release);
             let (slot, tick) = (self.visuals % SLOTS, self.renderer.transport_tick());
             (self.meters).publish(&*self.renderer, slot, self.frames);
             let rest = MeterSnapshot::default();
@@ -1842,6 +1858,20 @@ mod tests {
         state.render(&mut output, 2);
         let next = meters.take(u64::MAX, 48_000)[0].value.input_peak;
         assert!((next - fallen(2.0)).abs() < 1e-6, "{next}");
+    }
+
+    /// The published frame counter follows the callbacks, playing or stopped (the renderer here is stopped):
+    /// a watchdog reads a standstill as a stream that stopped calling back.
+    #[test]
+    fn the_frame_counter_advances_with_each_callback() {
+        let (mut output, mut device) = AudioOutput::offline(renderer(), 48_000);
+        assert_eq!(output.frames(), 0);
+        assert!(!output.failed());
+        let mut buffer = vec![0.0; 2 * 512];
+        device.run(&mut buffer, None);
+        assert_eq!(output.frames(), 512);
+        device.run(&mut buffer, None);
+        assert_eq!(output.frames(), 1024);
     }
 
     /// An edit's replace does not drop the meters to 0 until the new renderer's first callback; they read
