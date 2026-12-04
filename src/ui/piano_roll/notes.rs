@@ -938,6 +938,10 @@ impl Ghost {
 /// `px` ticks (a pixel) long ([`Clip::plays_to_draw`]). So the walk is bounded by the view, not by a file's loop or
 /// visible lengths. A hidden track's notes (`Hide track`) are never ghosts, whatever
 /// Settings `Show hidden tracks` (the playlist's) says.
+///
+/// The roll itself draws from a kept [`GhostPass`] replayed by [`GhostPass::at`]; this stays as the
+/// reference that replay is tested against, so outside the tests it has no caller.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn ghost_notes(
     song: &Song,
     (channel, lane): (usize, usize),
@@ -999,4 +1003,229 @@ pub fn ghost_notes(
         }
     }
     ghosts
+}
+
+/// One other clip's share of a [`GhostPass`]: its longest note, uncapped (a view caps it, in
+/// [`GhostPass::at`]), and every play of its notes over the edited clip's first pass, in the order
+/// [`Clip::plays_to_draw`] yields them (song tick ascending, as it yields them for any range).
+struct ClipGhosts {
+    longest: f64,
+    plays: Vec<(u64, Ghost)>,
+}
+
+/// The view-independent half of [`ghost_notes`]: every other clip's plays over the edited clip's whole
+/// first pass, computed once by [`ghost_pass`] and replayed per view by [`GhostPass::at`]. The roll keeps
+/// one behind a [`GhostKey`], so a frame's ghost notes cost a fingerprint fold over the song plus a filter
+/// over one pass's plays, not the rescan of every clip in the song [`ghost_notes`] does (FIX-EDITOR-CPU).
+pub struct GhostPass {
+    /// The edited clip's window, as [`ghost_notes`] computes it: the pass start and loop in ticks, the
+    /// pass end (`start + visible.min(lp)`) and the offset folded into the loop.
+    start: f64,
+    lp: f64,
+    end: f64,
+    off: f64,
+    clips: Vec<ClipGhosts>,
+}
+
+/// The pass for the edited clip (`clip`, of `lane` of `channel`; the first bar without one) in `song`:
+/// each other clip's plays over the pass's whole span, at the pixel scale `px` ([`Clip::plays_to_draw`]).
+pub fn ghost_pass(
+    song: &Song,
+    (channel, lane): (usize, usize),
+    clip: Option<&Clip>,
+    beats_per_bar: u32,
+    px: f64,
+) -> GhostPass {
+    let bar = BEAT * f64::from(beats_per_bar);
+    let (start, lp, visible, offset) = clip.and_then(window).unwrap_or((0.0, bar, bar, 0.0));
+    let end = start + visible.min(lp);
+    let edited = (channel, lane, clip.map(|c| c.id));
+    let mut clips = Vec::new();
+    for (ci, ch) in song.channels.iter().enumerate() {
+        let notes =
+            (ch.lanes.iter().enumerate()).filter(|(_, l)| l.kind == LaneKind::Notes && !l.hidden);
+        for (li, l) in notes {
+            for c in l.clips.iter().filter(|c| (ci, li, Some(c.id)) != edited) {
+                let longest = (c.events.iter().filter_map(note))
+                    .map(|(_, len, _)| len)
+                    .fold(0.0, f64::max);
+                let mut plays = Vec::new();
+                for (tick, e) in c.plays_to_draw(start.floor() as u64, end.ceil() as u64, px) {
+                    if let (Some((at, len, key)), &Event::Note { velocity, pan, .. }) = (note(e), e)
+                    {
+                        plays.push((
+                            tick,
+                            Ghost {
+                                pos: (tick as f64 - start + offset).rem_euclid(lp),
+                                len,
+                                key,
+                                hue: ch.hue,
+                                velocity,
+                                pan,
+                                channel: ci,
+                                lane: li,
+                                clip: c.id,
+                                at,
+                            },
+                        ));
+                    }
+                }
+                clips.push(ClipGhosts { longest, plays });
+            }
+        }
+    }
+    GhostPass {
+        start,
+        lp,
+        end,
+        off: offset.rem_euclid(lp),
+        clips,
+    }
+}
+
+impl GhostPass {
+    /// [`ghost_notes`] for the content ticks `view`, replayed from the pass: each clip's spans are rebuilt
+    /// from its longest note capped by the view's width, exactly as [`ghost_notes`] builds them, and a span
+    /// takes the plays in its tick range ([`Clip::plays_to_draw`]'s own bounds, floored and ceiled as there),
+    /// span by span in order — so the result is [`ghost_notes`]' own, in its order, duplicates included.
+    pub fn at(&self, view: std::ops::Range<f64>) -> Vec<Ghost> {
+        let mut ghosts = Vec::new();
+        for clip in &self.clips {
+            let longest = clip.longest.min(view.end - view.start);
+            let from = view.start - longest;
+            // u in [from, view.end) or a loop later: two spans, or the whole pass when the view holds a loop.
+            let spans = match view.end - from < self.lp {
+                true => [0.0, self.lp].map(|k| {
+                    (
+                        self.start - self.off + from + k,
+                        self.start - self.off + view.end + k,
+                    )
+                }),
+                false => [(self.start, self.end), (0.0, 0.0)],
+            };
+            for (a, b) in spans {
+                let (a, b) = (a.max(self.start), b.min(self.end));
+                if a >= b {
+                    continue;
+                }
+                let (lo, hi) = (a.floor() as u64, b.ceil() as u64);
+                ghosts.extend(
+                    clip.plays
+                        .iter()
+                        .filter(|(tick, _)| (lo..hi).contains(tick))
+                        .map(|(_, ghost)| *ghost),
+                );
+            }
+        }
+        ghosts
+    }
+}
+
+/// What a kept [`GhostPass`] was computed from: the edited clip's place, the time signature and the pixel
+/// scale, and a fingerprint of everything [`ghost_notes`] reads in the song — every channel's hue, every
+/// lane's kind and hidden flag, every clip's id, window and source length, and every event. Equal keys mean
+/// the kept pass is still the song's own; a song edit, a channel or lane change, a clip move — anything the
+/// ghost notes are made of — changes the fingerprint. The fold is over the events' own fields, far cheaper
+/// than the rescan it guards; the event count rides along as a structural check.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GhostKey {
+    song: u64,
+    events: usize,
+    edited: (usize, usize, Option<u32>),
+    bar_beats: u32,
+    px: u64,
+}
+
+impl GhostKey {
+    pub fn of(song: &Song, edited: (usize, usize, Option<u32>), bar_beats: u32, px: f64) -> Self {
+        fn mix(hash: u64, value: u64) -> u64 {
+            (hash.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95)
+        }
+        fn event(hash: u64, e: &Event) -> u64 {
+            match *e {
+                Event::Note {
+                    pos,
+                    len_beats,
+                    key,
+                    velocity,
+                    pan,
+                    slide,
+                } => {
+                    let hash = mix(hash, 0);
+                    let hash = mix(hash, u64::from(pos));
+                    let hash = mix(hash, len_beats.to_bits());
+                    let hash = mix(hash, u64::from(key));
+                    let hash = mix(hash, u64::from(velocity));
+                    let hash = mix(hash, u64::from(pan));
+                    mix(hash, slide as u64)
+                }
+                Event::Drum {
+                    pos,
+                    len_beats,
+                    pad,
+                    velocity,
+                    pan,
+                    value,
+                    repeat,
+                } => {
+                    let hash = mix(hash, 1);
+                    let hash = mix(hash, u64::from(pos));
+                    let hash = mix(hash, len_beats.to_bits());
+                    let hash = mix(hash, u64::from(pad));
+                    let hash = mix(hash, u64::from(velocity));
+                    let hash = mix(hash, u64::from(pan));
+                    let hash = mix(hash, u64::from(value));
+                    mix(hash, u64::from(repeat))
+                }
+                Event::Automation {
+                    pos,
+                    value,
+                    control,
+                } => {
+                    let hash = mix(hash, 2);
+                    let hash = mix(hash, u64::from(pos));
+                    let hash = mix(hash, u64::from(value.to_bits()));
+                    mix(hash, control as u64)
+                }
+                Event::Envelope {
+                    pos,
+                    env_param,
+                    value,
+                    control,
+                } => {
+                    let hash = mix(hash, 3);
+                    let hash = mix(hash, u64::from(pos));
+                    let hash = mix(hash, env_param as i64 as u64);
+                    let hash = mix(hash, u64::from(value.to_bits()));
+                    mix(hash, control as u64)
+                }
+            }
+        }
+        let (mut hash, mut events) = (0x9e37_79b9_7f4a_7c15, 0);
+        for channel in &song.channels {
+            hash = mix(hash, u64::from(channel.hue.to_bits()));
+            for lane in &channel.lanes {
+                hash = mix(hash, (lane.kind as u64) << 1 | lane.hidden as u64);
+                for clip in &lane.clips {
+                    hash = mix(hash, u64::from(clip.id));
+                    hash = mix(hash, u64::from(clip.start_tick));
+                    hash = mix(hash, clip.loop_len_beats.to_bits());
+                    hash = mix(hash, clip.visible_len_beats.to_bits());
+                    hash = mix(hash, clip.offset_beats.to_bits());
+                    hash = mix(hash, clip.file.source_len_beats.to_bits());
+                    for e in &clip.events {
+                        events += 1;
+                        hash = event(hash, e);
+                    }
+                }
+            }
+        }
+        Self {
+            song: hash,
+            events,
+            edited,
+            bar_beats,
+            px: px.to_bits(),
+        }
+    }
 }

@@ -14,6 +14,9 @@
 //! - Opening an editor animates f from 1 to 0. Closing the editor puts f back to 1 at once.
 //! - While f moves, the editor is laid out at its settled size and slides up under the playlist, shown (clipped) only
 //!   in the rest of the view: so the piano roll centres its notes, and every editor its rows, for the size it keeps.
+//!   While the split is still opening, though, the app lays the editor at the part that shows and paints the
+//!   playlist side as background only — the settled-size double draw is the frame's most expensive moment, and it
+//!   lands on the playing transport's deadlines (FIX-EDITOR-CPU); the settled frame is the one described above.
 //! - While an editor shows, a 0.5 U shadow lies over the playlist's bottom edge, clipped to the playlist ([`shadow`]).
 //!
 //! The close ribbon on the band serves every bottom editor ([`ribbon`]): a tap closes the editor, a vertical drag
