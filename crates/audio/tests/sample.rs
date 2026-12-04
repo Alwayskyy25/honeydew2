@@ -350,7 +350,6 @@ fn smpl_acid_and_cue_chunks_are_read_as_stored() {
             loop_frames: Some((100, 4000)),
             beats: Some(8),
             tempo: Some(128.5),
-            estimated_tempo: None,
             cues: vec![0, 2205, 6615],
         }
     );
@@ -1097,175 +1096,6 @@ fn mp3_padding_over_a_frame_ends_at_the_tagged_length() {
         assert_eq!(sample.frames(), tagged, "raw padding {raw}");
         assert_eq!(sample.left[..], clean.left[..tagged], "raw padding {raw}");
     }
-}
-
-/// An ID3v2.4 frame: syncsafe size, no flags, then the body.
-fn frame4(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
-    let n = body.len() as u32;
-    let size = [n >> 21, n >> 14, n >> 7, n].map(|b| (b & 0x7F) as u8);
-    [&id[..], &size, &[0, 0], body].concat()
-}
-
-/// An ID3v2.3 tag of `body`: the header's size is syncsafe in both versions.
-fn id3v3(body: &[u8]) -> Vec<u8> {
-    let n = body.len() as u32;
-    let size = [n >> 21, n >> 14, n >> 7, n].map(|b| (b & 0x7F) as u8);
-    [&b"ID3\x03\x00\x00"[..], &size, body].concat()
-}
-
-/// An ID3v2.3 frame: plain big-endian size, no flags, then the body.
-fn frame3(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
-    [&id[..], &(body.len() as u32).to_be_bytes(), &[0, 0], body].concat()
-}
-
-/// A UTF-8 text frame's body: the encoding byte, then the text.
-fn text(text: &str) -> Vec<u8> {
-    [&[3u8], text.as_bytes()].concat()
-}
-
-/// A COMM frame's body holding `iTunSMPB` with the given delay and padding (hex fields, as iTunes writes
-/// them) and total.
-fn itunsmpb(delay: u32, padding: u32, total: u32) -> Vec<u8> {
-    let value = format!(" 0 {delay:012X} {padding:012X} {total:012X} 0000000000000000");
-    [&[3u8][..], b"eng", b"iTunSMPB", &[0], value.as_bytes()].concat()
-}
-
-/// An MP3's ID3 `TBPM` is its declared tempo: the sync mechanism sees it as it sees a WAV's `acid`.
-#[test]
-fn an_mp3s_id3_tbpm_is_its_tempo() {
-    let clean = decode(MP3_SINE).unwrap();
-    for (tag, want) in [
-        (id3v2(&frame4(b"TBPM", &text("128")), false), 128.0),
-        (id3v2(&frame4(b"TBPM", &text("96.5")), false), 96.5),
-        (
-            id3v3(&frame3(b"TBPM", &[&[0u8], b"140".as_slice()].concat())),
-            140.0,
-        ),
-    ] {
-        let bytes = [tag, MP3_SINE.to_vec()].concat();
-        let sample = decode(&bytes).unwrap();
-        assert_eq!(sample.meta.tempo, Some(want));
-        assert_eq!(sample.meta.estimated_tempo, None, "declared wins");
-        assert_eq!(
-            (sample.frames(), &sample.left, &sample.right),
-            (clean.frames(), &clean.left, &clean.right),
-            "the audio is untouched"
-        );
-    }
-    // A tempo that is not a positive number declares nothing.
-    for bad in ["0", "-12", "fast", ""] {
-        let bytes = [
-            id3v2(&frame4(b"TBPM", &text(bad)), false),
-            MP3_SINE.to_vec(),
-        ]
-        .concat();
-        assert_eq!(decode(&bytes).unwrap().meta.tempo, None, "{bad:?}");
-    }
-    // A WAV ignores an ID3 tempo: only the MP3 reader takes the tags' declarations.
-    let silence = vec![0u8; 4 * 4410];
-    let wav = riff(&[fmt(1, 1, 44_100, 16), chunk(b"data", &silence)]);
-    let tagged = [id3v2(&frame4(b"TBPM", &text("128")), false), wav].concat();
-    assert_eq!(decode(&tagged).unwrap().meta.tempo, None);
-}
-
-/// `MP3_SINE` with its LAME tag's encoder renamed (its CRC re-signed by `relame`): symphonia trims only a
-/// `LAME`/`Lavf`/`Lavc` tag's delay and padding, so this stream decodes whole — 5 frames of 1152, delay,
-/// padding and all.
-fn unlamed() -> Vec<u8> {
-    relame(|b| b[156..160].copy_from_slice(b"XXXX"))
-}
-
-/// An `iTunSMPB` tag trims what no LAME tag does: the same delay and padding, to the same sample.
-#[test]
-fn an_itunsmpb_tag_trims_what_no_lame_tag_does() {
-    let clean = decode(MP3_SINE).unwrap();
-    let raw = decode(&unlamed()).unwrap();
-    assert_eq!(raw.frames(), 5 * 1152, "no LAME tag: nothing is trimmed");
-    let tagged = [
-        id3v2(&frame4(b"COMM", &itunsmpb(1105, 245, 4410)), false),
-        unlamed(),
-    ]
-    .concat();
-    assert_eq!(decode(&tagged).unwrap(), clean);
-    // A TXXX frame carries it too.
-    let txxx = [
-        &[3u8][..],
-        b"iTunSMPB",
-        &[0],
-        b" 0 000000000451 0000000000F5 000000000132",
-    ]
-    .concat();
-    let tagged = [id3v2(&frame4(b"TXXX", &txxx), false), unlamed()].concat();
-    assert_eq!(decode(&tagged).unwrap(), clean);
-    // A tag that claims more than the sample holds trims nothing.
-    let lying = [
-        id3v2(
-            &frame4(b"COMM", &itunsmpb(0x00FF_FFFF, 0x00FF_FFFF, 4410)),
-            false,
-        ),
-        unlamed(),
-    ]
-    .concat();
-    assert_eq!(decode(&lying).unwrap().frames(), 5 * 1152);
-}
-
-/// A LAME tag wins over `iTunSMPB`: symphonia already trimmed by it, so the ID3 values — here wrong ones —
-/// change nothing.
-#[test]
-fn a_lame_tag_wins_over_itunsmpb() {
-    let clean = decode(MP3_SINE).unwrap();
-    let tagged = [
-        id3v2(&frame4(b"COMM", &itunsmpb(2000, 2000, 1760)), false),
-        MP3_SINE.to_vec(),
-    ]
-    .concat();
-    assert_eq!(decode(&tagged).unwrap(), clean);
-}
-
-/// A clip's sync tempo: the declared one, else the estimate.
-#[test]
-fn sync_tempo_prefers_the_declared_tempo() {
-    let mut meta = SampleMeta {
-        tempo: Some(120.0),
-        estimated_tempo: Some(99.0),
-        ..SampleMeta::default()
-    };
-    assert_eq!(meta.sync_tempo(), Some(120.0));
-    meta.tempo = None;
-    assert_eq!(meta.sync_tempo(), Some(99.0));
-    meta.estimated_tempo = None;
-    assert_eq!(meta.sync_tempo(), None);
-}
-
-/// An MP3 with no declared tempo gets an estimated one at decode: eight seconds of clicks at 120 BPM,
-/// encoded by the crate's own encoder (which writes a LAME tag but no tempo).
-#[test]
-fn an_mp3_without_a_tempo_gets_an_estimated_one() {
-    use honeydew_audio::mp3_writer::Mp3Encoder;
-    let rate = 44_100usize;
-    let frames = 8 * rate;
-    let click = |channel: usize| -> Vec<f32> {
-        (0..frames)
-            .map(|i| {
-                let at = (i % (rate / 2)) as f64 / rate as f64;
-                let burst = (-at * 300.0).exp() * (TAU * 2_000.0 * at).sin();
-                (0.8 * burst * if channel == 0 { 1.0 } else { 0.9 }) as f32
-            })
-            .collect()
-    };
-    let (left, right) = (click(0), click(1));
-    let mut encoder = Mp3Encoder::new(rate as u32, false);
-    for at in (0..frames).step_by(1024) {
-        let end = (at + 1024).min(frames);
-        encoder.push(&[&left[at..end], &right[at..end]]);
-    }
-    let sample = decode(&encoder.finish()).unwrap();
-    assert_eq!(sample.meta.tempo, None);
-    let got = sample.meta.estimated_tempo.expect("clicks have a tempo");
-    assert!((got - 120.0).abs() < 0.5, "got {got}");
-    // The sine fixture declares nothing and is too short to estimate: no tempo of either kind.
-    let sine = decode(MP3_SINE).unwrap();
-    assert_eq!((sine.meta.tempo, sine.meta.estimated_tempo), (None, None));
 }
 
 /// A page that fails its CRC is dropped; padding to the next page's granule position keeps later audio in time.
@@ -2078,7 +1908,6 @@ fn flsm_tempo_beats_loop_and_cues_load_from_every_flac_path() {
             loop_frames: Some((100, 4000)),
             beats: Some(8),
             tempo: Some(128.5),
-            estimated_tempo: None,
             cues: vec![0, 2205, 6615],
         };
         assert_eq!(sample.meta, want, "{name}");
