@@ -926,6 +926,29 @@ mod platform_impl {
         #[cfg(feature = "custom")] Custom => super::CustomHost
     );
 
+    impl Stream {
+        /// Honeydew (vendored addition): the frames the device has actually read from this
+        /// stream, on the AAudio host ([`crate::host::aaudio::Stream::frames_read`]); `None` on
+        /// any other host and whenever AAudio cannot say.
+        pub fn frames_read(&self) -> Option<u64> {
+            match self.0 {
+                StreamInner::AAudio(ref s) => s.frames_read(),
+                #[cfg(feature = "custom")]
+                StreamInner::Custom(_) => None,
+            }
+        }
+
+        /// Honeydew (vendored addition): whether the AAudio host reports this stream as
+        /// started ([`crate::host::aaudio::Stream::is_started`]); `None` on any other host.
+        pub fn is_started(&self) -> Option<bool> {
+            match self.0 {
+                StreamInner::AAudio(ref s) => s.is_started(),
+                #[cfg(feature = "custom")]
+                StreamInner::Custom(_) => None,
+            }
+        }
+    }
+
     /// The default host for the current compilation target platform.
     pub fn default_host() -> Host {
         AAudioHost::new()
