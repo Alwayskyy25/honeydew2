@@ -949,7 +949,8 @@ impl HoneydewApp {
     /// ([`PianoRoll::hide`]: the dragged key stops, and a move or paint that reported edits is a final edit, a lane
     /// touch that changed nothing a re-sync, returned for the caller to make); the automation and audio editors' drags end with no edit (their `end_touch`). The drum
     /// editor's end with its popups (`views::drum_editor::after_chrome`). The playlist goes with the mixer: its clip
-    /// drag ends where it left the clips, a final edit ([`Clips::end_drag`]). So does a tempo dial drag whose editor
+    /// drag ends where it left the clips, a final edit ([`Clips::end_drag`]); and back at the playlist, its floating
+    /// row ends, for left showing it would hold the playhead follow off until a tap on a clip hid it. So does a tempo dial drag whose editor
     /// went another way than its own Close (the `showTempo` toggle, [`views::tempo_editor::closed`]).
     ///
     /// [`Clips::end_drag`]: crate::ui::clips::Clips::end_drag
@@ -986,6 +987,15 @@ impl HoneydewApp {
             View::Playlist | View::Mixer | View::DrumEditor(_) => {}
         }
         let clips = &mut self.main_screen.clips;
+        if self.nav.view == View::Playlist {
+            // Back at the playlist: its floating row was left as it was when the view went, and no frame
+            // draws it while the playlist is away, so its last drawn frame would go on reading as showing
+            // and hold the playhead follow off (`Clips::interacting`) until a tap on a clip hid the row (a
+            // press clears its anchor, `FloatingRow::track`). End the row here, as that press does: the
+            // selection stays, nothing shows, and the follow takes the view up on its own. The row comes
+            // back with the next tap on the selection, as after any view change of its own.
+            clips.row.hide();
+        }
         if self.nav.view == View::Mixer
             && clips.end_drag(&mut self.song, &mut self.audio.samples, &self.files)
         {
@@ -4133,6 +4143,60 @@ mod tests {
         assert_eq!(rig.app.nav.view, View::Playlist);
         // A clip edit reaches the song.
         assert_eq!(rig.app.song.channels[2].lanes[0].clips.len(), 1);
+    }
+
+    #[test]
+    fn back_from_a_clip_editor_the_follow_takes_the_view_up_on_its_own() {
+        // Playing with `Continuous scrolling` on and a clip's row up: `Edit` opens its editor, and back in
+        // the playlist the follow must take the view up by itself. The row was left showing when the view
+        // went and is drawn by no frame while the editor is up, so it held the follow off until a tap on a
+        // clip hid it (a press clears its anchor) — the owner's report. No tap here: the view moves on its
+        // own, the selection stays and no row is up.
+        let mut rig = Rig::with_drums_and_synth();
+        let edit = egui::Id::new(("clip_button", 4_usize));
+        // A long song: the synth's clip at the start, another far out, so the view must follow the playhead.
+        rig.app.song.channels[2].lanes[0].add_clip(0, 16.0);
+        rig.app.song.channels[2].lanes[0].add_clip(200 * crate::song::PPQ, 4.0);
+        rig.frame(vec![]);
+        // A tap on the clip: selected, its row up.
+        let id = rig.app.song.channels[2].lanes[0].clips[0].id;
+        let clip = rig
+            .ctx
+            .read_response(egui::Id::new(("clip", 2_usize, 0_usize, id)))
+            .unwrap()
+            .rect
+            .center();
+        rig.click(clip);
+        assert!(rig.app.main_screen.clips.row.showing());
+        rig.app.settings.continuous_scroll = true;
+        rig.click(PLAY);
+        // The playhead runs on; the row up, the follow holds off (its law) and the view stays.
+        rig.rec.0.borrow_mut().tick = 20 * u64::from(crate::song::PPQ);
+        rig.frame(vec![]);
+        assert_eq!(rig.app.main_screen.scroll_x, 0.0);
+        // Into the editor and back, the playhead running on meanwhile.
+        rig.click_id(edit);
+        assert_eq!(rig.app.nav.view, View::PianoRoll(2));
+        rig.slide_split();
+        rig.rec.0.borrow_mut().tick = 60 * u64::from(crate::song::PPQ);
+        rig.frame(vec![]);
+        rig.click_id(egui::Id::new("editor_close"));
+        assert_eq!(rig.app.nav.view, View::Playlist);
+        rig.frame(vec![]);
+        rig.frame(vec![]);
+        // No tap: the follow has the view, the selection is kept and no row is up.
+        assert!(!rig.app.main_screen.clips.row.showing());
+        assert!(rig.app.main_screen.clips.selected.is_some());
+        let at = rig.app.main_screen.scroll_x;
+        assert!(at > 30.0, "the view followed to {at}");
+        // And it keeps following (within the link's playhead lead, a beat or so on the fake sink).
+        rig.rec.0.borrow_mut().tick = 80 * u64::from(crate::song::PPQ);
+        rig.frame(vec![]);
+        let moved = rig.app.main_screen.scroll_x - at;
+        assert!(
+            (17.0..=23.0).contains(&moved),
+            "the view tracked on by {moved}"
+        );
     }
 
     #[test]

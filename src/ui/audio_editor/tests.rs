@@ -237,6 +237,53 @@ fn the_playhead_line_shows_stopped_and_playing() {
     }
 }
 
+/// Continuous scrolling (the playlist's law, new here): playing with the setting on and the view zoomed
+/// inside the loop, the view follows the playhead and tracks it; stopped, the setting off, or the whole
+/// loop in view, it stays.
+#[test]
+fn playing_with_continuous_scrolling_the_view_follows_the_playhead() {
+    let mut rig = Rig::new(song(), None);
+    let left = |rig: &Rig| rig.ed.views[&AT].left;
+    // The whole 4-beat loop in view (the first frame's zoom): no follow, playing or not.
+    rig.t = Transport {
+        tick: 3 * u64::from(PPQ),
+        playing: true,
+        continuous: true,
+        ..Transport::default()
+    };
+    rig.run(vec![]);
+    assert_eq!(left(&rig), 0.0);
+    // Zoomed in fourfold, the loop is wider than the view; stopped, or the setting off, still no follow.
+    let mut view = rig.ed.views[&AT];
+    view.beat_w *= 4.0;
+    rig.ed.views.insert(AT, view);
+    rig.t.playing = false;
+    rig.run(vec![]);
+    assert_eq!(left(&rig), 0.0);
+    rig.t.playing = true;
+    rig.t.continuous = false;
+    rig.run(vec![]);
+    assert_eq!(left(&rig), 0.0);
+    // Playing with the setting on: the view keeps the playhead a quarter in, and tracks it.
+    rig.t.continuous = true;
+    rig.run(vec![]);
+    let span = f64::from(frame().grid.width()) / f64::from(view.beat_w);
+    let want = 3.0 - span / 4.0;
+    assert!(
+        (left(&rig) - want).abs() < 0.01,
+        "left {} want {want}",
+        left(&rig)
+    );
+    rig.t.tick += u64::from(PPQ) / 2;
+    rig.run(vec![]);
+    assert!(
+        (left(&rig) - want - 0.5).abs() < 0.01,
+        "left {} want {}",
+        left(&rig),
+        want + 0.5
+    );
+}
+
 /// The play box fades as the drum editor's (`timeline::knob_shown`, through `timeline::PlayheadKnob`): out while
 /// playing, so that only the line shows, and back in once stopped.
 #[test]

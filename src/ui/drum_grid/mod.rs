@@ -224,6 +224,9 @@ pub struct DrumGridView {
     /// REC is armed: the playhead disc shows the record icon. The host sets it each frame.
     pub armed: bool,
     pub previewing: bool,
+    /// Settings `Continuous scrolling during playback`: the view follows the playhead, as the step view's
+    /// (`StepSeqView::follow`). The host sets it each frame.
+    pub follow: bool,
     /// Per row, its pad's output peaks (L, R), as [`StepSeqView::levels`]. The host sets it each frame.
     pub levels: Vec<[f32; 2]>,
     /// The host draws the drum mixer's strips itself, as [`StepSeqView::strip_meters`]. The host sets it
@@ -287,6 +290,19 @@ impl DrumGridView {
         let events = clip.map_or(&[][..], |c| &c.events);
         self.sel = crate::app::live::follow(seen, &self.sel, events, Event::pos);
         *seen = events.to_vec();
+    }
+
+    /// A gesture or menu of the editor is live: a press being decided, a drag, a marquee, the graph lane's
+    /// drag, the range on the ruler, a popup or the floating row. While one is, continuous scrolling holds
+    /// off: a drag's positions are read off the view, and the floating row hides at any view change — the
+    /// playlist's law (`Clips::interacting`).
+    fn interacting(&self) -> bool {
+        !matches!(self.gesture, Gesture::Idle)
+            || self.graph_drag.is_some()
+            || self.row.showing()
+            || self.region.pending()
+            || self.region.dragging()
+            || self.overlay.is_some()
     }
 
     /// Paints the view over `ui`'s rect from the drum lane `lane` of `song.channels[channel]` and its clip `clip`, by id
@@ -371,12 +387,25 @@ impl DrumGridView {
             step_seq::rows_axis(view.rows, rows, body, u),
         ];
         let was = axes;
+        // Continuous scrolling, the playlist's law: playing with the setting on and the loop longer than
+        // the view, the view keeps the playhead a quarter in — held off while a gesture or menu of the
+        // editor is live, whose positions are read off the view (`Self::interacting`).
+        let follow = (self.follow
+            && self.playing
+            && loop_beats > axes[X].span()
+            && !self.interacting())
+        .then(|| region::playhead_tick(clip, self.playhead.saturating_add_signed(self.lead)))
+        .flatten()
+        .map(|tick| tick / BEAT);
         let opts = scroller::Options {
             covered: self.covered,
-            follow: false,
+            follow: follow.is_some(),
         };
         let zones = step_seq::zones(&laid);
         let report = (self.scroller).update(ui, id().with("scroll"), u, &zones, &mut axes, opts);
+        if let Some(beat) = follow {
+            scroller::follow(&mut axes[X], beat);
+        }
         if axes[X].zoom != was[X].zoom {
             view.k = (axes[X].zoom * f64::from(u * f32::from(d.max(1))) / 4.0) as f32;
         }

@@ -128,6 +128,9 @@ pub struct Transport {
     pub previewing: bool,
     /// The pointer is over an overlay: the wheel and zoom are not the editor's.
     pub covered: bool,
+    /// Settings `Continuous scrolling during playback`: the view follows the playhead. The host sets it each
+    /// frame.
+    pub continuous: bool,
 }
 
 /// What the editor did this frame; [`apply`] makes the song edits.
@@ -579,6 +582,19 @@ impl AudioEditor {
         (self.stretch.len, self.stretch.origin, self.stretch.pressed) = (None, None, None);
     }
 
+    /// A gesture or menu of the editor is live: a press being decided, a drag, a marquee, the range on the
+    /// ruler, the stretch handle or the floating row. While one is, continuous scrolling holds off: a drag's
+    /// positions are read off the view, and the floating row hides at any view change — the playlist's law
+    /// (`Clips::interacting`).
+    fn interacting(&self) -> bool {
+        !matches!(self.gesture, Gesture::Idle)
+            || self.row.showing()
+            || self.region.pending()
+            || self.region.dragging()
+            || self.stretch.len.is_some()
+            || self.stretch.pressed.is_some()
+    }
+
     /// Draws the editor over `ui`'s rect for the audio clip `at` of `song`, its sample `sample` if decoded, and
     /// returns what it did. Nothing without such a clip.
     pub fn show(
@@ -638,12 +654,25 @@ impl AudioEditor {
         let loop_beats = clip.loop_len_beats;
         let mut axes = [geom::axis(view, u, sig, loop_beats, f.grid), Axis::OFF];
         let was = axes[X];
+        // Continuous scrolling, the playlist's law: playing with the setting on and the loop longer than
+        // the view, the view keeps the playhead a quarter in — held off while a gesture or menu of the
+        // editor is live, whose positions are read off the view (`Self::interacting`).
+        let follow =
+            (t.continuous && t.playing && loop_beats > axes[X].span() && !self.interacting())
+                .then(|| {
+                    region::playhead_tick(Some(clip), t.tick.saturating_add_signed(t.lead))
+                        .map(|p| geom::playhead(p, loop_beats * f64::from(PPQ)) / f64::from(PPQ))
+                })
+                .flatten();
         let options = scroller::Options {
             covered: t.covered,
-            follow: false,
+            follow: follow.is_some(),
         };
         let zones = geom::zones(&f);
         let report = (self.scroller).update(ui, id.with("scroll"), u, &zones, &mut axes, options);
+        if let Some(beat) = follow {
+            scroller::follow(&mut axes[X], beat);
+        }
         let view = geom::take(view, was, axes[X]);
         let axis = view.axis(f.grid.left());
         let snap = self.snap.active(auto_grid(view.beat_w, u, sig), sig);

@@ -915,6 +915,44 @@ impl Rig {
     }
 }
 
+/// Continuous scrolling (the playlist's law, new here; the step view has it): playing with the setting
+/// on and the view zoomed inside the loop, the view follows the playhead and tracks it; stopped, the
+/// setting off, or the whole loop in view, it stays.
+#[test]
+fn playing_with_continuous_scrolling_the_view_follows_the_playhead() {
+    let mut rig = Rig::new(empty_clip());
+    let key = (CH, 0, rig.clip);
+    let x = |rig: &Rig| rig.view.views[&key].x;
+    rig.view.playing = true;
+    rig.view.follow = true;
+    rig.view.playhead = (3.0 * BEAT) as u64;
+    // Zoomed right out (k at its top), the whole 4-beat loop is in view: no follow.
+    rig.view.views.get_mut(&key).unwrap().k = 1.0;
+    rig.frame(vec![]);
+    assert_eq!(x(&rig), 0.0);
+    // Zoomed in (k a quarter of a new clip's): stopped, or the setting off, still no follow.
+    rig.view.views.get_mut(&key).unwrap().k = 0.0625;
+    rig.view.playing = false;
+    rig.frame(vec![]);
+    assert_eq!(x(&rig), 0.0);
+    rig.view.playing = true;
+    rig.view.follow = false;
+    rig.frame(vec![]);
+    assert_eq!(x(&rig), 0.0);
+    // Playing with the setting on: the view follows, and tracks the playhead on.
+    rig.view.follow = true;
+    rig.frame(vec![]);
+    let at = x(&rig);
+    assert!(at > 1.5, "the view followed to {at}");
+    rig.view.playhead += (BEAT / 2.0) as u64;
+    rig.frame(vec![]);
+    assert!(
+        (x(&rig) - at - 0.5).abs() < 0.01,
+        "x {} after {at}",
+        x(&rig)
+    );
+}
+
 #[test]
 fn the_view_edits_its_clip_by_id_and_a_gone_id_edits_nothing() {
     let mut channel = notes_lane(&[drum(0, 0, 32.0)]);
