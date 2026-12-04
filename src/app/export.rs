@@ -15,8 +15,8 @@ fn dialog(o: &Overlay) -> bool {
     matches!(o, Overlay::SaveDialog { .. })
 }
 
-/// The same for an [`Exporting`]: its percentage, and its peaks while the job is here (away on its worker
-/// there are none to show: an empty strip under the percentage).
+/// The same for an [`Exporting`]: its percentage, and its peaks (away on its worker, the last it sent
+/// with its progress).
 fn progress_x(job: &Exporting) -> BusyProgress {
     BusyProgress {
         percent: (job.progress().done * 100.0).round() as u8,
