@@ -1368,11 +1368,11 @@ fn filter_spreader_and_multifx_are_unchanged_at_44_1_khz_and_above() {
         }
     }
     // Spreader's tanf differs slightly between glibc 2.39 and 2.44; both complete renders are verified.
-    // The 2.39 value was refreshed for the MultiFX Reverb DC-blocker fix (a deliberate sound change:
-    // FIX-MULTIFX-DC). The 2.44 value still predates that fix — refresh it from a glibc 2.44 run,
-    // whose failure message prints the hash it computes.
+    // Both values were refreshed for the MultiFX Reverb DC-blocker fix (a deliberate sound change:
+    // FIX-MULTIFX-DC): the 2.39 value locally, the 2.44 value from the CI run whose failure message
+    // printed the hash it computes.
     assert!(
-        [0x3f91_24ed_f425_26bd, 0x41e4_0d86_2d28_5404].contains(&hash),
+        [0x9acb_e770_a274_a6c1, 0x41e4_0d86_2d28_5404].contains(&hash),
         "unexpected render hash: {hash:016x}"
     );
 }
