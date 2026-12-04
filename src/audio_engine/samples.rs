@@ -72,9 +72,9 @@ pub(crate) fn sampler_zones(cstm: &Cstm, samples: &SampleCache) -> Vec<(Zone, Pc
 
 /// Whether DW Sampler `module` names a sample the loader asked for at the last load and did not
 /// find, so it plays nothing for want of that file: FL Studio Mobile's panel then reads "Sample
-/// not found or corrupted :(" where its controls would be, and the rack shows the same. A sampler
-/// whose program (.dwp) is missing is not this: its panel keeps the values it was saved with (the
-/// program's own samples missing does count — the program is there, its sounds are not).
+/// not found or corrupted :(" where its controls would be, and the rack shows the same. A program
+/// the load asked for and did not get counts too, a `.dwp` of its own included: the loader marks
+/// it among the missing, where a program it never asked for leaves no mark and keeps its panel.
 pub(crate) fn dw_missing(module: &ModuleInstance, samples: &SampleCache) -> bool {
     let Some(blob) = module
         .file
@@ -95,9 +95,14 @@ pub(crate) fn dw_missing(module: &ModuleInstance, samples: &SampleCache) -> bool
             // The program's zones name their samples relative to it; a plain audio file used as
             // the program is its own one zone, keyed by the file itself.
             Some(program) => keys.extend(program.iter().map(|(_, key)| (*key).clone())),
-            // No program read: a missing `.dwp` keeps its panel (above), but a program that is a
-            // plain audio file and is not there is a missing sample.
+            // No program read: one the load asked for and did not get is among the missing (its
+            // file is not there, a `.dwp` included), and a program that is a plain audio file and
+            // is not there is a missing sample either way.
             None => {
+                let key = SampleKey::File(path.clone());
+                if samples.missing().any(|m| *m == key) {
+                    return true;
+                }
                 let (ContentPath::Shorthand { relative: text, .. } | ContentPath::Plain(text)) =
                     &path;
                 let lower = text.to_ascii_lowercase();
@@ -274,6 +279,42 @@ mod tests {
     #[test]
     fn a_dw_sampler_whose_sample_is_there_is_not_missing() {
         let module = dw_module(Some(dw_zone()));
+        let mut samples = SampleCache::default();
+        samples.load_dw(&module, &|_| Some(wav(&[0, 1000, 0, -1000])));
+        assert!(!dw_missing(&module, &samples));
+    }
+
+    /// A DW Sampler `CSTM` whose `PATh` names `path` (with its two init floats after it).
+    fn dw_program(path: &[u8]) -> Vec<u8> {
+        let mut payload = (path.len() as u32).to_le_bytes().to_vec();
+        payload.extend(path);
+        payload.extend(0.7f32.to_le_bytes());
+        payload.extend(0.8f32.to_le_bytes());
+        let mut blob = b"10WDPATh".to_vec();
+        blob.extend((payload.len() as u32).to_le_bytes());
+        blob.extend(payload);
+        blob
+    }
+
+    #[test]
+    fn a_dw_sampler_whose_program_is_missing_is_missing() {
+        let module = dw_module(Some(dw_program(b"@L@\0My Presets/Keys.dwp")));
+        let mut samples = SampleCache::default();
+        samples.load_dw(&module, &|_| None);
+        assert!(dw_missing(&module, &samples));
+    }
+
+    #[test]
+    fn a_dw_sampler_whose_program_does_not_decode_is_missing() {
+        let module = dw_module(Some(dw_program(b"@L@\0My Presets/Keys.dwp")));
+        let mut samples = SampleCache::default();
+        samples.load_dw(&module, &|_| Some(b"not a program".to_vec()));
+        assert!(dw_missing(&module, &samples));
+    }
+
+    #[test]
+    fn a_dw_sampler_whose_program_is_a_sample_that_is_there_is_not_missing() {
+        let module = dw_module(Some(dw_program(b"@L@\0My Samples/Loop.wav")));
         let mut samples = SampleCache::default();
         samples.load_dw(&module, &|_| Some(wav(&[0, 1000, 0, -1000])));
         assert!(!dw_missing(&module, &samples));
