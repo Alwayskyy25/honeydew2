@@ -568,6 +568,10 @@ impl MeterBank {
     }
 }
 
+/// Sound, for [`Shared::loud`]: a sub-block with a sample past this (about −80 dB, far under any music and
+/// far above a dither floor) counts as the engine making sound, not running silent.
+const LOUD_FLOOR: f32 = 1e-4;
+
 #[derive(Default)]
 struct Shared {
     tick: AtomicU64,
@@ -588,6 +592,9 @@ struct Shared {
     /// The stream frames rendered so far ([`CallbackState::frames`]): it advances with every callback, playing or
     /// stopped, so a reader can tell a stream that stopped calling back (no error reported) from a live one.
     frames: AtomicU64,
+    /// The frame count at the last sub-block rendered louder than [`LOUD_FLOOR`]: it stands still while the
+    /// engine renders silence, so a reader can tell a stream making sound from one merely running.
+    loud: AtomicU64,
     /// Each sub-block's transport tick, as the meters' visual frames ([`OutputSnapshot::heard_tick`]).
     ticks: Box<[Visual]>,
 }
@@ -947,6 +954,40 @@ impl<R: AudioRenderer> AudioOutput<R> {
         self.shared.frames.load(Ordering::Acquire)
     }
 
+    /// Whether the transport is playing, as last sent ([`AudioCommand::Play`]/[`AudioCommand::Stop`]): a
+    /// watchdog reads it between frames, since a stopped transport's stream legitimately goes unconsumed.
+    pub fn playing(&self) -> bool {
+        self.transport_playing
+    }
+
+    /// The frame count at the last sub-block rendered louder than [`LOUD_FLOOR`] ([`Shared::loud`]): equal to
+    /// [`Self::frames`] while the engine makes sound, left behind while it renders silence.
+    pub fn loud_frames(&self) -> u64 {
+        self.shared.loud.load(Ordering::Acquire)
+    }
+
+    /// The frames the device has actually read from the stream (Android's AAudio, through the vendored
+    /// cpal): what the hardware consumed, against [`Self::frames`]' what the app rendered. A stream the
+    /// device stopped consuming — dead silent while its callbacks keep running — is the one count that
+    /// separates the two. `None` where the backend cannot say (everywhere but Android, an input stream, a
+    /// count not yet available).
+    pub fn device_frames(&self) -> Option<u64> {
+        #[cfg(target_os = "android")]
+        return self.stream.as_ref().and_then(|stream| stream.frames_read());
+        #[cfg(not(target_os = "android"))]
+        None
+    }
+
+    /// Whether the backend reports the stream as started (Android's AAudio state): `Some(false)` is a
+    /// stream the device dropped out of the started state while its client side still looks alive. `None`
+    /// where the backend cannot say (everywhere but Android).
+    pub fn stream_started(&self) -> Option<bool> {
+        #[cfg(target_os = "android")]
+        return self.stream.as_ref().and_then(|stream| stream.is_started());
+        #[cfg(not(target_os = "android"))]
+        None
+    }
+
     /// The commands queued so far, ReplaceSong included: the audio thread has taken them all once the snapshot's
     /// [`OutputSnapshot::taken`] reaches this count.
     pub fn sent(&self) -> u64 {
@@ -1280,6 +1321,11 @@ impl<R: AudioRenderer> CallbackState<R> {
             let ends = self.filled + self.step as u64 > SUB_BLOCK as u64;
             let end = if ends { self.frames } else { 0 };
             self.shared.frames.store(self.frames, Ordering::Release);
+            // Honeydew (watchdog seam): this sub-block made sound, for [`AudioOutput::loud_frames`]. The scan
+            // stops at the first loud sample; a silent sub-block is the only one scanned whole.
+            if output.iter().any(|s| s.abs() > LOUD_FLOOR) {
+                self.shared.loud.store(self.frames, Ordering::Release);
+            }
             let (slot, tick) = (self.visuals % SLOTS, self.renderer.transport_tick());
             (self.meters).publish(&*self.renderer, slot, end, adding);
             let rest = MeterSnapshot::default();
@@ -1921,6 +1967,41 @@ mod tests {
         assert_eq!(output.frames(), 512);
         device.run(&mut buffer, None);
         assert_eq!(output.frames(), 1024);
+    }
+
+    /// The loud count follows the callbacks that render sound and stands still through silent ones (the
+    /// renderer here sounds only while its note is held, at gain 0.5): a watchdog reads it to tell a stream
+    /// making sound from one merely running. The playing flag follows the transport as sent.
+    #[test]
+    fn the_loud_counter_advances_only_with_sound() {
+        let (mut output, mut device) = AudioOutput::offline(renderer(), 48_000);
+        let mut buffer = vec![0.0; 2 * 512];
+        assert!(!output.playing());
+        // Silence: the frames advance, the loud count does not.
+        device.run(&mut buffer, None);
+        assert_eq!(output.frames(), 512);
+        assert_eq!(output.loud_frames(), 0);
+        // A held note: sound. The loud count follows the frames to the end of the loud sub-block.
+        let _ = output.send(AudioCommand::Play);
+        let _ = output.send(AudioCommand::NoteOn {
+            channel: 0,
+            key: 60,
+            velocity: 1.0,
+        });
+        assert!(output.playing());
+        device.run(&mut buffer, None);
+        assert_eq!(output.frames(), 1024);
+        assert_eq!(output.loud_frames(), 1024);
+        // The note off: silence again, and the loud count is left behind.
+        let _ = output.send(AudioCommand::NoteOff {
+            channel: 0,
+            key: 60,
+        });
+        let _ = output.send(AudioCommand::Stop);
+        assert!(!output.playing());
+        device.run(&mut buffer, None);
+        assert_eq!(output.frames(), 1536);
+        assert_eq!(output.loud_frames(), 1024);
     }
 
     /// An edit's replace does not drop the meters to 0 until the new renderer's first callback; they read
