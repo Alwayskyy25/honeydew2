@@ -2433,10 +2433,17 @@ impl HoneydewApp {
                 let view_rect = app.regions.editor;
                 let split = &mut self.main_screen.split;
                 let step = crate::ui::anim::step(ui.ctx(), crate::ui::anim::PANEL_KEEP);
-                if split.step(editor, view_rect.height() * metrics.ppp(), step) {
+                let moving = split.step(editor, view_rect.height() * metrics.ppp(), step);
+                if moving {
                     ui.ctx().request_repaint();
                 }
                 let split = *split;
+                // While the split is still opening on an editor, it draws two full scenes a frame — the
+                // playlist and the editor at its settled size — and those frames land on the playing
+                // transport's deadlines (FIX-EDITOR-CPU). Until it settles, the playlist side is background
+                // only and the editor is laid out at the part of it that shows; the settled frame, and
+                // every frame with the transport stopped or no editor opening, is today's own.
+                let opening = editor && moving;
                 // The mixer, the playlist and the bottom editor are focus containers (`showMainMixer`, `focusEditor`).
                 // The one holding the focus takes the editing and zoom keys while nothing covers the view (the strip
                 // and the rack do not, as for the pointer; the focused control first, so its Escape deselects before
@@ -2462,7 +2469,15 @@ impl HoneydewApp {
                     // drawn: nothing of it takes touches or the focus over the editor.
                     if top.height() > 0.0 {
                         focus::container(ui, keys(focus::PLAYLIST, !editor), top, |ui| {
-                            self.main_screen.playlist(ui, &mut app, input, &mut actions);
+                            if opening {
+                                ui.painter().rect_filled(
+                                    top,
+                                    0.0,
+                                    cx.theme.colors.background.to_color32(),
+                                );
+                            } else {
+                                self.main_screen.playlist(ui, &mut app, input, &mut actions);
+                            }
                         });
                     }
                     // The bottom editor shows the current track's current clip, and follows it: a tap, `Edit`, a double
@@ -2490,7 +2505,7 @@ impl HoneydewApp {
                                     automation::automated_init(&self.automated, app.song, k)
                                 });
                             }
-                            app.regions.editor = bottom;
+                            app.regions.editor = if opening { shown } else { bottom };
                             focus::container(ui, keys(focus::EDITOR, true), shown, |ui| {
                                 let clip = ui.clip_rect();
                                 ui.set_clip_rect(clip.intersect(shown));

@@ -370,6 +370,10 @@ pub struct PianoRoll {
     generate_from: Option<(usize, Clip)>,
     /// The ghost notes the last frame drew, for a long press on one (#154, a Honeydew change).
     drawn_ghosts: Vec<Ghost>,
+    /// The kept ghost pass and what it was computed from ([`GhostPass`], [`GhostKey`]): recomputed only
+    /// when the key says the song changed, so a frame's ghosts cost a fingerprint fold and a filter over
+    /// one pass's plays, not a rescan of every clip in the song (FIX-EDITOR-CPU).
+    ghost_cache: Option<(GhostKey, GhostPass)>,
 }
 
 /// A touch on the grid (module docs). Outside a touch, the selection is the one showing.
@@ -513,6 +517,7 @@ impl PianoRoll {
             recording: false,
             generate_from: None,
             drawn_ghosts: Vec::new(),
+            ghost_cache: None,
         }
     }
 
@@ -594,11 +599,11 @@ impl PianoRoll {
     }
 
     /// The ghost notes to draw over the content ticks `view`, `px` ticks a pixel ([`ghost_notes`]): none when the
-    /// setting is off.
-    // ponytail: rescanned every frame (every other notes clip's events in the view); cache it behind a song revision
-    // counter if the song model ever gets one.
+    /// setting is off. The song's pass is computed once per change ([`ghost_pass`], kept behind its
+    /// [`GhostKey`]) and replayed for the view ([`GhostPass::at`]), which is [`ghost_notes`] itself — so a
+    /// scrolling view no longer rescans every other clip's events each frame (FIX-EDITOR-CPU).
     fn ghosts(
-        &self,
+        &mut self,
         song: &Song,
         opts: &RollOptions,
         view: std::ops::Range<f64>,
@@ -607,14 +612,23 @@ impl PianoRoll {
         if !opts.ghost_notes {
             return Vec::new();
         }
-        ghost_notes(
-            song,
-            (self.channel, self.lane),
-            self.clip(song),
-            song.time_sig.bar_beats(),
-            view,
-            px,
-        )
+        let bar_beats = song.time_sig.bar_beats();
+        let key = GhostKey::of(song, (self.channel, self.lane, self.clip_id), bar_beats, px);
+        if self
+            .ghost_cache
+            .as_ref()
+            .is_none_or(|(kept, _)| *kept != key)
+        {
+            let pass = ghost_pass(
+                song,
+                (self.channel, self.lane),
+                self.clip(song),
+                bar_beats,
+                px,
+            );
+            self.ghost_cache = Some((key, pass));
+        }
+        self.ghost_cache.as_ref().unwrap().1.at(view)
     }
 
     /// The grid geometry for a grid whose top-left is `grid_min`, with `U` = `u` points.

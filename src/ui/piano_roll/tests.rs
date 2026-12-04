@@ -514,6 +514,102 @@ fn without_a_clip_ghosts_come_from_the_first_bar() {
     assert_eq!(keys, [40, 41]);
 }
 
+/// The kept pass the roll draws from is [`ghost_notes`] itself, replayed: for every view — the whole pass,
+/// narrow windows inside it, windows past its end, fractional edges — [`GhostPass::at`] returns
+/// [`ghost_notes`]' own ghosts, in its order, duplicates included (FIX-EDITOR-CPU).
+#[test]
+fn the_ghost_pass_replays_ghost_notes_for_every_view() {
+    let mut song = ghost_song();
+    // A clip looping twice inside the edited clip's pass, one with a fractional offset, and a hidden track
+    // whose notes are never ghosts.
+    let fast = song.channels[2].lanes[0].add_clip(1024, 2.0);
+    fast.visible_len_beats = 8.0;
+    fast.events = vec![n(0, 24.0, 43), n(100, 24.0, 44)];
+    let shifted = song.channels[1].lanes[0].add_clip(1024, 4.0);
+    shifted.offset_beats = 0.5;
+    shifted.events = vec![n(0, 40.0, 45)];
+    let mut hidden = Lane::new(LaneKind::Notes);
+    hidden.hidden = true;
+    hidden.add_clip(1024, 4.0).events = vec![n(0, 32.0, 46)];
+    song.channels[2].lanes.push(hidden);
+    let views = [
+        ALL,
+        0.0..512.0,
+        100.5..300.25,
+        0.0..64.0,
+        480.0..512.0,
+        512.0..1024.0,
+        2000.0..3000.0,
+        -50.0..50.0,
+        0.0..0.0,
+    ];
+    // The edited clip, its channel's offset clip as the edited one, and no clip at all.
+    let cases = [
+        (1, 0, Some(&song.channels[1].lanes[0].clips[0])),
+        (1, 0, Some(&song.channels[1].lanes[0].clips[2])),
+        (1, 0, None),
+    ];
+    for (channel, lane, clip) in cases {
+        for px in [0.0, 4.0] {
+            let pass = ghost_pass(&song, (channel, lane), clip, 4, px);
+            for view in views.iter().cloned() {
+                assert_eq!(
+                    pass.at(view.clone()),
+                    ghost_notes(&song, (channel, lane), clip, 4, view, px),
+                    "px {px}"
+                );
+            }
+        }
+    }
+    // A view narrower than the longest note, where the note starts further before the view than the view
+    // is wide: the pass keeps [`ghost_notes`]' own reach, no further.
+    let pass = ghost_pass(
+        &song,
+        (1, 0),
+        Some(&song.channels[1].lanes[0].clips[0]),
+        4,
+        0.0,
+    );
+    for view in [10.0..42.0, 90.0..122.0, 300.0..332.0] {
+        assert_eq!(
+            pass.at(view.clone()),
+            ghost_notes(
+                &song,
+                (1, 0),
+                Some(&song.channels[1].lanes[0].clips[0]),
+                4,
+                view,
+                0.0
+            )
+        );
+    }
+}
+
+/// The pass's key changes with anything the ghost notes are made of, and only with that: an edit to another
+/// clip's notes, a moved clip, a hidden lane, a hue — and not with a view change (the view is not in it).
+#[test]
+fn the_ghost_key_changes_with_the_song_and_only_with_the_song() {
+    let song = ghost_song();
+    let key = GhostKey::of(&song, (1, 0, Some(1)), 4, 0.0);
+    assert_eq!(key, GhostKey::of(&song, (1, 0, Some(1)), 4, 0.0));
+    // The pixel scale and the edited clip are inputs, not song.
+    assert_ne!(key, GhostKey::of(&song, (1, 0, Some(1)), 4, 4.0));
+    assert_ne!(key, GhostKey::of(&song, (1, 0, Some(2)), 4, 0.0));
+    assert_ne!(key, GhostKey::of(&song, (2, 0, Some(1)), 4, 0.0));
+    let mut edited = ghost_song();
+    edited.channels[2].lanes[0].clips[0].events[0] = n(0, 16.0, 63);
+    assert_ne!(key, GhostKey::of(&edited, (1, 0, Some(1)), 4, 0.0));
+    let mut moved = ghost_song();
+    moved.channels[2].lanes[0].clips[0].start_tick = 999;
+    assert_ne!(key, GhostKey::of(&moved, (1, 0, Some(1)), 4, 0.0));
+    let mut hidden = ghost_song();
+    hidden.channels[2].lanes[0].hidden = true;
+    assert_ne!(key, GhostKey::of(&hidden, (1, 0, Some(1)), 4, 0.0));
+    let mut hued = ghost_song();
+    hued.channels[2].hue = 0.25;
+    assert_ne!(key, GhostKey::of(&hued, (1, 0, Some(1)), 4, 0.0));
+}
+
 #[test]
 fn the_playhead_maps_into_the_clip_content() {
     let song = ghost_song();
@@ -2430,7 +2526,7 @@ mod component {
         song.add_channel(ChannelKind::Instrument);
         song.channels[1].lanes[0].add_clip(0, 4.0);
         song.channels[2].lanes[0].add_clip(0, 4.0).events = vec![n(0, 32.0, 60)];
-        let roll = PianoRoll::for_channel(&song, 1);
+        let mut roll = PianoRoll::for_channel(&song, 1);
         let on = RollOptions {
             ghost_notes: true,
             ..Default::default()
