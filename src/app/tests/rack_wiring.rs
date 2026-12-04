@@ -2328,6 +2328,10 @@ fn a_knob_move_sets_the_kept_init_value_a_save_writes() {
     rig.app.song_edited(SongEdit::Final, 0);
     rig.frame(vec![]);
     rig.take();
+    // The load marked the missing program, so the panel would read "Sample not found or corrupted
+    // :(" instead of showing its controls; this test is about the init values, so clear the marks.
+    rig.app.audio.samples.forget_missing();
+    rig.frame(vec![]);
     // Attack (p1), dragged up, not recording: its init value follows; Release's stays.
     let module = dw_module(&rig);
     let content = content_rect(layout(&rig, DW).cards[0], 7.5, U);
@@ -2359,6 +2363,40 @@ fn a_knob_move_sets_the_kept_init_value_a_save_writes() {
     crate::panels::cstm::load_dw_programs(&mut song, &|p| (*p == keys).then(|| program.clone()));
     let module = &song.channels[DW].rack.modules[0];
     assert_eq!((module.params[1], module.params[2]), (attack, 0.8));
+}
+
+#[test]
+fn a_dw_sampler_whose_program_is_missing_reads_not_found_and_takes_no_edits() {
+    let mut rig = with_dw_files();
+    // A `PATh` naming a program the files do not hold: the whole `.dwp` is missing.
+    let path = b"@L@\0My Presets/DW Sampler/Keys.dwp";
+    let module = &mut rig.app.song.channels[DW].rack.modules[0];
+    module.file.custom_data =
+        Some([&b"10WD"[..], &dw_path_chunk(path, &dw_pair(0.7, 0.8))].concat());
+    rig.app.song_edited(SongEdit::Final, 0);
+    rig.frame(vec![]);
+    rig.take();
+    // The load marked it, so the sampler counts as missing and its card reads "Sample not found or
+    // corrupted :(" where its controls would be.
+    let module = dw_module(&rig);
+    assert!(crate::audio_engine::samples::dw_missing(
+        &module,
+        &rig.app.audio.samples
+    ));
+    // A drag where its Attack slider would be moves nothing.
+    let content = content_rect(layout(&rig, DW).cards[0], 7.5, U);
+    let panel = panels::panel_for(1).unwrap();
+    let placed = panels::place(panel, &module, &PanelState::default(), content, U);
+    let slider = placed
+        .iter()
+        .find(|(l, _)| l.id == 11300)
+        .unwrap()
+        .1
+        .center();
+    rig.press(slider);
+    rig.drag_to(slider - vec2(0.0, U));
+    rig.release(slider - vec2(0.0, U));
+    assert_eq!(dw_module(&rig).params[1], 0.3);
 }
 
 #[test]
