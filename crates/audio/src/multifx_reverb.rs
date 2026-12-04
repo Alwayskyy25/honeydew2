@@ -5,6 +5,15 @@ use crate::biquad::flush;
 const DIFFUSION_SECONDS: [f32; 4] = [0.0131, 0.0173, 0.0197, 0.0251];
 const LATE_LEFT_SECONDS: [f32; 4] = [0.0441, 0.0633, 0.0781, 0.1039];
 const LATE_RIGHT_SECONDS: [f32; 4] = [0.0473, 0.0659, 0.0829, 0.1091];
+/// The late loop's DC blocker cutoff. The Hadamard matrix sums all four taps
+/// into its first row, so the common mode (DC) circulates with a loop gain of
+/// 2 × 10^(−3T/τ) — above 1 at long decays — and without a blocker inside the
+/// loop any DC residue the content seeds is amplified until the tail latches
+/// to a constant rail (the MAMA MUDA export, DIAG-MAMA-MUDA §5). A one-pole
+/// high-pass at 10 Hz in each line's write-back gives the DC mode zero loop
+/// gain; at audio frequencies its magnitude is within a fraction of a dB of
+/// unity, so the decay, tone and density are unchanged.
+const DC_BLOCK_HZ: f32 = 10.0;
 
 struct Ring {
     samples: Vec<f32>,
@@ -63,6 +72,11 @@ struct LateLine {
     delay: Ring,
     frames: f32,
     damping: f32,
+    /// The write-back DC blocker's coefficient (`exp(−2π·DC_BLOCK_HZ/rate)`).
+    dc_coeff: f32,
+    /// The DC blocker's previous input and output.
+    dc_prev: f32,
+    dc_state: f32,
 }
 
 impl LateLine {
@@ -73,6 +87,8 @@ impl LateLine {
     fn clear(&mut self) {
         self.delay.clear();
         self.damping = 0.0;
+        self.dc_prev = 0.0;
+        self.dc_state = 0.0;
     }
 }
 
@@ -113,6 +129,9 @@ impl MultiFxReverbState {
                     delay: Ring::new(frames as usize + 4),
                     frames,
                     damping: 0.0,
+                    dc_coeff: (-TAU * DC_BLOCK_HZ / sample_rate).exp(),
+                    dc_prev: 0.0,
+                    dc_state: 0.0,
                 }
             })
         };
@@ -195,16 +214,22 @@ impl MultiFxReverbState {
             &mut self.right
         };
         for index in 0..4 {
-            let seconds = lines[index].frames / self.sample_rate;
+            let line = &mut lines[index];
+            let seconds = line.frames / self.sample_rate;
             let feedback = 10.0_f32.powf(-3.0 * seconds / self.decay_seconds);
-            let damping = &mut lines[index].damping;
-            *damping = flush(
-                *damping
-                    + self.damping_alpha * (transformed[index] + 0.08 * opposite[index] - *damping),
+            line.damping = flush(
+                line.damping
+                    + self.damping_alpha
+                        * (transformed[index] + 0.08 * opposite[index] - line.damping),
             );
-            lines[index]
-                .delay
-                .push(input * 0.25 + feedback * lines[index].damping);
+            // The write-back is the one point every circulation passes: run it
+            // through the line's DC blocker so the loop's DC mode cannot
+            // sustain itself (see DC_BLOCK_HZ).
+            let raw = input * 0.25 + feedback * line.damping;
+            let blocked = flush(raw - line.dc_prev + line.dc_coeff * line.dc_state);
+            line.dc_prev = raw;
+            line.dc_state = blocked;
+            line.delay.push(blocked);
         }
         (taps[0] + taps[1] - taps[2] + taps[3]) * 0.5
     }
@@ -222,5 +247,63 @@ impl MultiFxReverbState {
         for line in &mut self.right {
             line.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The MAMA MUDA project's master MultiFX Reverb settings (diagnosis
+    /// DIAG-MAMA-MUDA): Axis X (decay ≈ 5.3 s) and Axis Y (in-loop damping
+    /// ≈ 6.6 kHz), at the export rate.
+    const PROJECT_X: f32 = 0.7035;
+    const PROJECT_Y: f32 = 0.5319;
+    const RATE: f32 = 44_100.0;
+
+    #[test]
+    fn the_reverb_tail_discharges_its_dc_instead_of_charging_it() {
+        let mut state = MultiFxReverbState::new(RATE);
+        state.refresh(PROJECT_X, PROJECT_Y, RATE);
+        // Five seconds of loud, one-sided bass content — a half-wave rectified
+        // 50 Hz sine, the synthetic stand-in for the asymmetric mastered bass
+        // that seeds the late loop with DC — then silence.
+        let content = (5.0 * RATE) as usize;
+        for i in 0..content {
+            let s = (TAU * 50.0 * (i as f32 / RATE)).sin().max(0.0) * 0.95;
+            state.process_frame(s, s, true);
+        }
+        let mut means = Vec::new();
+        let mut first_rms = 0.0f64;
+        for sec in 0..36 {
+            let mut sum = 0.0f64;
+            let mut sq = 0.0f64;
+            for _ in 0..RATE as usize {
+                let (l, _) = state.process_frame(0.0, 0.0, true);
+                sum += f64::from(l);
+                sq += f64::from(l) * f64::from(l);
+            }
+            if sec == 0 {
+                first_rms = (sq / f64::from(RATE)).sqrt();
+            }
+            means.push(sum / f64::from(RATE));
+        }
+        // The reverb still sounds: the first tail second carries real energy.
+        assert!(first_rms > 5.0e-4, "tail too quiet: {first_rms}");
+        // By the third second the AC tail has died away and the per-second
+        // mean is the loop's DC residue. It must then decay, not grow: with
+        // no DC blocker in the loop the Hadamard common mode's gain
+        // (2 × 10^(−3T/τ) > 1 at this decay) amplifies the residue until the
+        // tail latches to a rail, as the MAMA MUDA export did.
+        let early = means[2].abs();
+        let late = means[35].abs();
+        assert!(
+            late < 2.0e-4,
+            "tail DC latched: second 35 mean {late:.6} (second 2: {early:.6})"
+        );
+        assert!(
+            late <= early,
+            "tail DC grew in silence: second 2 mean {early:.6}, second 35 mean {late:.6}"
+        );
     }
 }
