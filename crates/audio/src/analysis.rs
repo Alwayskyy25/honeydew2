@@ -7,6 +7,7 @@
 
 pub mod analyzer;
 pub mod key;
+pub mod tempo;
 
 use crate::Processor;
 use crate::biquad::flush;
