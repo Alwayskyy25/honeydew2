@@ -1721,7 +1721,7 @@ impl PianoRoll {
         let notes = note_clipboard(ui.ctx());
         let first =
             (notes.iter().filter_map(note)).min_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
-        let Some((_, _, k0)) = first else {
+        let Some((t0, _, k0)) = first else {
             self.paste = None;
             return;
         };
@@ -1733,6 +1733,35 @@ impl PianoRoll {
         let dk = (i32::from(key) - i32::from(k0))
             .max(-lo)
             .min(i32::from(TOP_KEY) - hi);
+        // The paste's preview: ghosts of the clipboard's notes where a paste here would put them — the very
+        // shift [`Self::paste`] applies ([`shift_notes`] with this `dk`: its own clamp keeps the group inside
+        // the keys by these same bounds), in the notes' flat cell shape, under the menu.
+        let shifted = shift_notes(
+            &notes,
+            &vec![true; notes.len()],
+            snap_round(tick, snap) - t0,
+            dk,
+        );
+        let ink = cx.theme.colors.text.to_color32();
+        let px = 1.0 / cx.m.ppp();
+        let painter = ui.painter_at(grid);
+        for e in &shifted {
+            let Some(r) = g.note_rect(e) else { continue };
+            if !r.intersects(grid) {
+                continue;
+            }
+            let cell = Rect::from_min_max(
+                r.min,
+                pos2((r.right() - px).max(r.left() + px), r.bottom() - px),
+            );
+            painter.rect_filled(cell, 0.0, ink.gamma_multiply(0.22));
+            painter.rect_stroke(
+                cell,
+                0.0,
+                egui::Stroke::new(px, ink.gamma_multiply(0.55)),
+                egui::StrokeKind::Inside,
+            );
+        }
         let (top, bottom) = (g.y((hi + dk) as u8), g.y((lo + dk) as u8) + g.row_h);
         let row = Rangef::new(g.y(key), g.y(key) + g.row_h);
         let at = (g.x(snap_round(tick, snap)), row, Rangef::new(top, bottom));
