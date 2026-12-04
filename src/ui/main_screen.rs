@@ -831,6 +831,7 @@ impl MainScreen {
         // app setting (#53): its menu's pick is saved with the settings.
         self.snap_input(ui, ruler_area, &cx);
         app.settings.grid_size = self.snap.size;
+        self.fit_input(ui, ruler_area, track_area, content, &cx);
         // The playhead knob rides the live playhead on the time ruler's middle line (`timeline::PlayheadKnob`), fading
         // in while the playhead is on the grid and the drum editor's rule holds ([`timeline::knob_shown`]), out
         // otherwise. A tap plays; a drag shows and seeks to the snapped beat above.
@@ -912,6 +913,9 @@ impl MainScreen {
         let rect = snap_rect(ruler, m);
         let on = (self.snap.on, c.text.to_color32());
         widgets::paint_snap_button(ui.painter(), rect, on, &cx);
+        // The Zoom-to-fit button at the ruler's right end (its touches are [`Self::fit_input`]'s).
+        let rect = fit_rect(ruler, m);
+        paint_fit_button(ui.painter(), rect, c.text.to_color32(), &cx);
     }
 
     /// The Snap button's touches ([`Self::ruler_corner`] draws it) and its snap-mode list. Sensed before the playhead
@@ -938,6 +942,42 @@ impl MainScreen {
                 ctx.request_repaint();
             }
         }
+    }
+
+    /// The Zoom-to-fit button's touches ([`Self::ruler_corner`] draws it), sensed before the playhead knob as
+    /// the Snap button's are: the knob covers it at the ruler's right end and takes the touches there while it
+    /// shows. A tap fits the whole song in the grid — scroll 0 and the zoom that puts the song's end at the
+    /// right edge ([`crate::ui::clips::fitted`]), through the view's own zoom range, whose far end already
+    /// shows the whole song ([`Self::axes`]). The old view's fling or spring goes with it, as at a song open
+    /// ([`Self::restore_view`]), and the menus follow the view as a zoom does ([`Self::scroll`]).
+    fn fit_input(
+        &mut self,
+        ui: &mut egui::Ui,
+        ruler: Rect,
+        area: Rect,
+        content: Content,
+        cx: &UiCtx,
+    ) {
+        let m = cx.m;
+        let rect = fit_rect(ruler, m);
+        let response = ui.interact(rect, Id::new("playlist_fit"), Sense::click());
+        crate::ui::tooltip::tip(ui, rect, "Zoom to fit", Some("zoomToFit"));
+        if !response.clicked() {
+            return;
+        }
+        let grid = area.with_min_x(area.left() + self.header_w(m) + m.t());
+        let ax = self.axes(area, content, m)[X];
+        let beat_w0 = f64::from(m.u(BEAT_W));
+        // The axis's zoom range (beats a point) in the stored zoom's terms (a power of two of the beat width).
+        let range = [
+            (-(ax.zoom_range[1] * beat_w0).log2()) as f32,
+            (-(ax.zoom_range[0] * beat_w0).log2()) as f32,
+        ];
+        (self.scroll_x, self.zoom) =
+            crate::ui::clips::fitted(content.end, grid.width(), m.u(BEAT_W), self.zoom, range);
+        self.scroller = Scroller::default();
+        self.clips.view_moved();
+        self.region.view_moved();
     }
 
     /// The gestures of the header of track row `i` (track `lane` of `channel`) of `tracks`, with a vertical-only calm
@@ -1608,7 +1648,11 @@ impl MainScreen {
         };
         let id = Id::new("track_scroll");
         let report = (self.scroller).update(ui, id, m.u(1.0), &zones, &mut axes, opts);
-        if let Some(playhead) = follow {
+        // Not under a live clip gesture or menu: the follow would move the view every frame, which hides the
+        // floating row (and with it `Copy`) and drags a held clip along at the playhead's speed. It resumes where
+        // it left off when the gesture ends. The scroller's own follow law (no one-finger sideways scroll) is
+        // unaffected: it is in `opts`, not here.
+        if let Some(playhead) = follow.filter(|_| !self.clips.interacting()) {
             scroller::follow(&mut axes[X], playhead);
         }
         self.take(axes, was, m);
@@ -2287,6 +2331,26 @@ fn snap_rect(ruler: Rect, m: &Metrics) -> Rect {
         ruler.min,
         vec2(m.u(HEADER_W), ruler.height() - 1.0 / m.ppp()),
     )
+}
+
+/// The Zoom-to-fit button's rect: a square of the ruler's height at its right end, the Snap cell's mirror —
+/// less the Main menu button's strip (its hit rect takes the screen's top-right corner, 2.1 U wide,
+/// [`MainScreen::corner_buttons`]), which covers the ruler's last 2.1 U.
+fn fit_rect(ruler: Rect, m: &Metrics) -> Rect {
+    let side = ruler.height();
+    let right = ruler.right() - m.u(2.1);
+    Rect::from_min_size(
+        pos2(right - side, ruler.top()),
+        vec2(side, side - 1.0 / m.ppp()),
+    )
+}
+
+/// The Zoom-to-fit button in `cell`: the Expand icon in `ink` in a ring of its colour — the Snap button's
+/// drawing law ([`widgets::paint_snap_button`]: a 2 px ring, the icon at 0.6 of the cell).
+fn paint_fit_button(painter: &egui::Painter, cell: Rect, ink: Color32, cx: &UiCtx) {
+    let ring = egui::Stroke::new(2.0 / cx.m.ppp(), ink);
+    painter.circle_stroke(cell.center(), 0.4 * cell.width().min(cell.height()), ring);
+    draw_icon(painter, cell, IconId::Expand, ink, 0.6, cx.m);
 }
 
 /// What the playlist scrolls over: the track rows, the song's end in beats ([`song_end_beats`]) and d = TDIV byte 0.
@@ -5506,6 +5570,80 @@ mod tests {
         rig.frame(vec![]);
         assert_eq!(rig.screen.scroll_x, 0.0);
         FOLLOW.set(None);
+    }
+
+    /// A song playing with `Continuous scrolling` on, its MiniSynth clip at beats 24 … 28 under the follow's view
+    /// (the playhead at 20, the view's left edge at 20 − span/4): the clip's centre on track 2's row, and the
+    /// screen x of a beat then.
+    fn followed_clip() -> (Rig, Pos2, f32) {
+        let mut song = song_with_a_clip();
+        song.channels[2].lanes[0].add_clip(24 * PPQ, 4.0);
+        let mut rig = Rig::new(song);
+        rig.screen.playing = true;
+        FOLLOW.set(Some(20 * u64::from(PPQ)));
+        rig.frame(vec![]);
+        let scroll = rig.screen.scroll_x;
+        let at = |beat: f64| GRID_X + ((beat - scroll) as f32) * BEAT_PT;
+        (rig, pos2(at(26.0), 207.5), at(0.0))
+    }
+
+    #[test]
+    fn follow_playhead_leaves_the_floating_row_up_so_its_copy_works() {
+        // The row over a tapped clip is the touch path to `Copy` and the other clip ops: a view that moves every
+        // frame (the follow) hides it at once and voids the tap's claim on it, so under the follow it could never
+        // show. With the follow held off under the gesture it shows, and stays while the playhead runs on.
+        let (mut rig, clip, _) = followed_clip();
+        rig.click(clip);
+        FOLLOW.set(Some(21 * u64::from(PPQ)));
+        rig.frame(vec![]);
+        FOLLOW.set(Some(22 * u64::from(PPQ)));
+        assert!(rig.rect_of(Id::new(("clip_button", 0_usize))).is_some());
+        // `Copy` (the row's first button): the selection goes, as a copy leaves it.
+        rig.click_id(Id::new(("clip_button", 0_usize)));
+        assert_eq!(rig.screen.clips.selected, None);
+        // The gesture over, the follow takes the view up again.
+        FOLLOW.set(Some(30 * u64::from(PPQ)));
+        rig.frame(vec![]);
+        let shown = 1120.0 / f64::from(BEAT_PT);
+        assert!((rig.screen.scroll_x - (30.0 - shown / 4.0)).abs() < 1e-3);
+        FOLLOW.set(None);
+    }
+
+    #[test]
+    fn follow_playhead_does_not_drag_a_held_clip_along() {
+        // A drag reads its positions off the view: a view following the playhead moves the held clip at the
+        // playhead's speed even under a still finger. Held off under the drag, the clip lands where the finger
+        // put it: two beats on, though the playhead ran a beat during the drag.
+        let (mut rig, clip, _) = followed_clip();
+        // A tap first: the clip is current, so a move drags it at once.
+        rig.click(clip);
+        let from = pos2(clip.x, clip.y);
+        let to = pos2(clip.x + 2.0 * BEAT_PT, clip.y);
+        rig.frames(vec![
+            vec![egui::Event::PointerMoved(from)],
+            vec![button(from, true)],
+            vec![egui::Event::PointerMoved(to)],
+        ]);
+        FOLLOW.set(Some(21 * u64::from(PPQ)));
+        rig.frames(vec![vec![], vec![button(to, false)]]);
+        let start = rig.clips(2)[1].start_tick;
+        assert_eq!(start, 26 * PPQ, "the clip landed a finger's two beats on");
+        FOLLOW.set(None);
+    }
+
+    #[test]
+    fn the_fit_button_shows_the_whole_song_from_the_start() {
+        let (mut rig, _, _) = followed_clip();
+        FOLLOW.set(None);
+        rig.click_id(Id::new("playlist_fit"));
+        assert_eq!(rig.screen.scroll_x, 0.0);
+        assert!(rig.screen.zoom < 0.0, "{}", rig.screen.zoom);
+        let m = rig.frame(vec![]).m;
+        let axis = rig.screen.axis(GRID_X, &m);
+        // The song's last clip ends at beat 64; fitted, it lands at the frame's right edge, not beyond it.
+        let end = f64::from(64 * PPQ);
+        assert!(axis.x(end) <= 1170.5, "{}", axis.x(end));
+        assert!(axis.x(end) > 1100.0, "{}", axis.x(end));
     }
 
     #[test]

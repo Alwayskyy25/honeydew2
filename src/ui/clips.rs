@@ -255,6 +255,17 @@ pub fn zoomed(
     ((scroll + beats(zoom) - beats(new)).max(0.0), new)
 }
 
+/// The scroll and zoom ([`zoomed`]'s terms) at which a song `end` beats long fills a view `width` points wide
+/// from its start: scroll 0, and the zoom that puts the song's end at the view's right edge, kept in `range`.
+/// A song with no beats to fill (an empty project), or no width to fill, keeps `zoom` (clamped) at scroll 0.
+pub fn fitted(end: f64, width: f32, beat_w0: f32, zoom: f32, range: [f32; 2]) -> (f64, f32) {
+    if end <= 0.0 || width <= 0.0 {
+        return (0.0, zoom.clamp(range[0], range[1]));
+    }
+    let z = (width / beat_w0).log2() - (end as f32).log2();
+    (0.0, z.clamp(range[0], range[1]))
+}
+
 /// A clip of the playlist: the channel, the lane in it, and the clip's id in the lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClipRef {
@@ -1134,6 +1145,20 @@ impl Clips {
         self.insert = None;
     }
 
+    /// A gesture or menu of the clips is live: a press being decided, a drag, a marquee, a fade drag, the insert
+    /// menu or the floating row. While one is, the host does not move the view under it (the playhead follow,
+    /// [`crate::ui::main_screen::MainScreen::scroll`]): a drag's positions are read off the view, and the floating
+    /// row and the insert menu hide or slide away at any view change, so a follow that kept moving the view would
+    /// make the clips uneditable and their row's `Copy` unreachable for as long as it ran.
+    pub(crate) fn interacting(&self) -> bool {
+        self.touch.is_some()
+            || self.drag.is_some()
+            || self.marquee.is_some()
+            || self.fade.is_some()
+            || self.insert.is_some()
+            || self.row.showing()
+    }
+
     /// A touch on empty track space held past a tap, or its marquee, or a fade handle's touch (whose zone reaches over
     /// the empty track space above its clip) or drag: the playlist does not scroll under it (`now`, input time).
     pub(crate) fn busy(&self, now: f64) -> bool {
@@ -1382,6 +1407,32 @@ impl Clips {
         let kind = (app.song.channels.get(channel))
             .and_then(|c| c.lanes.get(lane))
             .map(|l| l.kind);
+        // The paste's preview: ghosts of the clipboard's clips where a Paste here would put them
+        // ([`paste_landings`] — the paste's own placement law), painted under the menu.
+        if !self.clipboard.is_empty() {
+            let show = app.settings.show_hidden_tracks;
+            let clips = self.to_paste(app.song, (channel, lane), show);
+            let ink = app.cx.theme.colors.text.to_color32();
+            let painter = ui.painter_at(grid);
+            for (r, copy) in paste_landings(app.song, &clips, tick, (channel, lane), snap, show) {
+                let Some(&(.., row)) = rows.iter().find(|x| (x.0, x.1) == (r.channel, r.lane))
+                else {
+                    continue;
+                };
+                let rect = clip_rect(&copy, row, axis);
+                if !rect.intersects(grid) {
+                    continue;
+                }
+                let cell = clip_box(rect, app.cx.m);
+                painter.rect_filled(cell, app.cx.m.u(CORNER), ink.gamma_multiply(0.22));
+                painter.rect_stroke(
+                    cell,
+                    app.cx.m.u(CORNER),
+                    Stroke::new(1.0 / app.cx.m.ppp(), ink.gamma_multiply(0.55)),
+                    StrokeKind::Inside,
+                );
+            }
+        }
         let items = [("New Clip", true), ("Paste", !self.clipboard.is_empty())];
         let at = (axis.x(tick), row.y_range(), row.y_range());
         let tap = insert::show(ui, &app.cx, Id::new("clip_insert"), grid, at, &items);
@@ -2987,43 +3038,72 @@ pub fn copy_clip(lane: &mut Lane, id: u32, grid: f64) -> Option<u32> {
     Some(lane.last_clip_id)
 }
 
-/// `paste` (as the automation editor's Paste): the earliest of `clips` lands on the grid line nearest `tick`,
-/// the others keep their offsets from it. A lone clip goes on `track` when that is a track of its kind, else each goes
-/// back on its own track; a track that is gone or of another kind takes nothing, nor does a hidden one (`Hide track`)
-/// unless `show_hidden` (Settings `Show hidden tracks`). Returns the copies (new ids).
-pub fn paste_clips(
-    song: &mut Song,
+/// Where a paste of `clips` at `tick` on `track` would land ([`paste_clips`]' placement law, shared with the
+/// paste preview's ghosts): the earliest of `clips` lands on the grid line nearest `tick`, the others keep
+/// their offsets from it. A lone clip goes on `track` when that is a track of its kind, else each goes back on
+/// its own track; a track that is gone or of another kind takes nothing, nor does a hidden one (`Hide track`)
+/// unless `show_hidden` (Settings `Show hidden tracks`). The copies keep their clips' ids; the paste assigns
+/// fresh ones.
+pub fn paste_landings(
+    song: &Song,
     clips: &[(ClipRef, LaneKind, Clip)],
     tick: f64,
     (channel, lane): (usize, usize),
     grid: f64,
     show_hidden: bool,
-) -> Vec<ClipRef> {
+) -> Vec<(ClipRef, Clip)> {
     let Some(first) = clips.iter().map(|c| c.2.start_tick).min() else {
         return Vec::new();
     };
     let at = (tick.max(0.0) / grid).round() * grid;
     let kind = |song: &Song, c: usize, l: usize| Some(song.channels.get(c)?.lanes.get(l)?.kind);
-    let mut pasted = Vec::new();
+    let mut landed = Vec::new();
     for (r, k, clip) in clips {
         let (c, l) = match clips.len() == 1 && kind(song, channel, lane) == Some(*k) {
             true => (channel, lane),
             false => (r.channel, r.lane),
         };
-        let fits = |t: &&mut Lane| t.kind == *k && (show_hidden || !t.hidden);
-        let Some(target) = lane_mut(song, c, l).filter(fits) else {
+        let fits = |t: &Lane| t.kind == *k && (show_hidden || !t.hidden);
+        if song
+            .channels
+            .get(c)
+            .and_then(|ch| ch.lanes.get(l))
+            .is_none_or(|t| !fits(t))
+        {
             continue;
-        };
+        }
         let mut copy = clip.clone();
         // `as` saturates at the last tick.
         copy.start_tick = (at + f64::from(clip.start_tick - first)).round() as u32;
+        landed.push((
+            ClipRef {
+                channel: c,
+                lane: l,
+                id: copy.id,
+            },
+            copy,
+        ));
+    }
+    landed
+}
+
+/// `paste` (as the automation editor's Paste): [`paste_landings`] put into the song. Returns the copies (new ids).
+pub fn paste_clips(
+    song: &mut Song,
+    clips: &[(ClipRef, LaneKind, Clip)],
+    tick: f64,
+    track: (usize, usize),
+    grid: f64,
+    show_hidden: bool,
+) -> Vec<ClipRef> {
+    let mut pasted = Vec::new();
+    for (r, mut copy) in paste_landings(song, clips, tick, track, grid, show_hidden) {
+        let Some(target) = lane_mut(song, r.channel, r.lane) else {
+            continue;
+        };
         target.last_clip_id += 1;
         copy.id = target.last_clip_id;
-        pasted.push(ClipRef {
-            channel: c,
-            lane: l,
-            id: copy.id,
-        });
+        pasted.push(ClipRef { id: copy.id, ..r });
         target.clips.push(copy);
     }
     pasted
@@ -3885,6 +3965,24 @@ mod tests {
     }
 
     #[test]
+    fn fitting_puts_the_song_end_at_the_right_edge_from_scroll_0() {
+        // 64 beats in 1120 points at a 38.4-point default beat: the beat shrinks to 1120/64 points.
+        let (scroll, zoom) = fitted(64.0, 1120.0, 38.4, 0.0, RANGE);
+        assert_eq!(scroll, 0.0);
+        assert!(
+            (64.0 * f64::from(38.4 * zoom.exp2()) - 1120.0).abs() < 1.0,
+            "{zoom}"
+        );
+        // A longer song than the widest zoom shows clamps to it, still from the start.
+        assert_eq!(fitted(100_000.0, 1120.0, 38.4, 0.0, RANGE), (0.0, -3.0));
+        // A short song clamps to the closest zoom.
+        assert_eq!(fitted(0.5, 1120.0, 38.4, 0.0, RANGE), (0.0, 2.0));
+        // An empty project (nothing to fill) keeps the zoom, clamped, at scroll 0.
+        assert_eq!(fitted(0.0, 1120.0, 38.4, 1.5, RANGE), (0.0, 1.5));
+        assert_eq!(fitted(0.0, 1120.0, 38.4, 9.0, RANGE), (0.0, 2.0));
+    }
+
+    #[test]
     fn a_clip_spans_its_row_from_its_start_to_the_end_of_its_visible_length() {
         let axis = TimeAxis {
             origin: 48.0,
@@ -4170,6 +4268,71 @@ mod tests {
             .map(|c| c.start_tick)
             .collect();
         assert_eq!(starts, [u32::MAX - 600, u32::MAX - 100, u32::MAX, u32::MAX]);
+    }
+
+    #[test]
+    fn the_paste_preview_lands_where_the_paste_puts_the_clips() {
+        let mut song = Song::default();
+        song.add_channel(ChannelKind::Drums);
+        song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+        song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+        song.channels[1].lanes[0].add_clip(0, 1.0);
+        song.channels[2].lanes[0].add_clip(256, 1.0);
+        let entry = |song: &Song, c: usize| {
+            let lane = &song.channels[c].lanes[0];
+            (
+                ClipRef {
+                    channel: c,
+                    lane: 0,
+                    id: 1,
+                },
+                lane.kind,
+                lane.clips[0].clone(),
+            )
+        };
+        let clipboard = vec![entry(&song, 1), entry(&song, 2)];
+        // A group paste at tick 300 on a 128 grid: the earliest lands on 256, the other keeps its offset.
+        let landed = paste_landings(&song, &clipboard, 300.0, (1, 0), 128.0, false);
+        let spots: Vec<_> = landed
+            .iter()
+            .map(|(r, c)| (r.channel, c.start_tick))
+            .collect();
+        assert_eq!(spots, [(1, 256), (2, 512)]);
+        // The paste itself puts them exactly there, on fresh ids.
+        let pasted = paste_clips(&mut song, &clipboard, 300.0, (1, 0), 128.0, false);
+        assert_eq!(
+            pasted,
+            [
+                ClipRef {
+                    channel: 1,
+                    lane: 0,
+                    id: 2
+                },
+                ClipRef {
+                    channel: 2,
+                    lane: 0,
+                    id: 2
+                }
+            ]
+        );
+        let starts: Vec<_> = pasted
+            .iter()
+            .map(|r| find(&song, *r).unwrap().start_tick)
+            .collect();
+        assert_eq!(starts, [256, 512]);
+        // A lone clip goes on the target track when the kind matches there...
+        let one = vec![entry(&song, 2)];
+        let landed = paste_landings(&song, &one, 130.0, (3, 0), 128.0, false);
+        assert_eq!(landed.len(), 1);
+        assert_eq!((landed[0].0.channel, landed[0].1.start_tick), (3, 128));
+        // ...and back on its own track when it does not.
+        let landed = paste_landings(&song, &one, 130.0, (1, 0), 128.0, false);
+        assert_eq!(landed.len(), 1);
+        assert_eq!((landed[0].0.channel, landed[0].1.start_tick), (2, 128));
+        // A hidden target track takes nothing, in the preview or the paste.
+        song.channels[3].lanes[0].hidden = true;
+        assert!(paste_landings(&song, &one, 130.0, (3, 0), 128.0, false).is_empty());
+        assert!(paste_clips(&mut song, &one, 130.0, (3, 0), 128.0, false).is_empty());
     }
 
     #[test]
