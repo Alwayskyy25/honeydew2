@@ -32,9 +32,9 @@ pub struct SampleData {
     pub meta: SampleMeta,
 }
 
-/// A file's tempo, loop and slice markers, values as stored: from a WAV's `smpl`, `acid` and `cue ` chunks,
-/// from a FLAC's `FLSM` block (`fLmL` and the `cue ` inside `fLsF`; plain, ID3-prefixed and Ogg FLAC alike), or
-/// — the tempo only — from an MP3's ID3 `TBPM`. The estimate is the exception: it is computed, not stored.
+/// A file's tempo, loop and slice markers, values as stored: from a WAV's `smpl`, `acid` and `cue ` chunks, or
+/// from a FLAC's `FLSM` block (`fLmL` and the `cue ` inside `fLsF`; plain, ID3-prefixed and Ogg FLAC alike). Other
+/// formats carry none.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SampleMeta {
     /// `smpl` MIDI unity note. FLAC has none: `fLmL`'s root note is ignored on load.
@@ -45,20 +45,10 @@ pub struct SampleMeta {
     pub loop_frames: Option<(u32, u32)>,
     /// `acid` or `fLmL` number of beats.
     pub beats: Option<u32>,
-    /// `acid`, `fLmL` or `TBPM` tempo in BPM, when finite and positive.
+    /// `acid` or `fLmL` tempo in BPM, when finite and positive.
     pub tempo: Option<f32>,
-    /// A tempo estimated from the audio itself ([`crate::analysis::tempo`]), set only for an MP3 that declares
-    /// none — a clip's SYNC falls back to it ([`Self::sync_tempo`]); nothing else reads it.
-    pub estimated_tempo: Option<f32>,
     /// `cue ` point positions (`dwPosition`) in frames: the slice markers.
     pub cues: Vec<u32>,
-}
-
-impl SampleMeta {
-    /// The tempo a playlist clip syncs to: the declared one, else the estimate.
-    pub fn sync_tempo(&self) -> Option<f32> {
-        self.tempo.or(self.estimated_tempo)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,10 +194,8 @@ impl Run<'_> {
 }
 
 fn decode_run(bytes: &[u8], run: &mut Run<'_>) -> Result<SampleData, DecodeError> {
-    // An MP3's ID3 declarations are read before the tags are stripped; only its reader uses them.
-    let id3 = id3_info(bytes);
     let bytes = without_id3v2(bytes);
-    let mp3 = |run: &mut Run<'_>| guarded("MP3 decoder panicked", || decode_mp3(bytes, run, id3));
+    let mp3 = |run: &mut Run<'_>| guarded("MP3 decoder panicked", || decode_mp3(bytes, run));
     match (bytes.get(..4), bytes.get(8..12)) {
         // A RIFF the WAV reader rejects goes on to the readers of what its data chunk holds: an Ogg stream
         // (Ogg Vorbis in WAV is format tag 0x674F, the old `vorbis.acm` files — Rizky's sax sample, 2026-11-30)
@@ -239,158 +227,6 @@ fn guarded(
 ) -> Result<SampleData, DecodeError> {
     let decode = std::panic::AssertUnwindSafe(decode);
     std::panic::catch_unwind(decode).unwrap_or(Err(DecodeError::Malformed(panicked)))
-}
-
-/// What an MP3's ID3v2 tags declare that [`decode`] uses: a `TBPM` tempo and the gapless trims an `iTunSMPB`
-/// frame records. Read from the raw bytes, before [`without_id3v2`] strips the tags; the first tag's first
-/// frame of a kind wins, as everywhere in this file.
-#[derive(Clone, Copy, Default)]
-struct Id3Info {
-    /// `TBPM`, in BPM.
-    tempo: Option<f32>,
-    /// `iTunSMPB`'s (encoder delay, padding), in frames at the file's rate.
-    gapless: Option<(u32, u32)>,
-}
-
-fn id3_info(mut bytes: &[u8]) -> Id3Info {
-    let mut info = Id3Info::default();
-    while let Some(&[b'I', b'D', b'3', version, _, flags, a, b, c, d]) = bytes.get(..10) {
-        let size = [a, b, c, d]
-            .iter()
-            .fold(0, |size, &byte| size << 7 | usize::from(byte & 0x7F));
-        let end = (10 + size).min(bytes.len());
-        if matches!(version, 3 | 4) {
-            id3_frames(&bytes[10..end], version, flags, &mut info);
-        }
-        let footer = if flags & 0x10 != 0 { 10 } else { 0 };
-        bytes = bytes.get(10 + size + footer..).unwrap_or(&bytes[10..]);
-    }
-    info
-}
-
-/// The frames of one ID3v2.3 or v2.4 tag's `body` into `info`: only `TBPM`, and `COMM`/`TXXX` frames whose
-/// description is `iTunSMPB`, are read. A frame that would overrun the tag, or an id that is not frame-shaped,
-/// ends the walk, as padding does.
-fn id3_frames(mut body: &[u8], version: u8, flags: u8, info: &mut Id3Info) {
-    if flags & 0x40 != 0 {
-        // An extended header: v2.3's counts the bytes after its own size field, v2.4's counts itself.
-        let skipped = match (version, body.get(..4)) {
-            (3, Some(head)) => 4 + u32::from_be_bytes(head.try_into().unwrap()) as usize,
-            (4, Some(head)) => head
-                .iter()
-                .fold(0, |size, &byte| size << 7 | usize::from(byte & 0x7F)),
-            _ => return,
-        };
-        let Some(rest) = body.get(skipped..) else {
-            return;
-        };
-        body = rest;
-    }
-    while body.len() >= 10 {
-        let id = &body[..4];
-        if !id
-            .iter()
-            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        {
-            break;
-        }
-        let size = if version == 4 {
-            body[4..8]
-                .iter()
-                .fold(0, |size, &byte| size << 7 | usize::from(byte & 0x7F))
-        } else {
-            u32::from_be_bytes(body[4..8].try_into().unwrap()) as usize
-        };
-        let Some(frame) = body[10..].get(..size) else {
-            break;
-        };
-        match id {
-            b"TBPM" if info.tempo.is_none() => info.tempo = id3_tempo(frame),
-            b"COMM" if info.gapless.is_none() => {
-                info.gapless = id3_gapless(frame, true);
-            }
-            b"TXXX" if info.gapless.is_none() => {
-                info.gapless = id3_gapless(frame, false);
-            }
-            _ => {}
-        }
-        body = &body[10 + size..];
-    }
-}
-
-/// A text frame's text: its first byte is the encoding (0 Latin-1, 1 UTF-16 with a BOM, 2 UTF-16BE, 3 UTF-8).
-fn id3_text(frame: &[u8]) -> Option<String> {
-    let (&encoding, text) = frame.split_first()?;
-    Some(id3_text_in(encoding, text))
-}
-
-fn id3_text_in(encoding: u8, bytes: &[u8]) -> String {
-    let units = |big_endian: bool| -> String {
-        let words: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| {
-                if big_endian {
-                    u16::from_be_bytes(*pair)
-                } else {
-                    u16::from_le_bytes(*pair)
-                }
-            })
-            .collect();
-        char::decode_utf16(words)
-            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-            .collect()
-    };
-    match encoding {
-        0 => bytes.iter().map(|&b| char::from(b)).collect(),
-        1 if bytes.starts_with(&[0xFF, 0xFE]) => units(false),
-        1 if bytes.starts_with(&[0xFE, 0xFF]) => units(true),
-        1 | 2 => units(true),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
-    }
-    .trim_start_matches('\u{FEFF}')
-    .to_owned()
-}
-
-/// A `TBPM` frame's tempo: the leading number of its text ("128", "128.5"), when finite and positive.
-fn id3_tempo(frame: &[u8]) -> Option<f32> {
-    let text = id3_text(frame)?;
-    let number: String = text
-        .trim_matches(|c: char| c == '\0' || c.is_whitespace())
-        .chars()
-        .take_while(|&c| c.is_ascii_digit() || c == '.')
-        .collect();
-    number
-        .parse::<f32>()
-        .ok()
-        .filter(|t| t.is_finite() && *t > 0.0)
-}
-
-/// An `iTunSMPB` frame's (delay, padding): a `COMM` (`comment`) or `TXXX` frame whose description is
-/// `iTunSMPB`, its value a row of hex fields — a leading mark, then the encoder delay and the padding, in
-/// frames. The description is terminated by the encoding's NUL (one byte, or two for UTF-16).
-fn id3_gapless(frame: &[u8], comment: bool) -> Option<(u32, u32)> {
-    let (&encoding, rest) = frame.split_first()?;
-    let rest = if comment { rest.get(3..)? } else { rest }; // a COMM's language
-    let split = match encoding {
-        1 | 2 => rest
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .position(|pair| *pair == [0, 0])
-            .map(|at| (2 * at, 2 * at + 2)),
-        _ => rest.iter().position(|&b| b == 0).map(|at| (at, at + 1)),
-    }?;
-    if id3_text_in(encoding, &rest[..split.0]) != "iTunSMPB" {
-        return None;
-    }
-    let text = id3_text_in(encoding, &rest[split.1..]);
-    let mut fields = text.split_whitespace();
-    fields.next()?; // the leading mark (0)
-    let delay = u64::from_str_radix(fields.next()?, 16).ok()?;
-    let padding = u64::from_str_radix(fields.next()?, 16).ok()?;
-    Some((u32::try_from(delay).ok()?, u32::try_from(padding).ok()?))
 }
 
 /// Skips leading ID3v2 tags: a 10-byte header with a syncsafe size, then a 10-byte footer when flagged. A tag that
@@ -696,64 +532,22 @@ fn decode_flac(bytes: &[u8], run: &mut Run<'_>) -> Result<SampleData, DecodeErro
 
 /// MPEG audio layer III, from the first run of `MP3_RUN` frames. Layers I and II are not built and are `Unsupported`.
 // Gapless, so the encoder delay and padding a LAME/Xing tag records are trimmed and an
-// MP3 sample starts on its beat; a file without the tag keeps them, unless an ID3 `iTunSMPB` records them
-// instead ([`trim_frames`]). The ID3 declarations land too: `TBPM` is the sample's tempo, and a file with no
-// declared tempo gets an estimated one ([`crate::analysis::tempo`]). MP3 has no timestamps: a frame whose
-// header is destroyed is lost without a gap, while one that fails to decode becomes silence of its length.
-fn decode_mp3(bytes: &[u8], run: &mut Run<'_>, id3: Id3Info) -> Result<SampleData, DecodeError> {
+// MP3 sample starts on its beat; a file without the tag keeps them. MP3 has no timestamps: a frame whose header is
+// destroyed is lost without a gap, while one that fails to decode becomes silence of its length.
+fn decode_mp3(bytes: &[u8], run: &mut Run<'_>) -> Result<SampleData, DecodeError> {
     use symphonia::default::{codecs::MpaDecoder, formats::MpaReader};
     let gapless = FormatOptions {
         enable_gapless: true,
         ..Default::default()
     };
     let start = mp3_start(bytes).ok_or(DecodeError::Unsupported)?;
-    let mut sample = decode_stream::<MpaReader, MpaDecoder>(
+    decode_stream::<MpaReader, MpaDecoder>(
         bytes[start..].to_vec(),
         &gapless,
         0,
         DecodeError::Unsupported,
         run,
-    )?;
-    sample.meta.tempo = id3.tempo;
-    // symphonia trims by the LAME tag alone; an `iTunSMPB` is the only other record of the delay and
-    // padding, and only a file whose first frame holds no LAME tag needs it trimmed here.
-    if let Some((delay, padding)) = id3.gapless.filter(|_| !lame_tagged(&bytes[start..])) {
-        trim_frames(&mut sample, delay, padding);
-    }
-    if sample.meta.tempo.is_none() {
-        sample.meta.estimated_tempo = crate::analysis::tempo::detect(&sample).map(|e| e.bpm);
-    }
-    Ok(sample)
-}
-
-/// Whether the first frame of the MP3 at `bytes` (which starts at its first frame) holds a LAME tag, whose
-/// delay and padding symphonia's gapless decode already trims. The tag lives in that frame, its name in
-/// plain sight.
-fn lame_tagged(bytes: &[u8]) -> bool {
-    let Some((len, _)) = bytes.get(..4).and_then(layer3_frame) else {
-        return false;
-    };
-    bytes[..len.min(bytes.len())]
-        .windows(4)
-        .any(|window| window == b"LAME")
-}
-
-/// Takes `delay` frames off the start of `sample` and `padding` off its end — an MP3's encoder delay and
-/// padding, as an `iTunSMPB` tag records them — so what is left starts on the beat and is the music's own
-/// length. A tag that claims the whole sample (or more) is a lie and trims nothing.
-fn trim_frames(sample: &mut SampleData, delay: u32, padding: u32) {
-    let (delay, padding) = (delay as usize, padding as usize);
-    let Some(keep) = sample
-        .frames()
-        .checked_sub(delay + padding)
-        .filter(|&keep| keep > 0)
-    else {
-        return;
-    };
-    sample.left = sample.left[delay..delay + keep].into();
-    if let Some(right) = &sample.right {
-        sample.right = Some(right[delay..delay + keep].into());
-    }
+    )
 }
 
 /// Layer III frames in a row that MP3 decoding needs before it trusts a sync word, unless a shorter run ends the file.
