@@ -207,7 +207,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The device output as the link's sink, with a watchdog thread ([`watchdog`]) that reopens a stream which
-/// failed or stopped calling back while no frames run. The frame path's reopen ([`AudioLink::start_keeping`])
+/// failed, stopped calling back or stopped being consumed while no frames run. The frame path's reopen ([`AudioLink::start_keeping`])
 /// only runs in a frame, and on Android no frame runs while the screen is off or the app is paused: a stream
 /// that dies then stayed dead — total silence — until the phone woke. The watchdog is that reopen, off the
 /// frame loop. The web has no threads (and starts audio only from a gesture): there is no watchdog there, and
@@ -240,6 +240,42 @@ impl DeviceSink {
             thread,
         }
     }
+
+    /// The Play-press safety net: the transport stands stopped and the device reports the stream as not
+    /// started — it dropped out of the started state without an error the watchdog's flags see — so the
+    /// stream is reopened from the link's [`Recovery`], as the watchdog reopens, before the Play below
+    /// resumes it: a plain resume would play into the dead stream. Anything else — the stream started,
+    /// the backend cannot say, no recovery yet — leaves the Play a plain resume. A stream that still
+    /// reports started but is not consumed is the [`WedgeWatch`]'s to catch, within seconds of the Play.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn revive_unstarted(&mut self) {
+        {
+            let output = lock(&self.shared.output);
+            if output.playing() || output.stream_started() != Some(false) {
+                return;
+            }
+        }
+        if self.shared.recovering.swap(true, Ordering::AcqRel) {
+            return; // The watchdog is reopening it.
+        }
+        let recovery = lock(&self.shared.recovery).clone();
+        if let Some(recovery) = recovery {
+            let mut output = lock(&self.shared.output);
+            // Again, under the lock: the watchdog may have reopened since the check above.
+            if !output.playing() && output.stream_started() == Some(false) {
+                match reopen_recovery(&mut output, &recovery) {
+                    Ok(()) => warn("the audio stream was not started; Play reopened it"),
+                    Err(err) => warn(&format!("Play could not reopen the audio stream: {err}")),
+                }
+            }
+        }
+        self.shared.recovering.store(false, Ordering::Release);
+    }
+
+    /// The web's streams cannot be asked their state (and start only from a gesture): a Play there is
+    /// always a plain resume.
+    #[cfg(target_arch = "wasm32")]
+    fn revive_unstarted(&mut self) {}
 }
 
 impl Drop for DeviceSink {
@@ -254,6 +290,11 @@ impl Drop for DeviceSink {
 
 impl AudioSink for DeviceSink {
     fn send(&mut self, cmd: Command) -> Result<(), Command> {
+        // A Play that would resume a stream the device no longer reports as started reopens it first
+        // ([`DeviceSink::revive_unstarted`]).
+        if matches!(cmd, AudioCommand::Play) {
+            self.revive_unstarted();
+        }
         <AudioOutput<SongAudioEngine> as AudioSink>::send(&mut lock(&self.shared.output), cmd)
     }
 
@@ -335,15 +376,188 @@ impl StallWatch {
     }
 }
 
+/// How long the device may leave a stream unconsumed, while the app renders sound into it, before the
+/// stream counts as wedged: well past any buffer, burst cadence or position-report lag, so a device merely
+/// slow to say where it is never trips it.
+#[cfg(not(target_arch = "wasm32"))]
+const WEDGE_AFTER: Duration = Duration::from_millis(3_000);
+
+/// How long the device may report a stream as not started, while the app believes it is playing, before
+/// the stream counts as wedged.
+#[cfg(not(target_arch = "wasm32"))]
+const STATE_AFTER: Duration = Duration::from_millis(2_000);
+
+/// The grace after a stream opens or is reopened, and after the transport (re)starts: consumption and the
+/// device's counters settle then (a hardware path spins up, a position counter starts moving), and no
+/// wedge is judged until it has passed.
+#[cfg(not(target_arch = "wasm32"))]
+const WEDGE_GRACE: Duration = Duration::from_millis(2_000);
+
+/// One look at the two ends of the stream, for [`WedgeWatch`]: the app's side — the transport, the frames
+/// rendered, the frames at the last loud render — and the device's: the frames it has read and whether it
+/// reports the stream started, which only Android can say (both `None` elsewhere).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct WedgeSample {
+    playing: bool,
+    frames: u64,
+    loud: u64,
+    device: Option<u64>,
+    started: Option<bool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WedgeSample {
+    fn of(output: &AudioOutput<SongAudioEngine>) -> Self {
+        Self {
+            playing: output.playing(),
+            frames: output.frames(),
+            loud: output.loud_frames(),
+            device: output.device_frames(),
+            started: output.stream_started(),
+        }
+    }
+}
+
+/// Tells a stream the device stopped consuming — wedged — from one merely quiet. A wedged stream looks
+/// alive from inside: no error is reported and its callbacks keep running, so the engine keeps rendering,
+/// the playhead and the meters keep moving, and the [`StallWatch`] sees a healthy stream — but nothing
+/// reaches the speaker, and only closing the app brought the sound back (the owner's Redmi Note 9, after
+/// repeated Play/Pause/restart cycling). The one count that separates the two sides is the device's own:
+/// the frames it has read. The rule is conservative — a false reopen is worse than a missed one: the
+/// transport must be playing, the app's frames must advance, sound must have been rendered since the
+/// freeze began, and the device's counter must stand still past [`WEDGE_AFTER`] — and it must have moved
+/// at least once on this device, so a device whose counter never moves (a backend that cannot really say)
+/// never trips it. Where the counter cannot be read at all, the device's word on the stream's state
+/// stands in: reported not started, while playing, past [`STATE_AFTER`]. Nothing is judged while the
+/// transport is stopped (an unconsumed stream is legitimate then), nor inside the grace after an open, a
+/// reopen or a Play.
+#[cfg(not(target_arch = "wasm32"))]
+struct WedgeWatch {
+    /// The device counter and the app counter at the last look: either going back is a fresh stream's.
+    device: Option<u64>,
+    frames: u64,
+    /// The device counter has advanced at least once: only then is its standing still a wedge, not a
+    /// counter this device never moves.
+    armed: bool,
+    /// When the device counter was first seen standing still (past the grace), and the app frames then.
+    frozen: Option<(Instant, u64)>,
+    /// When the device first reported the stream not started (past the grace), while playing.
+    unstarted: Option<Instant>,
+    /// No wedge is judged before this: a stream (re)opening, or the transport (re)starting.
+    grace_until: Instant,
+    /// The last look's transport: a stopped-to-playing edge restarts the grace.
+    playing: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WedgeWatch {
+    fn new(now: Instant) -> Self {
+        Self {
+            device: None,
+            frames: 0,
+            armed: false,
+            frozen: None,
+            unstarted: None,
+            grace_until: now + WEDGE_GRACE,
+            playing: false,
+        }
+    }
+
+    /// The stream was reopened (or one is under way): the fresh stream is judged from here, grace first.
+    /// What the watch learned about the device (its counter moves) is kept: a reopen is a new stream, not
+    /// a new device.
+    fn reset(&mut self, sample: WedgeSample, now: Instant) {
+        self.device = sample.device;
+        self.frames = sample.frames;
+        self.frozen = None;
+        self.unstarted = None;
+        self.grace_until = now + WEDGE_GRACE;
+        self.playing = sample.playing;
+    }
+
+    /// One look: true when the stream is wedged and should be reopened.
+    fn wedged(&mut self, sample: WedgeSample, now: Instant) -> bool {
+        // A counter going back is a fresh stream (a reopen the watch did not make): judge it from here.
+        if sample.frames < self.frames
+            || matches!((sample.device, self.device), (Some(read), Some(last)) if read < last)
+        {
+            self.reset(sample, now);
+            return false;
+        }
+        if !sample.playing {
+            // A stopped transport's stream legitimately goes unconsumed: nothing is judged, and the
+            // freeze clocks start over at the next Play.
+            self.playing = false;
+            self.device = sample.device;
+            self.frames = sample.frames;
+            self.frozen = None;
+            self.unstarted = None;
+            return false;
+        }
+        if !self.playing {
+            // The Play edge: consumption (re)starts here, and the grace covers its settling.
+            self.playing = true;
+            self.device = sample.device;
+            self.frames = sample.frames;
+            self.frozen = None;
+            self.unstarted = None;
+            self.grace_until = now + WEDGE_GRACE;
+            return false;
+        }
+        let settled = now >= self.grace_until;
+        match (sample.device, self.device) {
+            (Some(read), Some(last)) if read > last => {
+                self.armed = true;
+                self.frozen = None;
+            }
+            (Some(_), Some(_)) => {
+                // Standing still: the freeze is timed from the first settled look that saw it.
+                if settled && self.frozen.is_none() {
+                    self.frozen = Some((now, sample.frames));
+                }
+            }
+            // The device cannot say: a freeze cannot be judged (its state, below, still can).
+            _ => self.frozen = None,
+        }
+        self.device = sample.device;
+        self.frames = sample.frames;
+        match sample.started {
+            Some(false) => {
+                if settled && self.unstarted.is_none() {
+                    self.unstarted = Some(now);
+                }
+            }
+            _ => self.unstarted = None,
+        }
+        if let Some(since) = self.unstarted
+            && now.duration_since(since) > STATE_AFTER
+        {
+            return true;
+        }
+        if self.armed
+            && let Some((since, frames)) = self.frozen
+            && now.duration_since(since) > WEDGE_AFTER
+            && sample.frames > frames
+            && sample.loud > frames
+        {
+            return true;
+        }
+        false
+    }
+}
+
 /// The stream watchdog: while the output is open — its being open is the stream's being supposed to be alive;
 /// a deliberate close drops the sink, which stops this thread — it looks once a second ([`WATCHDOG_TICK`]) for a
-/// stream that failed (a stopping error was reported) or stopped calling back ([`StallWatch`]), and reopens it
-/// from the link's last [`Recovery`], as the frame path does. It stands down while the link reopens (the
-/// `recovering` flag, and a re-check under the output lock before its own reopen), sleeps between looks, and a
-/// failed reopen is retried on the next look, at the frame path's cadence.
+/// stream that failed (a stopping error was reported), stopped calling back ([`StallWatch`]) or is no longer
+/// consumed by the device ([`WedgeWatch`]), and reopens it from the link's last [`Recovery`], as the frame path
+/// does. It stands down while the link reopens (the `recovering` flag, and a re-check under the output lock
+/// before its own reopen), sleeps between looks, and a failed reopen is retried on the next look, at the frame
+/// path's cadence.
 #[cfg(not(target_arch = "wasm32"))]
 fn watchdog(shared: Arc<DeviceShared>) {
     let mut stall = StallWatch::new(lock(&shared.output).frames(), Instant::now());
+    let mut wedge = WedgeWatch::new(Instant::now());
     while !shared.stop.load(Ordering::Acquire) {
         // The tick in slices, so a dropped sink stops the thread within a slice, not a whole tick.
         for _ in 0..10 {
@@ -353,15 +567,22 @@ fn watchdog(shared: Arc<DeviceShared>) {
             std::thread::sleep(WATCHDOG_TICK / 10);
         }
         if shared.recovering.load(Ordering::Acquire) {
-            // The link is reopening: the counter its stream leaves behind is the baseline.
-            stall.reset(lock(&shared.output).frames(), Instant::now());
+            // The link is reopening: the counters its stream leaves behind are the baselines.
+            let now = Instant::now();
+            let output = lock(&shared.output);
+            stall.reset(output.frames(), now);
+            wedge.reset(WedgeSample::of(&output), now);
             continue;
         }
-        let dead = {
+        let now = Instant::now();
+        let (dead, wedged) = {
             let output = lock(&shared.output);
-            output.failed() || stall.stalled(output.frames(), Instant::now())
+            (
+                output.failed() || stall.stalled(output.frames(), now),
+                wedge.wedged(WedgeSample::of(&output), now),
+            )
         };
-        if !dead {
+        if !dead && !wedged {
             continue;
         }
         if shared.recovering.swap(true, Ordering::AcqRel) {
@@ -371,15 +592,25 @@ fn watchdog(shared: Arc<DeviceShared>) {
         if let Some(recovery) = recovery {
             let mut output = lock(&shared.output);
             // Again, under the lock: the link may have reopened since the check above.
-            if output.failed() || stall.stalled(output.frames(), Instant::now()) {
+            let now = Instant::now();
+            if output.failed()
+                || stall.stalled(output.frames(), now)
+                || wedge.wedged(WedgeSample::of(&output), now)
+            {
                 match reopen_recovery(&mut output, &recovery) {
-                    Ok(()) => warn("the audio stream failed; the watchdog reopened it"),
+                    Ok(()) => warn(if wedged {
+                        "the device stopped consuming the audio stream; the watchdog reopened it"
+                    } else {
+                        "the audio stream failed; the watchdog reopened it"
+                    }),
                     Err(err) => warn(&format!(
                         "the watchdog could not reopen the audio stream: {err}"
                     )),
                 }
             }
-            stall.reset(output.frames(), Instant::now());
+            let now = Instant::now();
+            stall.reset(output.frames(), now);
+            wedge.reset(WedgeSample::of(&output), now);
         }
         shared.recovering.store(false, Ordering::Release);
     }
@@ -1614,6 +1845,229 @@ mod tests {
         watch.reset(0, t0 + Duration::from_millis(3_100));
         assert!(!watch.stalled(0, t0 + Duration::from_millis(6_000)));
         assert!(watch.stalled(0, t0 + Duration::from_millis(6_300)));
+    }
+
+    /// One wedge look: a transport playing or stopped, `frames` rendered with the last loud render at
+    /// `loud`, the device having read `device`, and the device reporting the stream started or not.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn look(
+        playing: bool,
+        frames: u64,
+        loud: u64,
+        device: Option<u64>,
+        started: Option<bool>,
+    ) -> WedgeSample {
+        WedgeSample {
+            playing,
+            frames,
+            loud,
+            device,
+            started,
+        }
+    }
+
+    /// A stream the device keeps reading — a beat behind the app, as a real one is — is never wedged.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_consumed_stream_is_never_wedged() {
+        let t0 = Instant::now();
+        let mut watch = WedgeWatch::new(t0);
+        for i in 0..20u64 {
+            let frames = i * 48_000;
+            assert!(!watch.wedged(
+                look(
+                    true,
+                    frames,
+                    frames,
+                    Some(frames.saturating_sub(4_800)),
+                    Some(true)
+                ),
+                t0 + Duration::from_secs(i),
+            ));
+        }
+    }
+
+    /// The owner's wedge: the device stops reading while the app keeps rendering sound — playhead and
+    /// meters alive, nothing heard. It counts as wedged once the freeze has run past the threshold,
+    /// timed from the first settled look (the Play edge's grace ends at 2 s).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_stream_the_device_stops_reading_is_wedged_once_it_stays_unread() {
+        let t0 = Instant::now();
+        let mut watch = WedgeWatch::new(t0);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Play starts; the device reads along for a second (the watch arms).
+        assert!(!watch.wedged(look(true, 0, 0, Some(0), Some(true)), at(0)));
+        assert!(!watch.wedged(
+            look(true, 48_000, 48_000, Some(48_000), Some(true)),
+            at(1_000)
+        ));
+        // The device stops reading; the app keeps rendering sound.
+        assert!(!watch.wedged(
+            look(true, 96_000, 96_000, Some(48_000), Some(true)),
+            at(2_000)
+        ));
+        assert!(!watch.wedged(
+            look(true, 144_000, 144_000, Some(48_000), Some(true)),
+            at(3_000)
+        ));
+        assert!(!watch.wedged(
+            look(true, 240_000, 240_000, Some(48_000), Some(true)),
+            at(4_900)
+        ));
+        assert!(watch.wedged(
+            look(true, 288_000, 288_000, Some(48_000), Some(true)),
+            at(5_100)
+        ));
+    }
+
+    /// A device that reads again clears the freeze: a later freeze is timed from its own start.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_device_that_reads_again_clears_the_freeze() {
+        let t0 = Instant::now();
+        let mut watch = WedgeWatch::new(t0);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert!(!watch.wedged(look(true, 0, 0, Some(0), Some(true)), at(0)));
+        assert!(!watch.wedged(
+            look(true, 48_000, 48_000, Some(48_000), Some(true)),
+            at(1_000)
+        ));
+        // Unread for a look, then read again: no wedge, and the freeze clock is gone.
+        assert!(!watch.wedged(
+            look(true, 96_000, 96_000, Some(48_000), Some(true)),
+            at(2_000)
+        ));
+        assert!(!watch.wedged(
+            look(true, 144_000, 144_000, Some(96_000), Some(true)),
+            at(3_000)
+        ));
+        // Unread again from 4 s: wedged only once that freeze passes the threshold.
+        assert!(!watch.wedged(
+            look(true, 192_000, 192_000, Some(96_000), Some(true)),
+            at(4_000)
+        ));
+        assert!(!watch.wedged(
+            look(true, 336_000, 336_000, Some(96_000), Some(true)),
+            at(6_900)
+        ));
+        assert!(watch.wedged(
+            look(true, 384_000, 384_000, Some(96_000), Some(true)),
+            at(7_100)
+        ));
+    }
+
+    /// A stopped transport's stream legitimately goes unconsumed — for a minute here — and nothing is
+    /// judged; the Play that follows starts the judging over with its grace.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_paused_stream_is_never_wedged() {
+        let t0 = Instant::now();
+        let mut watch = WedgeWatch::new(t0);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert!(!watch.wedged(look(true, 0, 0, Some(0), Some(true)), at(0)));
+        assert!(!watch.wedged(
+            look(true, 48_000, 48_000, Some(48_000), Some(true)),
+            at(1_000)
+        ));
+        // Paused: the app's frames run on (silence is rendered), the device reads nothing more.
+        for s in 0..60u64 {
+            assert!(!watch.wedged(
+                look(false, 96_000 + s * 48_000, 48_000, Some(48_000), Some(true)),
+                at(2_000 + s * 1_000),
+            ));
+        }
+        assert!(!watch.wedged(
+            look(true, 3_024_000, 48_000, Some(48_000), Some(true)),
+            at(62_000)
+        ));
+    }
+
+    /// Inside the grace after a reopen the freeze is not even timed: a stream reopened at 2 s whose
+    /// device never reads is still not wedged at 6.9 s, and is once its own freeze — timed from the
+    /// first settled look — passes the threshold.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_wedge_is_judged_only_after_the_grace_of_a_reopen() {
+        let t0 = Instant::now();
+        let mut watch = WedgeWatch::new(t0);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert!(!watch.wedged(look(true, 0, 0, Some(0), Some(true)), at(0)));
+        assert!(!watch.wedged(
+            look(true, 48_000, 48_000, Some(48_000), Some(true)),
+            at(1_000)
+        ));
+        // Reopened at 2 s: fresh counters (the device's reads carry over: a new stream, the same
+        // device), and the grace runs to 4 s.
+        watch.reset(look(true, 0, 0, Some(500_000), Some(true)), at(2_000));
+        assert!(!watch.wedged(
+            look(true, 48_000, 48_000, Some(500_000), Some(true)),
+            at(3_000)
+        ));
+        // The first settled look, at 4.5 s, starts the freeze clock.
+        assert!(!watch.wedged(
+            look(true, 96_000, 96_000, Some(500_000), Some(true)),
+            at(4_500)
+        ));
+        assert!(!watch.wedged(
+            look(true, 240_000, 240_000, Some(500_000), Some(true)),
+            at(7_400)
+        ));
+        assert!(watch.wedged(
+            look(true, 288_000, 288_000, Some(500_000), Some(true)),
+            at(7_600)
+        ));
+    }
+
+    /// A freeze while the app renders silence (a quiet passage) is no wedge: nothing is trying to make
+    /// sound, so the loud count never passes the freeze's start.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_stream_rendering_silence_is_never_wedged() {
+        let t0 = Instant::now();
+        let mut watch = WedgeWatch::new(t0);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert!(!watch.wedged(look(true, 0, 0, Some(0), Some(true)), at(0)));
+        assert!(!watch.wedged(
+            look(true, 48_000, 48_000, Some(48_000), Some(true)),
+            at(1_000)
+        ));
+        for s in 2..12u64 {
+            assert!(!watch.wedged(
+                look(true, s * 48_000, 48_000, Some(48_000), Some(true)),
+                at(s * 1_000),
+            ));
+        }
+    }
+
+    /// Where the device's counter cannot be read, its word on the state stands in: reported not
+    /// started, while playing, past the state threshold (timed from the first settled look).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_stream_reported_unstarted_is_wedged_once_it_stays_unstarted() {
+        let t0 = Instant::now();
+        let mut watch = WedgeWatch::new(t0);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        assert!(!watch.wedged(look(true, 0, 0, None, Some(false)), at(0)));
+        assert!(!watch.wedged(look(true, 48_000, 48_000, None, Some(false)), at(1_000)));
+        assert!(!watch.wedged(look(true, 96_000, 96_000, None, Some(false)), at(2_500)));
+        assert!(!watch.wedged(look(true, 192_000, 192_000, None, Some(false)), at(4_400)));
+        assert!(watch.wedged(look(true, 240_000, 240_000, None, Some(false)), at(4_600)));
+    }
+
+    /// A device whose counter never moves at all — a backend that cannot really say — never arms the
+    /// watch: a healthy stream on such a device must not be reopened every few seconds.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_device_counter_that_never_moves_never_wedges() {
+        let t0 = Instant::now();
+        let mut watch = WedgeWatch::new(t0);
+        for s in 0..12u64 {
+            assert!(!watch.wedged(
+                look(true, s * 48_000, s * 48_000, Some(0), Some(true)),
+                t0 + Duration::from_secs(s),
+            ));
+        }
     }
 
     /// The link keeps MIDI CCs 0 to 127 (params 7 to 133), not Pitch Bend (4) or channel pressure (5), which a re-sync
