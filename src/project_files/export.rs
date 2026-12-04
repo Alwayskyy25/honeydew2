@@ -882,12 +882,21 @@ pub struct Exporting {
     export: Export,
     title: String,
     progress: Progress,
+    /// The strip's peaks: the job's own while it is here (refreshed from it then); away on its worker,
+    /// the last it sent with its progress.
+    peaks: Vec<f32>,
 }
 
-/// What a worker sends: its progress after each slice, then the job back with what its last step ended with.
+/// What a worker sends: its progress and the strip's peaks after each slice, then the job back with what its
+/// last step ended with.
 enum Sent {
-    Progress(Progress),
+    Progress(Progress, Vec<f32>),
     Back(Box<Job>, Option<Done>),
+}
+
+/// A job's strip peaks, owned: the snapshot the screen shows while the job is away on its worker.
+fn peaks_of(job: &Job) -> Vec<f32> {
+    job.peaks().map(|peaks| peaks.to_vec()).unwrap_or_default()
 }
 
 /// A job away on its worker thread. Dropping it stops the worker and takes the job back first, so that its engines go
@@ -911,7 +920,7 @@ impl Worker {
                     break done;
                 }
                 // The receiver waits for the job ([`Worker::drop`]), so every send arrives.
-                let _ = tx.send(Sent::Progress(job.progress()));
+                let _ = tx.send(Sent::Progress(job.progress(), peaks_of(&job)));
                 ctx.request_repaint_after(PROGRESS_EVERY);
             };
             let _ = tx.send(Sent::Back(Box::new(job), done));
@@ -939,6 +948,7 @@ impl Exporting {
             export: job.export().clone(),
             title: job.title(),
             progress: job.progress(),
+            peaks: peaks_of(&job),
             job: Some(job),
             worker: None,
         }
@@ -958,9 +968,12 @@ impl Exporting {
     }
 
     /// The peaks of the file under way, for the progress screen's waveform strip: the job's, while it is
-    /// here (away on its worker there are none to show).
+    /// here; away on its worker, the last it sent with its progress.
     pub fn peaks(&self) -> Option<&[f32]> {
-        self.job.as_ref().and_then(|job| job.peaks())
+        match &self.job {
+            Some(job) => job.peaks(),
+            None => Some(&self.peaks),
+        }
     }
 
     /// The job is on its worker, which asks `ctx` for the frames that show its progress.
@@ -974,9 +987,12 @@ impl Exporting {
         if let Some(worker) = &self.worker {
             loop {
                 match worker.sent.try_recv() {
-                    Ok(Sent::Progress(progress)) => self.progress = progress,
+                    Ok(Sent::Progress(progress, peaks)) => {
+                        (self.progress, self.peaks) = (progress, peaks)
+                    }
                     Ok(Sent::Back(job, done)) => {
-                        (self.title, self.progress) = (job.title(), job.progress());
+                        (self.title, self.progress, self.peaks) =
+                            (job.title(), job.progress(), peaks_of(&job));
                         (self.job, self.worker) = (Some(*job), None);
                         return done;
                     }
@@ -999,7 +1015,7 @@ impl Exporting {
             true => job.step(&mut || true),
             false => job.step(&mut slice()),
         };
-        (self.title, self.progress) = (job.title(), job.progress());
+        (self.title, self.progress, self.peaks) = (job.title(), job.progress(), peaks_of(job));
         done
     }
 }

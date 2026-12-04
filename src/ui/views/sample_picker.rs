@@ -290,7 +290,7 @@ pub(super) fn decode_pick(
             samples.stream_slot(&slot);
         }
         (Some(PickFor::Clip(mut slot, bpm)), Some(wave)) => {
-            sync(&mut slot, wave.data.meta.sync_tempo(), bpm);
+            sync(&mut slot, wave.data.meta.tempo, bpm);
             samples.render_slot(&slot, &read);
         }
         (Some(PickFor::Slicer(sens)), Some(wave)) => drop(slices(&wave.data, sens)),
@@ -607,7 +607,7 @@ pub fn show_clip(
         Shown::Closed => return Some(Nav::Close),
         Shown::Picked(path, decoded) => (path, *decoded),
     };
-    let tempo = decoded.wave.as_ref().and_then(|w| w.data.meta.sync_tempo());
+    let tempo = decoded.wave.as_ref().and_then(|w| w.data.meta.tempo);
     let bpm = app.song.tempo_bpm;
     if let Some(clip) = sample_row::clip_mut(app.song, key) {
         let mut slot = clip.file.sample.as_deref().cloned().unwrap_or_default();
@@ -652,7 +652,7 @@ pub fn show_replace(
         Shown::Open => return None,
         Shown::Closed => Some(Nav::Close),
         Shown::Picked(path, decoded) => {
-            let tempo = decoded.wave.as_ref().and_then(|w| w.data.meta.sync_tempo());
+            let tempo = decoded.wave.as_ref().and_then(|w| w.data.meta.tempo);
             state.picked = decoded.error.is_none().then_some((path, tempo));
             app.audio.samples.forget_missing();
             app.audio.samples.absorb(decoded.samples);
@@ -768,7 +768,7 @@ pub fn show_track(
         Shown::Closed => return Some(Nav::Close),
         Shown::Picked(path, decoded) => (path, *decoded),
     };
-    let tempo = decoded.wave.as_ref().and_then(|w| w.data.meta.sync_tempo());
+    let tempo = decoded.wave.as_ref().and_then(|w| w.data.meta.tempo);
     let (bpm, bar) = (app.song.tempo_bpm, app.song.time_sig.bar_beats());
     let l = &mut app.song.channels[channel].lanes[lane];
     let made = state
@@ -954,7 +954,7 @@ pub(crate) fn drop_clip(
     samples: &mut SampleCache,
     (bpm, bar): (f64, u32),
 ) -> Option<u32> {
-    let tempo = decoded.wave.as_ref()?.data.meta.sync_tempo();
+    let tempo = decoded.wave.as_ref()?.data.meta.tempo;
     let mut slot = SamplerSlot::default();
     load_clip_sample(&mut slot, path, files, tempo, bpm).then_some(())?;
     samples.forget_missing();
@@ -1063,7 +1063,7 @@ pub(crate) fn load_sample(
 }
 
 /// Gives an audio clip's `slot` the sample file at `path` ([`give_file`], its shorthand in `files`). A file with a
-/// tempo (`tempo`, the decode's `meta.sync_tempo()`: declared, else estimated) turns SYNC on with ratio fileBPM/songBPM (`bpm`). Without one (or without
+/// tempo (`tempo`, the decode's `meta.tempo`) turns SYNC on with ratio fileBPM/songBPM (`bpm`). Without one (or without
 /// a song tempo) the ratio is 1.0, so the old sample's stretch does not carry over, and SYNC stays as it was. Returns
 /// whether the slot took the file.
 pub(crate) fn load_clip_sample(
@@ -1496,36 +1496,6 @@ mod tests {
             120.0
         ));
         assert_eq!(outside, before);
-    }
-
-    #[test]
-    fn an_estimated_tempo_syncs_a_clip_like_a_declared_one() {
-        // An MP3 that declares no tempo syncs by its estimate: the pick paths hand `load_clip_sample` the
-        // decode's `sync_tempo()`, which falls back to it.
-        let meta = honeydew_audio::sample::SampleMeta {
-            estimated_tempo: Some(96.0),
-            ..Default::default()
-        };
-        assert_eq!(meta.sync_tempo(), Some(96.0));
-        let user = Path::new("/home/me/studio");
-        let files = ProjectFiles::on_disk(user);
-        let path = user.join("My Samples/Loops/Downloaded.mp3");
-        let mut slot = SamplerSlot::default();
-        assert!(load_clip_sample(
-            &mut slot,
-            &path,
-            &files,
-            meta.sync_tempo(),
-            120.0
-        ));
-        assert_eq!((slot.file.stretch_mode, slot.file.stretch_ratio), (1, 0.8));
-        // A declared tempo beats the estimate.
-        let meta = honeydew_audio::sample::SampleMeta {
-            tempo: Some(60.0),
-            estimated_tempo: Some(96.0),
-            ..Default::default()
-        };
-        assert_eq!(meta.sync_tempo(), Some(60.0));
     }
 
     #[test]

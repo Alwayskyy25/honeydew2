@@ -1103,6 +1103,51 @@ fn the_worker_writes_the_bytes_of_the_slices() {
     assert_eq!(stems, run(stems_job(&song, split(false))).1);
 }
 
+#[test]
+fn an_exporting_away_on_its_worker_still_reports_the_strip() {
+    // The strip rides with the progress: away on its worker the job is out of reach, so the peaks it
+    // sends with its progress are what `peaks` reports — pass 1's columns, the note among them. The
+    // 40-beat clip (157 blocks at 8 kHz) outlasts a slice (64 blocks), so the worker reports more
+    // than once before pass 1 ends.
+    let mut song = Song {
+        tempo_bpm: 120.0,
+        ..Song::default()
+    };
+    song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+    let note = Event::Note {
+        pos: 0,
+        len_beats: 1.0,
+        key: 69,
+        velocity: 204,
+        pan: 127,
+        slide: false,
+    };
+    song.channels[1].lanes[0]
+        .add_clip(0, 40.0)
+        .events
+        .push(note);
+    let (ctx, mut exporting) = (
+        Context::default(),
+        Exporting::new(job(&song, Wav, cut(false))),
+    );
+    let (mut strip, mut noted) = (false, false);
+    loop {
+        let done = exporting.poll(&ctx);
+        if exporting.away() {
+            let peaks = exporting.peaks().expect("the strip, from the worker");
+            strip |= peaks.len() == 200;
+            noted |= peaks.iter().any(|&p| p > 0.01);
+        }
+        match done {
+            None => {}
+            Some(Done::File(_)) => break,
+            Some(done) => panic!("{done:?}"),
+        }
+    }
+    assert!(strip, "pass 1's columns reached the screen from the worker");
+    assert!(noted, "the note reached the screen from the worker");
+}
+
 /// Today's export of `song` with `page` (and `solo`): the single pass held whole, pushed 1024 frames at a time into
 /// `format`'s encoder.
 fn single_pass_file(
