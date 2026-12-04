@@ -806,6 +806,30 @@ impl Hash for Device {
     }
 }
 
+impl Stream {
+    /// Honeydew (vendored addition): the frames the device has actually read from this stream
+    /// (`AAudioStream_getFramesRead`): what the hardware consumed, as opposed to what the client
+    /// wrote. Output streams only; `None` for input streams, a poisoned lock, or a count the
+    /// device reports as negative (not yet available). The app's watchdog compares it against the
+    /// frames rendered to tell a stream the device stopped consuming — silent, though its
+    /// callbacks keep running — from a live one.
+    pub fn frames_read(&self) -> Option<u64> {
+        if self.direction != DeviceDirection::Output {
+            return None;
+        }
+        let stream = self.inner.lock().ok()?;
+        u64::try_from(stream.frames_read()).ok()
+    }
+
+    /// Honeydew (vendored addition): whether AAudio reports this stream as `Started`
+    /// (`AAudioStream_getState`); `None` on a poisoned lock. A stream the device dropped out of
+    /// the started state reads `Some(false)` while its client side still looks alive.
+    pub fn is_started(&self) -> Option<bool> {
+        let stream = self.inner.lock().ok()?;
+        Some(stream.state() == ndk::audio::AudioStreamState::Started)
+    }
+}
+
 impl StreamTrait for Stream {
     fn play(&self) -> Result<(), Error> {
         let stream = self.inner.lock().map_err(|_| {
