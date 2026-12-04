@@ -277,7 +277,10 @@ pub fn show(state: &mut State, ui: &mut egui::Ui, app: &mut AppCtx, channel: usi
     step_view.levels = levels.clone();
     // The strips below draw each row's meter under its Level slider: the views leave theirs out.
     (step_view.strip_meters, grid.strip_meters) = (true, true);
-    step_view.follow = app.settings.continuous_scroll;
+    (step_view.follow, grid.follow) = (
+        app.settings.continuous_scroll,
+        app.settings.continuous_scroll,
+    );
     let row = |state: &State| {
         if steps {
             state.step.selected

@@ -61,6 +61,7 @@ pub fn show(state: &mut State, ui: &mut egui::Ui, app: &mut AppCtx, channel: usi
         armed: app.armed,
         previewing: app.previewing,
         covered: app.covered,
+        continuous: app.settings.continuous_scroll,
     };
     let mut ui = ui.new_child(
         UiBuilder::new()
