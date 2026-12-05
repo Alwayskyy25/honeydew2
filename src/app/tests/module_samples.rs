@@ -457,6 +457,48 @@ fn close_picker(rig: &mut Rig) {
     super::rack_wiring::close_picker(rig);
 }
 
+// A Harmor's card: put on a channel by the Modules browser's replace pick, its panel body must
+// show — `LOAD SAMPLE` — and the button must open the module sample picker, as the Slicer's does.
+// (The owner's device, 2026-12-05: the card showed its header alone and tapping it opened nothing.)
+
+#[test]
+fn a_harmors_card_shows_its_panel_and_its_load_sample_opens_the_picker() {
+    let mut rig = Rig::with_synth();
+    rig.app
+        .add_bare_channel(ChannelKind::Synth(SynthKind::Slicer), 0);
+    // Replace the channel's Slicer with a Harmor, as a browser pick on the instrument does.
+    let slicer = rig.app.song.channels[CHANNEL].rack.modules[0].instance_id;
+    let harmor = crate::ui::modules_browser::add_module(
+        &mut rig.app.song.channels[CHANNEL].rack,
+        honeydew_audio::harmor::HARMOR,
+        crate::ui::modules_browser::InsertAt::Replace(slicer),
+    );
+    rig.app.song_edited(SongEdit::Final, 0);
+    rig.open_rack(CHANNEL);
+    rig.slide_rack();
+    rig.frame(vec![]);
+    // The panel body is drawn under the header: its `LOAD SAMPLE` button.
+    assert!(
+        texts(&rig).iter().any(|t| t == "LOAD SAMPLE"),
+        "the Harmor panel body is drawn"
+    );
+    rig.click_id(
+        Id::new(("rack", CHANNEL))
+            .with(("module panel", harmor))
+            .with(LOAD),
+    );
+    assert_eq!(
+        rig.overlays(),
+        [
+            Overlay::Rack(CHANNEL),
+            Overlay::ModuleSamplePicker {
+                channel: CHANNEL,
+                module: harmor,
+            }
+        ]
+    );
+}
+
 #[test]
 fn load_sample_opens_the_picker_whose_loop_pick_sets_the_path_with_no_undo_step() {
     let mut rig = with_slicer();
