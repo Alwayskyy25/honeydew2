@@ -321,6 +321,10 @@ pub struct PianoRoll {
     row_u: f32,
     /// Points from tick 0 and from the top of key 127's row to the grid's top-left; set on the first frame.
     scroll: Option<Vec2>,
+    /// The grid height the first frame's scroll centred at, while the user has not scrolled the rows:
+    /// the split's opening lays the roll out at its shown slice first, and the centring follows the
+    /// height as it settles instead of latching the slice's.
+    centred_h: Option<f32>,
     /// The scroll and zoom controller.
     scroller: Scroller,
     /// One flag per clip event.
@@ -492,6 +496,7 @@ impl PianoRoll {
             beat_u: BEAT_U,
             row_u: ROW_U,
             scroll: None,
+            centred_h: None,
             scroller: Scroller::default(),
             selected: Vec::new(),
             quiet: false,
@@ -701,6 +706,17 @@ impl PianoRoll {
         self.audition(song, panel, &mut actions);
         if self.scroll.is_none() {
             self.scroll = Some(self.initial_scroll(song, grid, u));
+            self.centred_h = Some(grid.height());
+        } else if let Some(h) = self.centred_h {
+            // The editor may still be settling into its height (the split opening lays it out at
+            // its shown slice first): keep the same key centred until the user scrolls the rows.
+            let now = grid.height();
+            if (now - h).abs() > 0.01 {
+                let mut scroll = self.scroll.unwrap_or_default();
+                scroll.y += (h - now) / 2.0;
+                self.scroll = Some(scroll);
+                self.centred_h = Some(now);
+            }
         }
 
         self.row.covered = opts.covered;
@@ -1173,6 +1189,10 @@ impl PianoRoll {
         let report = self
             .scroller
             .update(ui, id.with("scroll"), u, &zones, &mut axes, options);
+        if report.scrolled[Y] || report.zoomed[Y] {
+            // The user took the rows over: the first frame's centring no longer follows the height.
+            self.centred_h = None;
+        }
         if let Some(tick) = follow {
             scroller::follow(&mut axes[X], tick / BEAT);
         } else if let Some(beat) = take
