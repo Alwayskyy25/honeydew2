@@ -69,7 +69,6 @@ pub(crate) use fx::couple_param;
 pub(crate) use fx::couple_scale;
 pub use fx::post_feed;
 pub(crate) mod inst;
-pub use inst::harmor::post_image;
 pub use inst::slicer::post_loop;
 #[cfg(test)]
 mod tests;
@@ -475,7 +474,6 @@ pub fn panel_for(type_id: u16) -> Option<&'static Panel> {
             (honeydew_audio::de_esser::DE_ESSER, fx::de_esser::panel()),
             (honeydew_audio::denoise::DENOISE, fx::denoise::panel()),
             (honeydew_audio::half_time::HALF_TIME, fx::half_time::panel()),
-            (honeydew_audio::harmor::HARMOR, inst::harmor::panel()),
         ];
         fx.chain(inst).chain(lemon).collect()
     });
