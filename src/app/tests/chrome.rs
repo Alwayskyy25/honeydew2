@@ -244,12 +244,17 @@ fn a_clip_editor_opens_under_the_playlist_and_the_ribbon_moves_it() {
     rig.app.song_edited(SongEdit::Final, 0);
     rig.edit(1);
     rig.frame(vec![]);
-    // The first frame: the playlist has half the area (to the pixel), the roll its settled size, moved down to the gap.
+    // The first frame: the playlist has half the area (to the pixel), the roll laid out at its shown slice,
+    // filling the lower half down to the panel's bottom (the editor-CPU fix: the settled size only once the
+    // split settles, as the next assertions see).
     assert_eq!(
         roll_grid(&rig).top(),
         (PANEL_TOP / 2.0).round() + 4.0 + ROLL_TOP
     );
-    assert_eq!(roll_grid(&rig).height(), PANEL_TOP - ROLL_TOP);
+    assert_eq!(
+        roll_grid(&rig).height(),
+        PANEL_TOP - ((PANEL_TOP / 2.0).round() + 4.0 + ROLL_TOP)
+    );
     rig.slide_split();
     assert_eq!(
         roll_grid(&rig).y_range(),
