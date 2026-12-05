@@ -4,7 +4,7 @@ use eframe::egui;
 
 use super::{AppCtx, Nav, Overlay, preset_picker};
 use crate::plugins;
-use crate::song::ModuleInstance;
+use crate::song::{Channel, ModuleInstance};
 use crate::ui::modules_browser::{BrowserAction, InsertAt, ModulesBrowser, add_module, add_plugin};
 use crate::ui::rack::{Held, Outcome, PresetTarget, hold_removal, paste, takes};
 
@@ -118,6 +118,7 @@ pub fn show(
         _ => false,
     };
     if edited {
+        number_new_harmors(app, channel, before.as_ref());
         let ch = &mut app.song.channels[channel];
         match before.and_then(|before| hold_removal(ch, before)) {
             Some(after) => {
@@ -138,4 +139,28 @@ pub fn show(
         }
     }
     Some(Nav::Close)
+}
+
+/// Harmors that just arrived in `channel` — a pick, a paste: the modules whose instance ids
+/// `before` did not hold — take the song's next numbers, in rack order. A Harmor's number is its
+/// identity ("Harmor 1", "Harmor 2", … in creation order across the song): it is given once,
+/// here at its creation, stored in the module's own `CSTM`, and never derived at draw time. A
+/// pasted Harmor is an exact copy of its source but for this: it takes the next number.
+fn number_new_harmors(app: &mut AppCtx, channel: usize, before: Option<&Channel>) {
+    let Some(ch) = app.song.channels.get(channel) else {
+        return;
+    };
+    let old: Vec<i32> = before.map_or_else(Vec::new, |before| {
+        before.rack.modules.iter().map(|m| m.instance_id).collect()
+    });
+    let fresh: Vec<i32> = (ch.rack.modules.iter())
+        .filter(|m| m.type_id == honeydew_audio::harmor::HARMOR && !old.contains(&m.instance_id))
+        .map(|m| m.instance_id)
+        .collect();
+    for id in fresh {
+        let n = crate::audio_engine::samples::next_harmor_number(app.song);
+        if let Some(module) = app.song.channels[channel].rack.get_mut(id) {
+            crate::audio_engine::samples::set_harmor_number(module, n);
+        }
+    }
 }

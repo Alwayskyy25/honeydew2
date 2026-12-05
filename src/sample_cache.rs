@@ -24,6 +24,7 @@ use honeydew_audio::drums::{
     PadSample, STREAM_FRAMES, Stream, Stretching, stretch, stretch_frames,
 };
 use honeydew_audio::dwp::{self, Zone};
+use honeydew_audio::harmor::HarmorImage;
 use honeydew_audio::sample::{DecodeError, MAX_FRAMES, SampleData, decode, decode_with_limit};
 use honeydew_audio::sample_edit::summarize;
 use honeydew_audio::sfz;
@@ -319,12 +320,17 @@ pub struct SampleCache {
     /// 3x Osc Custom tables by their file ([`Refs::add_shape`]).
     /// `None`: the table did not fit the byte budget ([`MAX_DECODED_BYTES`]).
     shapes: HashMap<SampleKey, Option<Arc<Wave>>>,
+    /// Harmor images by their file ([`Refs::add_harmor`]).
+    /// `None`: the image did not fit the byte budget ([`MAX_DECODED_BYTES`]).
+    harmor: HashMap<SampleKey, Option<Arc<HarmorImage>>>,
     /// Decoded samples of `samples` with their summaries, made when a view first draws one ([`SampleCache::waveform`]).
     waveforms: HashMap<SampleKey, Waveform>,
     /// The stretches rendered so far.
     renders: usize,
     /// The Custom tables built so far.
     builds: usize,
+    /// The Harmor images analysed so far.
+    analyses: usize,
 }
 
 impl SampleCache {
@@ -347,11 +353,13 @@ impl SampleCache {
         let streams = self.streams.values().map(|s| s.byte_len());
         let fonts = self.soundfonts.values().flatten().map(|f| f.byte_len());
         let tables = self.shapes.values().flatten().map(|w| w.byte_len());
+        let images = self.harmor.values().flatten().map(|i| i.byte_len());
         let heads = self.streamed.values().map(|s| s.byte_len());
         let held: usize = pcm
             .chain(streams)
             .chain(fonts)
             .chain(tables)
+            .chain(images)
             .chain(heads)
             .sum();
         if let Some(max) = self.max_bytes {
@@ -454,13 +462,17 @@ impl SampleCache {
                     + met.programs.len()
                     + met.soundfonts.len()
                     + met.stretched.len()
-                    + met.shapes.len(),
+                    + met.shapes.len()
+                    + met.harmor.len(),
             );
         }
         // A shape with no table yet keeps what the cache has of its file (a missing mark, or a sample too empty for a
-        // table), or every load would read it again. With a table the sample is no one's but the pads'.
-        let tableless =
-            |key: &SampleKey| met.shapes.contains(key) && !self.shapes.contains_key(key);
+        // table), or every load would read it again. With a table the sample is no one's but the pads'. A Harmor
+        // file with no image yet keeps its mark the same way.
+        let tableless = |key: &SampleKey| {
+            (met.shapes.contains(key) && !self.shapes.contains_key(key))
+                || (met.harmor.contains(key) && !self.harmor.contains_key(key))
+        };
         self.samples
             .retain(|key, _| met.samples.contains(key) || tableless(key));
         self.streamed.retain(|key, _| met.samples.contains(key));
@@ -473,6 +485,7 @@ impl SampleCache {
         self.stretched.retain(|key, _| met.stretched.contains(key));
         self.streams.retain(|key, _| met.stretched.contains(key));
         self.shapes.retain(|key, _| met.shapes.contains(key));
+        self.harmor.retain(|key, _| met.harmor.contains(key));
         // The decode walk knows the keys of the whole plan: an Osc that is met before a pad on the same file leaves the
         // file to the pad.
         let mut refs = self.refs(read);
@@ -507,6 +520,12 @@ impl SampleCache {
         }
     }
 
+    /// Analyses the sample file `key` names into its Harmor image ([`Refs::add_harmor`]): a picked
+    /// Harmor sample, on a worker's cache too.
+    pub fn load_harmor(&mut self, key: SampleKey, read: &Reader<'_>) {
+        self.refs(read).add_harmor(key);
+    }
+
     /// `sample`, decoded already (a pick's, whose parts streamed to its preview), as `key`'s, under the budget as a
     /// decode's: `None`, or one over it, is missing. A load then decodes it no more.
     pub fn put(&mut self, key: SampleKey, sample: Option<Arc<SampleData>>) {
@@ -526,7 +545,8 @@ impl SampleCache {
     /// fit what is left of the budget is missing.
     pub fn absorb(&mut self, worker: Self) {
         let streamed = worker.streamed.keys();
-        for key in (worker.samples.keys().chain(worker.shapes.keys())).chain(streamed) {
+        let derived = worker.shapes.keys().chain(worker.harmor.keys());
+        for key in (worker.samples.keys().chain(derived)).chain(streamed) {
             self.forget(key);
         }
         for (key, sample) in worker.samples {
@@ -560,6 +580,10 @@ impl SampleCache {
         for (key, table) in worker.shapes {
             let table = table.filter(|w| w.byte_len() <= self.room());
             self.shapes.insert(key, table);
+        }
+        for (key, image) in worker.harmor {
+            let image = image.filter(|i| i.byte_len() <= self.room());
+            self.harmor.insert(key, image);
         }
         self.programs.extend(worker.programs);
     }
@@ -700,6 +724,12 @@ impl SampleCache {
         self.shapes.get(key).cloned().flatten()
     }
 
+    /// The Harmor image analysed from the file `key` names ([`Refs::add_harmor`]), `None` when it
+    /// is missing, unanalysable, over the byte budget or was never loaded.
+    pub fn harmor(&self, key: &SampleKey) -> Option<Arc<HarmorImage>> {
+        self.harmor.get(key).cloned().flatten()
+    }
+
     /// The samples, DW programs, SoundFonts and Custom shapes that failed, for the load message "Some audio files were
     /// missing".
     pub fn missing(&self) -> impl Iterator<Item = &SampleKey> {
@@ -709,9 +739,11 @@ impl SampleCache {
         let sfz_samples = self.sfz_missing.values().flatten();
         let renders = self.stretched.iter().filter(|(_, r)| r.is_none());
         let tables = self.shapes.iter().filter(|(_, w)| w.is_none());
+        let images = self.harmor.iter().filter(|(_, i)| i.is_none());
         (samples.map(|(key, _)| key))
             .chain(renders.map(|(key, _)| &key.0))
             .chain(tables.map(|(key, _)| key))
+            .chain(images.map(|(key, _)| key))
             .chain(programs.map(|(key, _)| key))
             .chain(fonts.map(|(key, _)| key))
             .chain(sfz_samples)
@@ -734,6 +766,7 @@ impl SampleCache {
         self.streamed.remove(key);
         self.programs.remove(key);
         self.shapes.remove(key);
+        self.harmor.remove(key);
         self.waveforms.remove(key);
         self.stretched.retain(|k, _| k.0 != *key);
         self.streams.retain(|k, _| k.0 != *key);
@@ -751,6 +784,7 @@ impl SampleCache {
             .chain(met.programs)
             .chain(met.soundfonts)
             .chain(met.shapes)
+            .chain(met.harmor)
             .collect()
     }
 
@@ -772,6 +806,7 @@ impl SampleCache {
         self.soundfonts.retain(|_, font| font.is_some());
         self.stretched.retain(|_, render| render.is_some());
         self.shapes.retain(|_, table| table.is_some());
+        self.harmor.retain(|_, image| image.is_some());
     }
 }
 
@@ -784,6 +819,7 @@ struct Met {
     soundfonts: HashSet<SampleKey>,
     stretched: HashSet<StretchKey>,
     shapes: HashSet<SampleKey>,
+    harmor: HashSet<SampleKey>,
 }
 
 /// What the reference walk hands a song's samples to, during [`SampleCache::load`].
@@ -1243,6 +1279,42 @@ impl Refs<'_> {
         }
         self.cache.builds += usize::from(fits);
         self.cache.shapes.insert(key, wave.map(Arc::new));
+        self.tick(fresh);
+    }
+
+    /// The song plays `key` as a Harmor's sample: its image is analysed once
+    /// ([`HarmorImage::analyse`]) unless the cache has it. Only the image stays: the decoded
+    /// sample is dropped then, unless another source met it first, even a pad walked later (the
+    /// plan's keys). A file that is missing stays missing ([`Self::add`]), and so does an image
+    /// that does not fit what is left of the cache's byte budget ([`MAX_DECODED_BYTES`], with the
+    /// file's bytes free when the image replaces it): the Harmor plays silence. A sample too
+    /// short or silent for an image keeps its sample and no image, as a table-less Osc does, so
+    /// that the file is not read again.
+    pub fn add_harmor(&mut self, key: SampleKey) {
+        self.met.harmor.insert(key.clone());
+        let fresh = !self.cache.harmor.contains_key(&key);
+        if self.plan || !fresh {
+            return;
+        }
+        // Another source of the file (a pad, even one walked later) keeps its sample.
+        let shared = self.cache.samples.contains_key(&key) || self.met.samples.contains(&key);
+        self.add(key.clone());
+        let Some(sample) = self.cache.get(&key) else {
+            self.tick(fresh);
+            return;
+        };
+        let Some(image) = HarmorImage::analyse(&sample) else {
+            self.tick(fresh);
+            return;
+        };
+        // The image replaces the file, so its bytes are free for it.
+        let freed = if shared { 0 } else { pcm_bytes(&sample) };
+        let fits = image.byte_len() <= self.cache.room() + freed;
+        if !shared {
+            self.cache.samples.remove(&key);
+        }
+        self.cache.analyses += usize::from(fits);
+        self.cache.harmor.insert(key, fits.then(|| Arc::new(image)));
         self.tick(fresh);
     }
 

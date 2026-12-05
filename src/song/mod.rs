@@ -339,6 +339,15 @@ impl Song {
             return index;
         };
         let mut copy = self.channels[index].clone();
+        // A copied Harmor is a new module of the song: it takes the next number, as a pasted one
+        // does (its sample, image and params are the source's, exactly).
+        let mut next = crate::audio_engine::samples::next_harmor_number(self);
+        for module in &mut copy.rack.modules {
+            if module.type_id == honeydew_audio::harmor::HARMOR {
+                crate::audio_engine::samples::set_harmor_number(module, next);
+                next += 1;
+            }
+        }
         copy.name = self.free_name(&copy.name);
         copy.file.guid = random_guid(id);
         // Its names are its own: the base name embeds the id.

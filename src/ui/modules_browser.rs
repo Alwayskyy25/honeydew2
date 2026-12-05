@@ -162,6 +162,7 @@ const SECTIONS: [(Option<&str>, &[Entry]); 7] = [
             Entry::Synth(S::ThreeXOsc),
             Entry::Synth(S::DwSampler),
             Entry::Synth(S::GmSynth),
+            M(honeydew_audio::harmor::HARMOR),
             Entry::Synth(S::MiniSynth),
             Entry::Synth(S::Slicer),
             Entry::Synth(S::SoundFontPlayer),
@@ -475,9 +476,12 @@ impl Entry {
     /// instrument goes, the note effects also on a drum channel.
     fn fits(self, takes: Takes) -> bool {
         let note = |id| params::module_spec(id).is_some_and(|s| s.role == Role::NoteEffect);
+        let instrument = |id| params::module_spec(id).is_some_and(|s| s.role == Role::Instrument);
         match self {
             Self::Instrument | Self::Synth(_) => takes == Takes::Instruments,
             Self::Module(id) if note(id) => takes >= Takes::NoteEffects,
+            // A module entry whose spec is an instrument (Harmor) goes only where one goes.
+            Self::Module(id) if instrument(id) => takes == Takes::Instruments,
             Self::Plugin(plugin) if plugin.instrument => takes == Takes::Instruments,
             Self::Module(_) | Self::Plugin(_) | Self::Paste | Self::RackPreset => true,
         }
