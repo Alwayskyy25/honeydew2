@@ -316,6 +316,137 @@ fn the_start_point_moves_where_the_sound_starts() {
     );
 }
 
+/// Renders a note on a fresh Harmor playing `image`, driving `slide` the way the sequencer
+/// does (src/audio_engine/slides.rs): the note sounds plain for `before` seconds, then the
+/// slide offset steps linearly to `target` over `glide` seconds (one step per block here, one
+/// per tick there), then stays there — nothing follows the last event, so the offset holds.
+/// Returns the stereo render.
+fn render_slide(
+    image: &Arc<HarmorImage>,
+    key: u8,
+    before: f32,
+    glide: f32,
+    target: [f32; 3],
+    after: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut harmor = Harmor::new(RATE as f32, Some(image.clone()));
+    harmor.note_on(key, 1.0, 0.5);
+    let total = ((before + glide + after) * RATE as f32) as usize;
+    let (mut left, mut right) = (vec![0.0f32; total], vec![0.0f32; total]);
+    let (glide_at, glide_end) = (
+        (before * RATE as f32) as usize,
+        ((before + glide) * RATE as f32) as usize,
+    );
+    let mut at = 0;
+    while at < total {
+        let end = (at + 512).min(total);
+        if at >= glide_at {
+            // The sequencer's steps land on the target at k = N and the offset stays there.
+            let k = ((at - glide_at) as f32 / (glide_end - glide_at) as f32).min(1.0);
+            harmor.set_slide(target[0] * k, target[1] * k, target[2] * k);
+        }
+        let (mut l, mut r) = (vec![0.0; end - at], vec![0.0; end - at]);
+        harmor.process(&mut l, &mut r, context());
+        left[at..end].copy_from_slice(&l);
+        right[at..end].copy_from_slice(&r);
+        at = end;
+    }
+    (left, right)
+}
+
+#[test]
+fn a_slide_glides_the_sounding_voice_to_the_target_pitch() {
+    // A long decaying one-shot, so the scan is well into the decay when the slide runs.
+    let source = one_shot(110.0, 16, 2.0);
+    let image = Arc::new(HarmorImage::analyse(&source).expect("an image"));
+    let (rendered, _) = render_slide(&image, image.root, 0.5, 0.24, [12.0, 0.0, 0.0], 0.5);
+    // The pitch before the slide is the note's, and after it the target's: an octave up, held
+    // (the offsets stay after the slide note ends).
+    let before = &rendered[8_000..20_000];
+    let after = &rendered[40_000..52_000];
+    let (got_before, got_after) = (
+        fundamental(before, 110.0 * 0.8, 110.0 * 1.25),
+        fundamental(after, 220.0 * 0.8, 220.0 * 1.25),
+    );
+    println!("slide +12: before {got_before:.1} Hz, after {got_after:.1} Hz (want 110 → 220)");
+    assert!(
+        cents(got_before, 110.0).abs() < 20.0,
+        "before: {got_before}"
+    );
+    assert!(cents(got_after, 220.0).abs() < 20.0, "after: {got_after}");
+    // No retrigger and no scan restart across the slide: from just before the slide to well
+    // after it, each short window stays near its neighbour — the decay moves a window by a
+    // percent or two, where a retrigger would dip one window to silence and jump the next
+    // back to the attack's level, and a restarted scan would jump without the dip.
+    let env = envelope(&rendered);
+    let at = |seconds: f32| (seconds * RATE as f32 / 256.0) as usize;
+    for i in at(0.45)..at(1.1) {
+        let ratio = env[i + 1] / env[i];
+        assert!(
+            (0.5..=2.0).contains(&ratio),
+            "window {i}: level {:.4} → {:.4}",
+            env[i],
+            env[i + 1]
+        );
+    }
+    assert!(
+        env[at(1.05)] < env[at(0.45)],
+        "still decaying after the slide: {:.4} vs {:.4}",
+        env[at(1.05)],
+        env[at(0.45)]
+    );
+    // And it kept decaying: the held octave is quieter than the plain note was, where a
+    // restarted scan would be louder.
+    assert!(
+        rms(after) < rms(before),
+        "the scan kept its place: after {} vs before {}",
+        rms(after),
+        rms(before)
+    );
+}
+
+#[test]
+fn a_slide_carries_the_pan_and_velocity_offsets_too() {
+    let source = one_shot(110.0, 16, 1.2);
+    let image = Arc::new(HarmorImage::analyse(&source).expect("an image"));
+    // Pan +1 from a centred note: everything moves right (the DW Sampler's pan law).
+    let (left, right) = render_slide(&image, image.root, 0.3, 0.1, [0.0, 1.0, 0.0], 0.3);
+    let (l, r) = (rms(&left[25_000..]), rms(&right[25_000..]));
+    println!("slide pan +1: left {l:.4}, right {r:.4}");
+    assert!(l < r * 0.05, "the left is silent: {l} vs {r}");
+    // Velocity −0.5 from a full-velocity note: the level halves (linear, before the clamp).
+    let (quiet, _) = render_slide(&image, image.root, 0.3, 0.1, [0.0, 0.0, -0.5], 0.3);
+    let (plain, _) = render_slide(&image, image.root, 0.3, 0.1, [0.0; 3], 0.3);
+    let ratio = rms(&quiet[25_000..]) / rms(&plain[25_000..]);
+    println!("slide velocity −0.5: level ratio {ratio:.3} (want 0.5)");
+    assert!((ratio - 0.5).abs() < 0.06, "ratio {ratio}");
+}
+
+#[test]
+fn a_new_note_starts_without_the_slide_and_a_bad_slide_is_no_slide() {
+    let source = one_shot(110.0, 16, 1.2);
+    let image = Arc::new(HarmorImage::analyse(&source).expect("an image"));
+    // A slide left on the module (even a non-finite one, which is no slide) does not bend the
+    // next note: a launched voice starts at 0.
+    let mut harmor = Harmor::new(RATE as f32, Some(image.clone()));
+    harmor.set_slide(f32::NAN, f32::INFINITY, f32::NAN);
+    harmor.set_slide(12.0, 0.0, 0.0);
+    harmor.note_on(image.root, 1.0, 0.5);
+    let frames = (0.6 * RATE as f32) as usize;
+    let mut out = vec![0.0f32; frames];
+    let mut at = 0;
+    while at < frames {
+        let end = (at + 512).min(frames);
+        let (mut l, mut r) = (vec![0.0; end - at], vec![0.0; end - at]);
+        harmor.process(&mut l, &mut r, context());
+        out[at..end].copy_from_slice(&l);
+        at = end;
+    }
+    let got = fundamental(&out[8_000..24_000], 110.0 * 0.8, 110.0 * 1.25);
+    println!("a fresh note after a slide: {got:.1} Hz (want 110)");
+    assert!(cents(got, 110.0).abs() < 20.0, "got {got}");
+}
+
 #[test]
 fn the_repos_sine_fixture_resynthesises() {
     // The fixture is a 0.10 s decoder-test blip (44.1 kHz stereo FLAC in a .wav name): compare

@@ -42,6 +42,9 @@ pub struct State {
     /// Issue #68: the Lemon card (channel, instance id) whose editor shows full screen ([`super::lemon_editor`]): the
     /// overlays set it each frame.
     pub(crate) full: Option<(usize, i32)>,
+    /// The Harmor card (channel, instance id) whose panel shows full screen ([`super::harmor_editor`]): the
+    /// overlays set it each frame, as [`Self::full`].
+    pub(crate) harmor_full: Option<(usize, i32)>,
     /// Issue #98: a card's ◀ or ▶, as (channel id, instance id, −1 or 1), for the overlays to load next frame
     /// ([`super::preset_picker::step_preset`]).
     pub(crate) step: Option<(i32, i32, i32)>,
@@ -175,6 +178,7 @@ pub fn show(
         .center()
         .y;
     state.panel.lemon_full = state.full;
+    state.panel.harmor_full = state.harmor_full;
     // The input row's (an Audio Record channel's): the arm button with multitrack on, the meter while the input is open.
     state.panel.multitrack = app.settings.multitrack_recording;
     let records = ch.kind == crate::song::ChannelKind::AudioRecord;
@@ -323,7 +327,80 @@ pub fn show(
     if let Some(module) = actions.lemon_full {
         return Some(Nav::Open(Overlay::LemonEditor { channel, module }));
     }
+    if let Some(module) = actions.harmor_full {
+        return Some(Nav::Open(Overlay::HarmorEditor { channel, module }));
+    }
     actions.close.then_some(Nav::Close)
+}
+
+/// The full-screen Harmor panel's pass ([`super::harmor_editor`]): the module's panel drawn
+/// in `rect` over the rack's own state, its edits applied as [`show`] applies a card's —
+/// params to the song and the audio, a sample ask opening the module sample picker over it.
+/// `Nav::Close` once the channel is gone.
+pub fn show_full(
+    state: &mut State,
+    ui: &mut egui::Ui,
+    app: &mut AppCtx,
+    channel: usize,
+    module: i32,
+    rect: egui::Rect,
+) -> Option<Nav> {
+    let Some(ch) = app.song.channels.get_mut(channel) else {
+        return Some(Nav::Close);
+    };
+    state.panel.covered = app.covered;
+    state.panel.middle_c_is_c4 = app.middle_c_is_c4;
+    // A failed stream's meters are stale: as without a stream, the panels get none.
+    match (
+        app.snapshot.filter(|s| !s.stream_failed),
+        &mut state.panel.meters,
+    ) {
+        (Some(s), Some(meters)) => meters.clone_from(&s.module_meters),
+        (live, meters) => *meters = live.map(|s| s.module_meters.clone()),
+    }
+    state.panel.dw_missing = ch
+        .rack
+        .modules
+        .iter()
+        .filter(|module| crate::audio_engine::samples::dw_missing(module, &app.audio.samples))
+        .map(|module| module.instance_id)
+        .collect();
+    for module in &ch.rack.modules {
+        crate::panels::post_loop(ui.ctx(), module, &app.audio.samples);
+        crate::panels::post_image(ui.ctx(), module, &app.audio.samples);
+    }
+    let rate = app.audio.sample_rate().map_or(0.0, |r| r as f32);
+    crate::panels::set_text_env(ui.ctx(), app.song.tempo_bpm, rate);
+    // An id scope of its own: a Ui's id may not live in two layers in one frame (the card's
+    // scope is the rack's, in the background layer). The panel state the widgets draw from
+    // is the rack's own, keyed by module — only the widgets' ids differ from the card's.
+    let mut ui = ui.new_child(UiBuilder::new().id(("rack full", channel)).max_rect(rect));
+    let actions = state
+        .panel
+        .show_module(&mut ui, &app.cx, rect, channel, ch, module);
+    state.touch = actions.touch.map(|t| (channel, t)).or(state.touch);
+    if !actions.params.is_empty() || actions.minimized || actions.settings {
+        app.channel_param_edited();
+    }
+    for change in actions.params {
+        if let Some(module) = app.song.channels[channel].rack.get_mut(change.instance_id) {
+            module.init_follows(change.index);
+        }
+        app.audio.send(change.command());
+    }
+    for change in actions.ccs {
+        app.audio.send(change.command());
+    }
+    for change in actions.setting_changes {
+        if let Some(module) = app.song.channels[channel].rack.get(change.instance_id) {
+            crate::audio_engine::settings::prepare(module.type_id, change.key, change.value);
+        }
+        app.audio.send(change.command());
+    }
+    if let Some(module) = actions.module_sample {
+        return Some(Nav::Open(Overlay::ModuleSamplePicker { channel, module }));
+    }
+    None
 }
 
 /// The rack sliding out after it closed: the channel it last showed, drawn as it was and taking no input.

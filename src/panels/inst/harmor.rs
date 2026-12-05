@@ -1,5 +1,7 @@
-//! The Harmor panel (type 1009, Honeydew's own), card-sized like the Slicer's: no tab strip, no
-//! separate editor. Ids: the control's `#n` number in four digits.
+//! The Harmor panel (type 1009, Honeydew's own), card-sized like the Slicer's: no tab strip.
+//! Its card's full screen button opens the same panel full screen
+//! ([`crate::ui::views::harmor_editor`], the Lemon editor's way), the big IMG view to work
+//! in. Ids: the control's `#n` number in four digits.
 //!
 //! - The card wiring ([`wire`]) sets `sample_loaded` while the module's `CSTM` `PATH` names a
 //!   sample: the analysed image then takes the `LOAD SAMPLE` button's slot.
@@ -8,8 +10,10 @@
 //! - The image ([`spectrogram`]): the sample's analysed image as a spectrogram (time across,
 //!   frequency up, brightness the gain), the sample's name at its foot, and the start line at the
 //!   module's Time param — dragged, it moves where each note starts (and says so through the
-//!   params it returns). The rack hands it the image the sample cache holds, with a display
-//!   summary made once per image ([`post_image`]). A sample whose file is missing reads
+//!   params it returns). The view zooms and pans (pinch, wheel, one-finger pan while zoomed;
+//!   `FIT` restores the whole image) without ever touching the Time param's meaning. The rack
+//!   hands it the image the sample cache holds, with a display summary made once per image
+//!   ([`post_image`]). A sample whose file is missing reads
 //!   "Sample not found or corrupted :(", a sample still being analysed reads "Analysing…".
 
 use std::path::Path;
@@ -23,6 +27,7 @@ use crate::flm::chunk::ContentPath;
 use crate::panels::build::*;
 use crate::sample_cache::{SampleCache, SampleKey};
 use crate::ui::UiCtx;
+use crate::ui::scroller::{Axis, Options, Scroller, X, Zones};
 
 /// The Harmor's module type.
 pub const TYPE_ID: u16 = honeydew_audio::harmor::HARMOR;
@@ -66,6 +71,75 @@ fn image_id(path: &ContentPath) -> Id {
 /// The tap ask the display's draw leaves for [`asks_for_sample`].
 fn ask_id(module: &ModuleInstance) -> Id {
     Id::new(("harmor ask", module.instance_id))
+}
+
+/// The image view's state, in the frame's temp data.
+fn view_id(module: &ModuleInstance) -> Id {
+    Id::new(("harmor view", module.instance_id))
+}
+
+/// The image view's scroll and zoom controller, in the frame's temp data.
+fn scroll_id(module: &ModuleInstance) -> Id {
+    Id::new(("harmor scroll", module.instance_id))
+}
+
+/// A drag of the image is moving the start line (not panning the view), in the frame's temp
+/// data.
+fn line_id(module: &ModuleInstance) -> Id {
+    Id::new(("harmor line", module.instance_id))
+}
+
+/// The pointer was over the image at its last draw, in the frame's temp data: the rack reads
+/// it to leave the wheel to the image, as it does for a Lemon editor
+/// ([`crate::ui::rack::RackPanel`]).
+fn wheel_id(module: &ModuleInstance) -> Id {
+    Id::new(("harmor wheel", module.instance_id))
+}
+
+/// Whether the pointer was over `module`'s image at its last draw ([`wheel_id`]): the wheel
+/// over it zooms the image, not the rack's scroll.
+pub fn wheel_over(ui: &Ui, module: &ModuleInstance) -> bool {
+    ui.data(|d| d.get_temp::<bool>(wheel_id(module)))
+        .unwrap_or(false)
+}
+
+/// The image's view: how far it is zoomed (1 = the whole image across the display) and the
+/// image fraction at its left edge. View state only — kept in temp data, never in the module
+/// or the song, and reset when the module's sample changes: zooming never touches the sound
+/// or a saved param, and the start point's meaning (the Time param, an image fraction) does
+/// not depend on it.
+#[derive(Clone)]
+struct View {
+    path: ContentPath,
+    factor: f32,
+    pos: f64,
+}
+
+/// How far the view zooms in, at most: this many times fit.
+const MAX_ZOOM: f32 = 32.0;
+
+/// The view's x axis over `rect`, in the editors' [`Axis`] terms: the content is the image's
+/// width in fractions (0..=1), the zoom fractions per point — the whole image in view at
+/// factor 1, [`MAX_ZOOM`] times closer at most. The y axis is the editors' off axis: the
+/// image does not scroll or zoom vertically.
+fn axis(rect: Rect, view: &View) -> Axis {
+    let width = f64::from(rect.width().max(1.0));
+    let fit = 1.0 / width;
+    Axis {
+        pos: view.pos,
+        zoom: fit / f64::from(view.factor),
+        range: [0.0, 1.0],
+        zoom_range: [fit / f64::from(MAX_ZOOM), fit],
+        view: rect.x_range(),
+    }
+}
+
+/// The stored view back from its axis after a pass of the scroller: the zoom factor and the
+/// left edge, the position kept in its range.
+fn store(axis: &Axis, view: &mut View) {
+    let fit = 1.0 / f64::from(axis.view.span().max(1.0));
+    view.factor = (fit / axis.zoom) as f32;
+    view.pos = axis.pos.clamp(0.0, axis.max());
 }
 
 /// The input time of the draw's last drag end, so a drag's release is not also a tap.
@@ -142,8 +216,14 @@ fn summarize(image: &HarmorImage) -> Arc<[f32]> {
     Arc::from(cells)
 }
 
-/// The image display (see the module docs). A drag on it moves the start point: the Time param,
-/// returned as the one change. A tap asks for the picker ([`asks_for_sample`]).
+/// The image display (see the module docs). Its view zooms and pans with the editors'
+/// controller ([`Scroller`]): two fingers pinch it, the wheel (or a trackpad pinch) zooms it
+/// over the image, one finger pans it while it is zoomed — a drag that starts on the start
+/// line (at fit, any drag) moves the start point instead: the Time param, returned as the one
+/// change, its meaning the same at every zoom. A `FIT` button at the top right, shown while
+/// zoomed, puts the whole image back in view. A tap asks for the picker
+/// ([`asks_for_sample`]). A display drawn disabled (a rack sliding out) paints and takes no
+/// input.
 fn spectrogram(
     ui: &mut Ui,
     cx: &UiCtx,
@@ -179,35 +259,85 @@ fn spectrogram(
         );
         return Vec::new();
     }
-    // The spectrogram: a cell over the fill, mixed toward the channel colour by its gain.
+    let enabled = ui.is_enabled();
+    // The wheel over the image is the image's: say so for the rack's next pass.
+    let over = ui.rect_contains_pointer(rect);
+    ui.data_mut(|d| d.insert_temp(wheel_id(module), over));
+    // The view: this module's, reset when its sample changed. The scroller runs before the
+    // painting, as in the editors, so the window it settles is the one drawn.
+    let mut view = ui
+        .data(|d| d.get_temp::<View>(view_id(module)))
+        .filter(|v| v.path == path)
+        .unwrap_or(View {
+            path: path.clone(),
+            factor: 1.0,
+            pos: 0.0,
+        });
+    let mut scroller = ui
+        .data(|d| d.get_temp::<Scroller>(scroll_id(module)))
+        .unwrap_or_default();
+    let mut ax = axis(rect, &view);
+    if enabled {
+        let zones = Zones {
+            touch: [rect, Rect::NOTHING],
+            wheel_zoom: [rect, Rect::NOTHING],
+            wheel_scroll: Rect::NOTHING,
+            pinch: rect,
+        };
+        let mut axes = [ax, Axis::OFF];
+        scroller.update(
+            ui,
+            id.with("scroll"),
+            cx.m.u(1.0),
+            &zones,
+            &mut axes,
+            Options::default(),
+        );
+        ax = axes[X];
+        store(&ax, &mut view);
+    }
+    let (first, span) = (ax.pos, ax.span());
+    let at_x = |time: f64| rect.left() + ((time - first) / span) as f32 * rect.width();
+    // The spectrogram's window on the summary: a cell over the fill, mixed toward the channel
+    // colour by its gain. At fit this is the whole summary, cell for cell as it was.
     let mut mesh = Mesh::default();
-    let (cw, ch) = (rect.width() / COLS as f32, rect.height() / ROWS as f32);
-    for row in 0..ROWS {
-        for col in 0..COLS {
+    let ch = rect.height() / ROWS as f32;
+    for col in 0..COLS {
+        let (c0, c1) = (col as f64 / COLS as f64, (col + 1) as f64 / COLS as f64);
+        if c1 <= first || c0 >= first + span {
+            continue;
+        }
+        let x = (rect.left() + ((c0 - first) / span) as f32 * rect.width()).max(rect.left());
+        let w = ((c1 - c0) / span) as f32 * rect.width() + 0.5;
+        for row in 0..ROWS {
             let v = posted.summary[row * COLS + col];
             if v <= 0.04 {
                 continue;
             }
             let cell = Rect::from_min_size(
-                eframe::egui::pos2(rect.left() + col as f32 * cw, rect.top() + row as f32 * ch),
-                eframe::egui::vec2(cw + 0.5, ch + 0.5),
+                eframe::egui::pos2(x, rect.top() + row as f32 * ch),
+                eframe::egui::vec2(w, ch + 0.5),
             );
-            mesh.add_colored_rect(cell, mix(fill, ink, v));
+            mesh.add_colored_rect(cell.intersect(rect), mix(fill, ink, v));
         }
     }
     painter.add(mesh);
-    // The start line at Time, with its handle at the top.
+    // The start line at Time, with its handle at the top: at its true place at every zoom,
+    // drawn while any of it is in view.
     let t = cx.m.t();
-    let x = rect.left() + module.params[TIME].clamp(0.0, 1.0) * rect.width();
-    painter.rect_filled(Rect::from_x_y_ranges(x..=x + t, rect.y_range()), 0.0, text);
-    painter.rect_filled(
-        Rect::from_x_y_ranges(
-            (x - 2.0 * t)..=(x + 3.0 * t),
-            rect.top()..=rect.top() + 3.0 * t,
-        ),
-        0.0,
-        text,
-    );
+    let time = f64::from(module.params[TIME].clamp(0.0, 1.0));
+    let x = at_x(time);
+    if (rect.left() - 3.0 * t..=rect.right() + 3.0 * t).contains(&x) {
+        painter.rect_filled(Rect::from_x_y_ranges(x..=x + t, rect.y_range()), 0.0, text);
+        painter.rect_filled(
+            Rect::from_x_y_ranges(
+                (x - 2.0 * t)..=(x + 3.0 * t),
+                rect.top()..=rect.top() + 3.0 * t,
+            ),
+            0.0,
+            text,
+        );
+    }
     // The sample's name at the foot.
     let (ContentPath::Shorthand { relative, .. } | ContentPath::Plain(relative)) = &path;
     if let Some(name) = Path::new(relative).file_stem() {
@@ -219,23 +349,95 @@ fn spectrogram(
             text,
         );
     }
-    // A drag moves the start point; a tap (a release that did not drag) asks for the picker.
+    if !enabled {
+        return Vec::new();
+    }
+    let u = cx.m.u(1.0);
+    let zoomed = view.factor > 1.0 + 1e-4;
+    // A drag on the start line moves the start point (at fit, any drag: there is nothing to
+    // pan); another drag is the view's pan, which the scroller owns once it is claimed. A
+    // pinch cancels a line drag, as in the editors: it only zooms.
     let response = ui.interact(rect, id, Sense::click_and_drag());
+    // Called every frame, as the editors call it: a press a second finger joined is a
+    // pinch's — its click is no tap and its drag no line drag.
+    let pinched = crate::ui::pinch_press(ui, id);
+    // While zoomed, `FIT` at the top right puts the whole image back in view; it is
+    // interacted after the image, so its press is its own, never the image's.
+    let fit = Rect::from_min_size(
+        eframe::egui::pos2(rect.right() - 2.4 * u - 2.0 * t, rect.top() + 2.0 * t),
+        eframe::egui::vec2(2.4 * u, 1.1 * u),
+    );
+    let mut fit_clicked = false;
+    if zoomed {
+        painter.rect_filled(fit, 0.25 * u, cx.theme.colors.background.to_color32());
+        painter.text(
+            fit.center(),
+            Align2::CENTER_CENTER,
+            "FIT",
+            cx.m.font_id(FontSize::Pt10),
+            text,
+        );
+        fit_clicked = ui.interact(fit, id.with("fit"), Sense::click()).clicked();
+    }
+    if fit_clicked {
+        view.factor = 1.0;
+        view.pos = 0.0;
+        ui.data_mut(|d| {
+            d.insert_temp(view_id(module), view);
+            d.insert_temp(scroll_id(module), scroller);
+        });
+        return Vec::new();
+    }
     let now = ui.input(|i| i.time);
     if response.drag_stopped() {
         ui.data_mut(|d| d.insert_temp(drag_id(module), now));
+        ui.data_mut(|d| d.insert_temp(line_id(module), false));
     }
-    if response.dragged() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            let v = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            if module.params[TIME] != v {
-                module.params[TIME] = v;
-                return vec![TIME];
+    let mut changed = Vec::new();
+    if response.drag_started() {
+        // Judged at the press's origin, not the pointer's place when the drag starts: by
+        // then the finger has already moved.
+        let origin = ui.input(|i| i.pointer.press_origin());
+        let on_line = !zoomed || origin.is_some_and(|p| (p.x - x).abs() <= 0.75 * u);
+        ui.data_mut(|d| d.insert_temp(line_id(module), on_line));
+        if !on_line {
+            scroller.claim();
+        }
+    }
+    let on_line = ui
+        .data(|d| d.get_temp::<bool>(line_id(module)))
+        .unwrap_or(false);
+    if response.dragged() && on_line {
+        if pinched {
+            ui.data_mut(|d| d.insert_temp(line_id(module), false));
+        } else if let Some(pos) = response.interact_pointer_pos() {
+            scroller.yield_touch();
+            let v = ax.at(pos.x).clamp(0.0, 1.0);
+            // The view follows a start point dragged past its edge, so the line stays under
+            // the finger.
+            if v < view.pos {
+                view.pos = v;
+            } else if v > view.pos + span {
+                view.pos = v - span;
+            }
+            view.pos = view.pos.clamp(0.0, (1.0 - span).max(0.0));
+            if module.params[TIME] != v as f32 {
+                module.params[TIME] = v as f32;
+                changed = vec![TIME];
             }
         }
-        return Vec::new();
     }
-    if response.clicked() && ui.data(|d| d.get_temp::<f64>(drag_id(module))) != Some(now) {
+    ui.data_mut(|d| {
+        d.insert_temp(view_id(module), view);
+        d.insert_temp(scroll_id(module), scroller);
+    });
+    if !changed.is_empty() {
+        return changed;
+    }
+    if response.clicked()
+        && !pinched
+        && ui.data(|d| d.get_temp::<f64>(drag_id(module))) != Some(now)
+    {
         ui.data_mut(|d| d.insert_temp(ask_id(module), true));
     }
     Vec::new()
@@ -298,6 +500,56 @@ mod tests {
         };
         crate::project_files::load_pick(&mut module, Path::new("a.wav"), &[], Some(path)).unwrap();
         assert_eq!(loaded(&module, &mut state), Some(1));
+    }
+
+    #[test]
+    fn the_view_axis_maps_the_window_at_every_zoom() {
+        let rect = Rect::from_min_size(
+            eframe::egui::pos2(10.0, 20.0),
+            eframe::egui::vec2(200.0, 80.0),
+        );
+        let path = ContentPath::Plain("My Samples/Tone.wav".into());
+        // At fit the window is the whole image: the edges map to 0 and 1.
+        let view = View {
+            path: path.clone(),
+            factor: 1.0,
+            pos: 0.0,
+        };
+        let ax = axis(rect, &view);
+        assert_eq!(ax.span(), 1.0);
+        assert_eq!(ax.at(rect.left()), 0.0);
+        assert_eq!(ax.at(rect.right()), 1.0);
+        // Zoomed 4× at pos 0.25 the window is [0.25, 0.5): a drag to the centre lands on
+        // image fraction 0.375 — the start point a drag sets, at any zoom.
+        let view = View {
+            path,
+            factor: 4.0,
+            pos: 0.25,
+        };
+        let ax = axis(rect, &view);
+        assert_eq!(ax.span(), 0.25);
+        assert_eq!(ax.at(rect.left()), 0.25);
+        assert_eq!(ax.at(rect.center().x), 0.375);
+        assert_eq!(ax.at(rect.right()), 0.5);
+        // The zoom's limits: never closer than MAX_ZOOM, never further out than fit.
+        assert_eq!(ax.clamp_zoom(1e9), ax.zoom_range[1], "fit is the widest");
+        assert_eq!(
+            ax.clamp_zoom(0.0),
+            ax.zoom_range[0],
+            "MAX_ZOOM is the closest"
+        );
+        // Storing the axis back keeps the factor and clamps the position into its range.
+        let mut view = View {
+            path: ContentPath::Plain("x".into()),
+            factor: 1.0,
+            pos: 0.0,
+        };
+        let mut ax = axis(rect, &view);
+        ax.pos = 0.99;
+        ax.zoom = ax.zoom_range[0];
+        store(&ax, &mut view);
+        assert_eq!(view.factor, MAX_ZOOM);
+        assert_eq!(view.pos, 1.0 - 1.0 / f64::from(MAX_ZOOM));
     }
 
     #[test]
