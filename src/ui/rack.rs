@@ -50,7 +50,7 @@ use crate::icons::{IconId, draw_icon};
 use crate::metrics::{FontSize, Metrics};
 use crate::midi::links;
 use crate::panels::inst::soundfont_player::{self, Press, SoundFonts};
-use crate::panels::inst::{slicer, three_osc};
+use crate::panels::inst::{harmor, slicer, three_osc};
 use crate::panels::{self, PanelState, cstm};
 use crate::params::{COMMON_PARAMS, ParamSpec, Role, module_spec};
 use crate::project_files::PresetSource;
@@ -193,6 +193,15 @@ pub fn module_name(type_id: u16) -> &'static str {
         .map(|s| s.display_name)
         .or_else(|| instrument(type_id).map(SynthKind::label))
         .unwrap_or("")
+}
+
+/// A Harmor's numbered name, "Harmor 2", from the number stored in its `CSTM` — its identity in
+/// the song, given at its creation. `None` for another module, or a Harmor without a number.
+fn harmor_label(module: &ModuleInstance) -> Option<String> {
+    (module.type_id == harmor::TYPE_ID)
+        .then(|| crate::audio_engine::samples::harmor_number(module))
+        .flatten()
+        .map(|n| format!("Harmor {n}"))
 }
 
 /// The instrument of module type `type_id`, `None` for an effect or an unknown type.
@@ -2408,13 +2417,15 @@ impl RackPanel {
         if r.clicked_by(eframe::egui::PointerButton::Secondary) || long || r.clicked() {
             self.dialog = Some((id, icon.center()));
         }
-        // Truncated, keeping 5 tail characters.
+        // Truncated, keeping 5 tail characters. A Harmor's is its numbered name.
         let label = if plugin {
-            module.title()
+            module.title().to_owned()
+        } else if let Some(label) = harmor_label(module) {
+            label
         } else {
-            module_name(module.type_id)
+            module_name(module.type_id).to_owned()
         };
-        let (label, font) = (label.to_owned(), m.font_id(FontSize::Pt12));
+        let (label, font) = (label, m.font_id(FontSize::Pt12));
         // A sidechain's source and a Modulator's target, by name: 10 pt in the channel colour, at the label cell's right
         // 0.5 U short of the preset button, in at most half the cell, or with a target what the title leaves of it.
         let source = (module.key_source())
@@ -2575,6 +2586,9 @@ impl RackPanel {
         if module.type_id == slicer::TYPE_ID {
             slicer::wire(module, state);
         }
+        if module.type_id == harmor::TYPE_ID {
+            harmor::wire(module, state);
+        }
         // A DW Sampler whose samples are all missing reads "Sample not found or corrupted :(" where
         // its controls would be, as FL Studio Mobile's does, and takes no edits.
         if self.dw_missing.contains(&id) {
@@ -2653,6 +2667,9 @@ impl RackPanel {
             let asked = slicer::asks_for_loop(ui, id, module, state, content, u, &shown.settings);
             edits.sample = asked;
             edits.auto = slicer::auto_pressed(state, &shown.settings);
+        }
+        if module.type_id == harmor::TYPE_ID {
+            edits.sample = harmor::asks_for_sample(ui, module, state, &shown.settings);
         }
         if soundfont {
             let fonts = &self.soundfonts;
@@ -3350,8 +3367,9 @@ fn common_dialog(
             let rows = layout::layout(&column, content, u);
             let row = |i: u32| layout::rect_of(&rows, i).expect("shown") / ppp;
             // The 12 pt title is taller than its row; it may spill over the dialog's padding, not out of it.
-            // A plugin module by its plugin's name, as its card.
-            dialog_title(&ui.painter_at(rect), cx, row(0), module.title(), text);
+            // A plugin module by its plugin's name, as its card; a Harmor by its numbered name.
+            let label = harmor_label(module).unwrap_or_else(|| module.title().to_owned());
+            dialog_title(&ui.painter_at(rect), cx, row(0), &label, text);
             let (mut changed, mut touch) = (Vec::new(), None);
             let linked = panels::cc_links(ui);
             for (&(index, spec), i) in COMMON.iter().zip(1..) {

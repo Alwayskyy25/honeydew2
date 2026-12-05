@@ -3,7 +3,7 @@
 //! sample it plays (`refs.add_slot` for a sampler slot). It can call `refs.read` to open a file that names further
 //! samples, such as a `.dwp`.
 
-use crate::flm::chunk::{ChunkIter, ContentPath, Cursor};
+use crate::flm::chunk::{ChunkIter, ChunkWriter, ContentPath, Cursor};
 use crate::flm::sf2d::Sf2d;
 use crate::panels::inst::three_osc;
 use crate::sample_cache::{Refs, SampleCache, SampleKey};
@@ -21,6 +21,7 @@ pub(crate) fn walk(song: &Song, refs: &mut Refs) {
         // Each lane kind appends its source here: audio clips, DW zones …
         slicer_loops(channel, refs);
         custom_shapes(channel, refs);
+        harmor_samples(channel, refs);
     }
 }
 
@@ -204,6 +205,79 @@ pub(crate) fn shape_path(module: &ModuleInstance) -> Option<ContentPath> {
 /// `@R@Built-in/Shapes/…` ones from code.
 pub(crate) fn shape_key(module: &ModuleInstance) -> Option<SampleKey> {
     shape_path(module).map(|path| SampleKey::of_path(&path))
+}
+
+/// Each Harmor's sample: its `CSTM` `PATH`, kept as its analysed image.
+fn harmor_samples(channel: &Channel, refs: &mut Refs) {
+    (channel.rack.modules.iter())
+        .filter_map(harmor_path)
+        .for_each(|path| refs.add_harmor(SampleKey::of_path(&path)));
+}
+
+/// The sample Harmor `module` plays: the path its `CSTM` `PATH` chunk holds. `None` for another
+/// module, or a Harmor without one.
+pub(crate) fn harmor_path(module: &ModuleInstance) -> Option<ContentPath> {
+    if module.type_id != honeydew_audio::harmor::HARMOR {
+        return None;
+    }
+    let blob = module.file.custom_data.as_deref()?;
+    let mut chunks = ChunkIter::new(blob, "CSTM").map_while(Result::ok);
+    let path = chunks
+        .find(|c| c.id == *b"PATH")?
+        .reader()
+        .content_path32()
+        .ok()?;
+    let (ContentPath::Shorthand { relative: text, .. } | ContentPath::Plain(text)) = &path;
+    (!text.is_empty()).then_some(path)
+}
+
+/// The chunk of a Harmor's `CSTM` that holds its number.
+const NUMB: [u8; 4] = *b"NUMB";
+
+/// Harmor `module`'s number — its identity in the song, the N of its name "Harmor N" — from its
+/// `CSTM` `NUMB`. Given once, at its creation ([`set_harmor_number`]), never derived at draw
+/// time. `None` for another module, or a Harmor that has none (made before numbers, or loaded
+/// from a preset that carries none).
+pub(crate) fn harmor_number(module: &ModuleInstance) -> Option<u32> {
+    if module.type_id != honeydew_audio::harmor::HARMOR {
+        return None;
+    }
+    let blob = module.file.custom_data.as_deref()?;
+    let mut chunks = ChunkIter::new(blob, "CSTM").map_while(Result::ok);
+    let payload = chunks.find(|c| c.id == NUMB)?.payload;
+    Some(u32::from_le_bytes(payload.try_into().ok()?))
+}
+
+/// Gives Harmor `module` number `n`: its `CSTM` gains (or replaces) its `NUMB`, its `PATH` and
+/// everything else kept. Another module is left alone.
+pub(crate) fn set_harmor_number(module: &mut ModuleInstance, n: u32) {
+    if module.type_id != honeydew_audio::harmor::HARMOR {
+        return;
+    }
+    let previous = module.file.custom_data.as_deref().unwrap_or_default();
+    let kept: Vec<_> = (ChunkIter::new(previous, "CSTM").map_while(Result::ok))
+        .filter(|c| c.id != NUMB)
+        .collect();
+    let mut writer = ChunkWriter::default();
+    let _ = writer.chunk(NUMB, |w| w.raw(&n.to_le_bytes()));
+    for chunk in &kept {
+        let _ = writer.chunk(chunk.id, |w| w.raw(chunk.payload));
+    }
+    module.file.custom_data = Some(writer.into_bytes());
+}
+
+/// The number the song's next Harmor takes: one past the highest number in use, so a fresh song
+/// starts at 1, the sequence follows creation order, and a number is never reused while its
+/// module lives. (It is asked when the new module already stands in the song, still unnumbered:
+/// unnumbered Harmors — its own kind made before numbers — do not move it.)
+pub(crate) fn next_harmor_number(song: &Song) -> u32 {
+    let mut highest = 0u32;
+    for module in song.channels.iter().flat_map(|c| &c.rack.modules) {
+        if module.type_id == honeydew_audio::harmor::HARMOR {
+            highest = highest.max(harmor_number(module).unwrap_or(0));
+        }
+    }
+    highest + 1
 }
 
 /// The SoundFont each SoundFont Player of the rack names in its `SF2D`.

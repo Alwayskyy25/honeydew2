@@ -207,6 +207,7 @@ pub fn show(
         .collect();
     for module in &ch.rack.modules {
         crate::panels::post_loop(ui.ctx(), module, &app.audio.samples);
+        crate::panels::post_image(ui.ctx(), module, &app.audio.samples);
     }
     let rate = app.audio.sample_rate().map_or(0.0, |r| r as f32);
     crate::panels::set_text_env(ui.ctx(), app.song.tempo_bpm, rate);
