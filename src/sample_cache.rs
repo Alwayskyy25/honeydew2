@@ -25,7 +25,7 @@ use honeydew_audio::drums::{
 };
 use honeydew_audio::dwp::{self, Zone};
 use honeydew_audio::sample::{DecodeError, MAX_FRAMES, SampleData, decode, decode_with_limit};
-use honeydew_audio::sample_edit::summarize;
+use honeydew_audio::sample_edit::{summarize, summarize_fine};
 use honeydew_audio::sfz;
 use honeydew_audio::soundfont::SoundFont;
 use honeydew_audio::stream::{Pcm, Source, Streamed, Streamer, head_frames, head_spans};
@@ -91,28 +91,46 @@ impl LoadProgress {
     }
 }
 
-/// A sample and its waveform summary, each channel's [`summarize`] (left, then right): what the views that draw it read
-/// ([`SampleCache::waveform`]), so that a column over many frames reads their pairs instead.
+/// One channel's frames, coarse summary and fine summary, as [`Waveform::channels_fine`] yields them.
+pub type ChannelSummaries<'a> = (&'a [f32], &'a [(f32, f32)], &'a [(f32, f32)]);
+
+/// A sample and its waveform summaries, each channel's [`summarize`] and [`summarize_fine`] (left, then right):
+/// what the views that draw it read ([`SampleCache::waveform`]), so that a column over many frames reads their
+/// pairs instead. The fine summary costs a pair per 32 frames beside the coarse one's per 256; it is what lets a
+/// following view re-ask a column's peaks every frame without re-scanning its ends' frames (FIX-ZOOM-LAG).
 #[derive(Clone, Debug)]
 pub struct Waveform {
     pub data: Arc<SampleData>,
     pub summary: Arc<[Vec<(f32, f32)>]>,
+    pub fine: Arc<[Vec<(f32, f32)>]>,
 }
 
 impl Waveform {
-    /// `data` with its summary, made now: one pass over its frames.
+    /// `data` with its summaries, made now: one pass over its frames each.
     pub fn new(data: Arc<SampleData>) -> Self {
-        let summary = std::iter::once(&*data.left)
-            .chain(data.right.as_deref())
-            .map(summarize)
-            .collect();
-        Self { data, summary }
+        let channels = std::iter::once(&*data.left).chain(data.right.as_deref());
+        let summary = channels.clone().map(summarize).collect();
+        let fine = channels.map(summarize_fine).collect();
+        Self {
+            data,
+            summary,
+            fine,
+        }
     }
 
     /// Each channel's frames and summary, left then right.
     pub fn channels(&self) -> impl Iterator<Item = (&[f32], &[(f32, f32)])> {
         (std::iter::once(&*self.data.left).chain(self.data.right.as_deref()))
             .zip(self.summary.iter().map(Vec::as_slice))
+    }
+
+    /// Each channel's frames, summary and fine summary, left then right: what a view recomputing columns every
+    /// frame reads ([`crate::ui::audio_editor::columns`]).
+    pub fn channels_fine(&self) -> impl Iterator<Item = ChannelSummaries<'_>> {
+        (std::iter::once(&*self.data.left).chain(self.data.right.as_deref()))
+            .zip(self.summary.iter().map(Vec::as_slice))
+            .zip(self.fine.iter().map(Vec::as_slice))
+            .map(|((samples, summary), fine)| (samples, summary, fine))
     }
 }
 
@@ -1840,8 +1858,13 @@ pub(crate) mod tests {
         assert_eq!(w.summary.len(), 1);
         assert_eq!(w.summary[0].len(), 3);
         assert_eq!(w.summary[0], summarize(&w.data.left));
+        // The fine summary rides along, made in the same pass: a pair per 32 frames, the last over what is left.
+        assert_eq!(w.fine.len(), 1);
+        assert_eq!(w.fine[0].len(), 19);
+        assert_eq!(w.fine[0], summarize_fine(&w.data.left));
         let again = cache.waveform(slot, &read).unwrap();
         assert!(Arc::ptr_eq(&w.summary, &again.summary));
+        assert!(Arc::ptr_eq(&w.fine, &again.fine));
         assert_eq!(reads.get(), 1);
         // A forgotten sample (its file rewritten) is decoded and summarized again.
         cache.forget(&SampleKey::of_slot(slot).unwrap());

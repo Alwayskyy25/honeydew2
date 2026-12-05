@@ -2681,8 +2681,13 @@ pub(crate) fn wave_mesh(
     ink: Color32,
 ) -> Mesh {
     let mut mesh = Mesh::default();
-    for ((samples, summary), &row) in source.channels().zip(rows) {
-        let cols = columns(samples, summary, wave, left, beats_per_px, width);
+    // Every column adds one quad; sizing the mesh for them once keeps a following view's per-frame rebuild from
+    // growing (and copying) the vertex vectors a dozen times over.
+    let total = width * rows.len().min(source.summary.len());
+    mesh.vertices.reserve(4 * total);
+    mesh.indices.reserve(6 * total);
+    for ((samples, summary, fine), &row) in source.channels_fine().zip(rows) {
+        let cols = columns(samples, summary, fine, wave, left, beats_per_px, width);
         for (i, peak) in cols.into_iter().enumerate() {
             add_column(&mut mesh, x0 + i as f32 * px, peak, row, px, ink);
         }
@@ -5633,6 +5638,7 @@ mod tests {
         let source = Waveform {
             data,
             summary: vec![summary].into(),
+            fine: vec![Vec::new()].into(),
         };
         let wave = Wave {
             frames,
