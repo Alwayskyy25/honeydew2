@@ -61,6 +61,8 @@ pub mod instrument_builder;
 pub mod versions;
 // A Lemon plugin's editor full screen (#68).
 pub mod lemon_editor;
+// A Harmor's panel full screen, the Lemon editor's way.
+pub mod harmor_editor;
 // A song section's dialog (#80).
 pub mod section_settings;
 // `Import MIDI Tracks`' picker (#113).
@@ -191,6 +193,9 @@ pub enum Overlay {
     /// The editor of the built-in Lemon plugin module with instance id `module` on `channel`, full screen (#68, its rack
     /// card's full screen button).
     LemonEditor { channel: usize, module: i32 },
+    /// The panel of the Harmor module with instance id `module` on `channel`, full screen (its rack card's full
+    /// screen button, the Lemon editor's way).
+    HarmorEditor { channel: usize, module: i32 },
     /// Song section `section`'s dialog (#80: the playlist ruler's `Section…`, or a tap on its name), with its name field's
     /// text.
     SectionSettings { section: usize, name: String },
@@ -699,6 +704,10 @@ impl Slots {
             Overlay::LemonEditor { channel, module } => Some((*channel, *module)),
             _ => None,
         });
+        self.rack.harmor_full = overlays.iter().find_map(|o| match o {
+            Overlay::HarmorEditor { channel, module } => Some((*channel, *module)),
+            _ => None,
+        });
         let above = (overlays.iter())
             .rposition(|o| matches!(o, Overlay::Rack(_)))
             .map_or(0, |i| i + 1);
@@ -867,6 +876,10 @@ impl Slots {
             // Hidden while what it opened (the sample picker) or a message shows over it.
             Overlay::LemonEditor { channel, module } => {
                 top.then(|| lemon_editor::show(&mut self.lemon_editor, ui, app, *channel, *module))?
+            }
+            // Hidden while what it opened (the sample picker) or a message shows over it.
+            Overlay::HarmorEditor { channel, module } => {
+                top.then(|| harmor_editor::show(&mut self.rack, ui, app, *channel, *module))?
             }
             Overlay::SectionSettings { section, name } => {
                 section_settings::show(ui, app, *section, name)

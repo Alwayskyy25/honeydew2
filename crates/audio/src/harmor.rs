@@ -494,7 +494,13 @@ struct Voice {
     /// Pitch/Fine/bend, which are live.
     transpose: f32,
     velocity: f32,
+    /// The note pan p (0..=1), and the left and right gains of clamp(p + slide pan, 0, 1): the
+    /// DW Sampler's law.
+    note_pan: f32,
     pan: (f32, f32),
+    /// Slide offsets: semitones, pan, velocity; a launched voice starts at 0 (the
+    /// [`Instrument::set_slide`] contract).
+    slide: [f32; 3],
     /// The scan position, in image frames.
     pos: f64,
     /// The amp envelope: 0..=1 ramping up, then the release's decay.
@@ -516,7 +522,9 @@ impl Default for Voice {
             key: 0,
             transpose: 1.0,
             velocity: 0.0,
+            note_pan: 0.5,
             pan: (1.0, 1.0),
+            slide: [0.0; 3],
             pos: 0.0,
             env: 0.0,
             age: 0,
@@ -602,7 +610,9 @@ impl Instrument for Harmor {
         voice.key = key;
         voice.transpose = note_freq(key) / image.base_freq;
         voice.velocity = velocity.clamp(0.0, 1.0);
-        voice.pan = pan_gains(pan.clamp(0.0, 1.0));
+        voice.note_pan = pan.clamp(0.0, 1.0);
+        voice.pan = pan_gains(voice.note_pan);
+        voice.slide = [0.0; 3];
         voice.pos = f64::from(self.params[TIME].clamp(0.0, 1.0)) * (image.frames - 1) as f64;
         voice.env = 0.0;
         voice.age = self.clock;
@@ -637,6 +647,18 @@ impl Instrument for Harmor {
     fn set_controller(&mut self, index: usize, value: f32) {
         if index == PITCH_BEND {
             self.bend = (4.0 * value - 2.0).clamp(-2.0, 2.0);
+        }
+    }
+
+    /// Slides add to every voice's pitch, velocity and note pan, as the DW Sampler's do: the
+    /// sounding voice glides (the sequencer steps the offset once a tick over the slide note's
+    /// length); the scan position is not a slide's business and is left alone.
+    fn set_slide(&mut self, pitch: f32, pan: f32, velocity: f32) {
+        let finite = |value: f32| if value.is_finite() { value } else { 0.0 };
+        let slide = [finite(pitch), finite(pan), finite(velocity)];
+        for voice in &mut self.voices {
+            voice.slide = slide;
+            voice.pan = pan_gains((voice.note_pan + slide[1]).clamp(0.0, 1.0));
         }
     }
 
@@ -694,7 +716,10 @@ impl Instrument for Harmor {
                     sum += gain * phase.sin();
                     *phase = (*phase + freq * TAU / self.sample_rate).rem_euclid(TAU);
                 }
-                let amp = sum * voice.env * voice.velocity;
+                // Velocity to gain is linear, slide velocity added before the clamp (the DW
+                // Sampler's law).
+                let velocity = (voice.velocity + voice.slide[2]).clamp(0.0, 1.0);
+                let amp = sum * voice.env * velocity;
                 *out_l += amp * voice.pan.0;
                 *out_r += amp * voice.pan.1;
                 voice.pos += scan;
@@ -728,10 +753,12 @@ impl Voice {
             .sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         self.picked.truncate(MAX_PARTIALS);
         self.active.clear();
+        // The slide's pitch offset as a ratio: 1 with no slide, so an unslid note is unchanged.
+        let slide = 2.0f32.powf(self.slide[0] / 12.0);
         for &(bin, gain) in &self.picked {
             let ratio = image.freq(frame, bin as usize) * (1.0 - frac)
                 + image.freq(next, bin as usize) * frac;
-            let freq = bin_freq(bin as usize) * ratio * self.transpose * tune;
+            let freq = bin_freq(bin as usize) * ratio * self.transpose * tune * slide;
             if freq < nyquist {
                 self.active.push((bin, gain, freq));
             }

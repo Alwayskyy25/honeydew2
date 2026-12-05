@@ -1019,6 +1019,7 @@ impl HoneydewApp {
             | Overlay::ModuleSamplePicker { channel, .. }
             | Overlay::InstrumentBuilder { channel, .. }
             | Overlay::LemonEditor { channel, .. }
+            | Overlay::HarmorEditor { channel, .. }
             | Overlay::CcPicker(channel) => rekey(channel),
             // The clip's track.
             Overlay::ClipSamplePicker(key) | Overlay::ReplaceSamplePicker(key) => rk

@@ -1274,6 +1274,9 @@ pub struct RackActions {
     pub builder: Option<i32>,
     /// Issue #68: a Lemon card's full screen button: show the editor of the module with this instance id full screen.
     pub lemon_full: Option<i32>,
+    /// A Harmor card's full screen button: show its panel full screen, the Lemon editor's way
+    /// ([`crate::ui::views::harmor_editor`]).
+    pub harmor_full: Option<i32>,
     /// A Honeydew change (#183, #184): a tap on a send row's target name: make the channel with this id current, whose rack the
     /// open rack then shows.
     pub open_channel: Option<i32>,
@@ -1420,9 +1423,14 @@ pub struct RackPanel {
     soundfont_phone: Option<(f32, bool)>,
     /// The pointer was over a Lemon card's editor last frame: the wheel is the editor's, not the rack's.
     lemon_wheel: bool,
+    /// The pointer was over a Harmor card's image last frame: the wheel zooms it, not the rack's scroll.
+    harmor_wheel: bool,
     /// Issue #68: the Lemon card (channel index, instance id) whose editor shows full screen, which drives it: the card
     /// shows its last frame meanwhile.
     pub lemon_full: Option<(usize, i32)>,
+    /// The Harmor card (channel index, instance id) whose panel shows full screen, which drives it: the card's
+    /// body is left blank meanwhile.
+    pub harmor_full: Option<(usize, i32)>,
     /// The rack tab's centre height in points ([`crate::ui::main_screen::rack_tab_pill`]): a side rack's collapse tab
     /// sits there. The host sets it each frame.
     pub tab_y: f32,
@@ -1606,12 +1614,10 @@ impl RackPanel {
         };
         let scroll_id = ui.id().with("rack");
         if held.is_none() {
-            // Over a Lemon card's editor the wheel is the editor's.
-            let wheel = if std::mem::take(&mut self.lemon_wheel) {
-                Rect::NOTHING
-            } else {
-                rect
-            };
+            // Over a Lemon card's editor or a Harmor's image the wheel is theirs.
+            let over =
+                std::mem::take(&mut self.lemon_wheel) | std::mem::take(&mut self.harmor_wheel);
+            let wheel = if over { Rect::NOTHING } else { rect };
             let zones = Zones {
                 touch: [Rect::NOTHING, rect],
                 wheel_scroll: wheel,
@@ -2264,7 +2270,13 @@ impl RackPanel {
             actions.step_preset = Some((id, edits.step));
         }
         if edits.full {
-            actions.lemon_full = Some(id);
+            // The full screen button is a Lemon editor's or a Harmor panel's; a module is
+            // never both.
+            if type_id == harmor::TYPE_ID {
+                actions.harmor_full = Some(id);
+            } else {
+                actions.lemon_full = Some(id);
+            }
         }
         let ccs = edits.ccs.into_iter().map(|(param, value)| ParamChange {
             channel: index,
@@ -2355,8 +2367,10 @@ impl RackPanel {
             _ => None,
         };
         // Issue #68: a Lemon card showing its editor has the full screen button in that cell.
+        // A Harmor card has it too: its panel full screen is the big IMG view to work in.
         let full = lemon.is_some() && crate::plugins::lemon_open(self.channel_id, id).is_some();
-        let has_popout = window.is_some() || full;
+        let harmor = module.type_id == harmor::TYPE_ID;
+        let has_popout = window.is_some() || full || harmor;
         let preset = module.file.preset_name.clone();
         let preset_w = preset_width(text_width(ui, &preset, m.font_id(FontSize::Pt10)) * ppp, u);
         let [
@@ -2490,7 +2504,7 @@ impl RackPanel {
             }
             crate::ui::tooltip::tip(ui, popout, "Open editor", None);
         }
-        if full {
+        if full || harmor {
             let b = icon_button(base.with("full screen"), popout, IconId::Expand);
             edits.full = widgets::button(ui, cx, &b, true).clicked();
             crate::ui::tooltip::tip(ui, popout, "Full screen", None);
@@ -2532,11 +2546,48 @@ impl RackPanel {
                         pick: None,
                     });
                 }
+            } else if self.harmor_full == Some((self.channel, id)) {
+                // Its panel shows full screen and is driven there: the card's body is left
+                // blank meanwhile, as a Lemon card's is while its editor shows full screen
+                // (the same widgets in two layers in one frame is not egui's to allow).
+                widgets::display_area(ui, cx, content);
             } else {
                 self.body(ui, cx, content, module, ink, channel_kind, &mut edits);
             }
         }
         edits
+    }
+
+    /// The panel of the module `module_id` of the song's channel `index`, drawn in `rect`
+    /// (points): the full-screen Harmor editor's pass
+    /// ([`crate::ui::views::harmor_editor`]) — the same [`Self::body`] its card draws, in the
+    /// bigger rect, over the same panel state. What it changed, as [`RackActions`].
+    pub fn show_module(
+        &mut self,
+        ui: &mut Ui,
+        cx: &UiCtx,
+        rect: Rect,
+        index: usize,
+        channel: &mut Channel,
+        module_id: i32,
+    ) -> RackActions {
+        self.channel = index;
+        self.channel_id = channel.id;
+        panels::set_cc_links(ui.ctx(), links::links(&channel.file.cc_links));
+        let ink = channel_color(channel.hue, cx.theme).to_color32();
+        let channel_kind = if channel.kind == ChannelKind::AudioRecord {
+            1
+        } else {
+            2
+        };
+        let mut actions = RackActions::default();
+        let Some(module) = channel.rack.get_mut(module_id) else {
+            return actions;
+        };
+        let mut edits = CardEdits::default();
+        self.body(ui, cx, rect, module, ink, channel_kind, &mut edits);
+        self.absorb(&mut actions, index, module, edits);
+        actions
     }
 
     /// The module panel of built-in module `module` (of the channel [`Self::channel`]) in `content` (points). Adds what
@@ -2672,6 +2723,7 @@ impl RackPanel {
         }
         if module.type_id == harmor::TYPE_ID {
             edits.sample = harmor::asks_for_sample(ui, module, state, &shown.settings);
+            self.harmor_wheel |= harmor::wheel_over(ui, module);
         }
         if soundfont {
             let fonts = &self.soundfonts;
