@@ -2028,10 +2028,14 @@ impl PianoRoll {
         }
         let tints = graph_lane::hit_tints(colors, color, prop);
         let events = preview.unwrap_or_else(|| self.clip(song).map_or(&[][..], |c| &c.events));
-        // A stem and a cap.
+        // A stem and a cap. A note whose span lies outside the value area is not drawn: the painter would clip
+        // its stem and cap away, but building them costs every frame.
         let mark = |pos: f64, len: f64, v: u16, ink: Color32| {
             let x0 = m.round_px(g.x(pos));
             let x1 = g.x(pos + len).max(x0 + px);
+            if x1 < values.left() || x0 > values.right() {
+                return;
+            }
             let from = match prop {
                 Prop::Pan => top - px + h / 2.0,
                 _ => bottom,
@@ -2892,13 +2896,16 @@ fn paint_notes(
             pos2((r.right() - px).max(r.left() + px), r.bottom() - px),
         )
     };
+    // Only what the grid shows is drawn: a ghost or note outside the painter's clip would be clipped away by
+    // egui all the same, but building its shape costs every frame (the drum grid culls its hits the same way).
+    let clip = painter.clip_rect();
     for ghost in ghosts {
+        let r = ghost.rect(g);
+        if !clip.intersects(r) {
+            continue;
+        }
         let ghost_color = channel_color(ghost.hue, theme).to_color32();
-        painter.rect_filled(
-            cell(ghost.rect(g)),
-            0.0,
-            ghost_color.gamma_multiply(GHOST_ALPHA),
-        );
+        painter.rect_filled(cell(r), 0.0, ghost_color.gamma_multiply(GHOST_ALPHA));
     }
     if let Some(past) = past {
         painter.rect_filled(past, 0.0, Color32::from_black_alpha(PAST_END_LANE_ALPHA));
@@ -2910,7 +2917,7 @@ fn paint_notes(
     let ink = theme.colors.background.to_color32();
     let font = names.and(label_font(g, m));
     for (i, e) in events.iter().enumerate() {
-        if let Some(r) = g.note_rect(e) {
+        if let Some(r) = g.note_rect(e).filter(|r| clip.intersects(*r)) {
             let fill = if selected.get(i) == Some(&true) {
                 pale
             } else {
