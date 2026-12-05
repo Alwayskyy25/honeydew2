@@ -164,10 +164,24 @@ fn fade(ch: &mut [Vec<f32>], r: Range<usize>, gain: impl Fn(f64) -> f64) {
 /// Frames each pair of a waveform summary ([`summarize`]) covers.
 pub const SUMMARY_FRAMES: usize = 256;
 
+/// Frames each pair of a fine waveform summary ([`summarize_fine`]) covers.
+pub const FINE_FRAMES: usize = 32;
+
 /// One channel's waveform summary: (min, max) over every [`SUMMARY_FRAMES`] frames, the last pair over what is left.
 /// [`peaks`] reads the pairs of the blocks a column covers whole, not their frames.
 pub fn summarize(samples: &[f32]) -> Vec<(f32, f32)> {
-    (samples.chunks(SUMMARY_FRAMES))
+    summarize_blocks(samples, SUMMARY_FRAMES)
+}
+
+/// One channel's fine waveform summary: (min, max) over every [`FINE_FRAMES`] frames, the last pair over what is
+/// left. [`peaks_fine`] reads it for a column's two ends, whose frames a coarse summary leaves it to scan: at most
+/// 2·[`FINE_FRAMES`] frames and [`SUMMARY_FRAMES`]/[`FINE_FRAMES`] pairs an end, whatever the zoom.
+pub fn summarize_fine(samples: &[f32]) -> Vec<(f32, f32)> {
+    summarize_blocks(samples, FINE_FRAMES)
+}
+
+fn summarize_blocks(samples: &[f32], frames: usize) -> Vec<(f32, f32)> {
+    (samples.chunks(frames))
         .map(|c| (c.iter()).fold((c[0], c[0]), |(a, b), &s| (a.min(s), b.max(s))))
         .collect()
 }
@@ -180,6 +194,23 @@ pub fn summarize(samples: &[f32]) -> Vec<(f32, f32)> {
 pub fn peaks(
     samples: &[f32],
     summary: &[(f32, f32)],
+    frames_per_px: f64,
+    first: f64,
+    width: usize,
+) -> Vec<(f32, f32)> {
+    peaks_fine(samples, summary, &[], frames_per_px, first, width)
+}
+
+/// [`peaks`] with the channel's fine summary ([`summarize_fine`], or empty) read for the ends: the same (min, max)
+/// over the same frames — (min, max) over a partition of a range is the range's own, in any order — but an end
+/// costs its whole fine blocks' pairs plus at most 2·[`FINE_FRAMES`] frames, not up to 2·[`SUMMARY_FRAMES`]
+/// frames. A view that follows a playing song re-asks every frame at a new `first`, and at close zoom a column's
+/// ends are most of its cost, so the views that draw a waveform every frame ([`peaks`]' playlist and editor
+/// callers) pass the fine summary they keep with the sample.
+pub fn peaks_fine(
+    samples: &[f32],
+    summary: &[(f32, f32)],
+    fine: &[(f32, f32)],
     frames_per_px: f64,
     first: f64,
     width: usize,
@@ -206,12 +237,51 @@ pub fn peaks(
                 Some(_) => [lo..b0 * SUMMARY_FRAMES, b1 * SUMMARY_FRAMES..hi],
                 None => [lo..hi, hi..hi],
             };
-            let frames = ends
-                .into_iter()
-                .flat_map(|r| samples[r].iter().map(|&s| (s, s)));
-            (frames.chain(whole.into_iter().flatten().copied()))
-                .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
-                .unwrap_or((0.0, 0.0))
+            let mut acc = None;
+            if let Some(whole) = whole {
+                for &pair in whole {
+                    fold_peak(&mut acc, pair);
+                }
+            }
+            for end in ends {
+                range_peak(samples, fine, end, &mut acc);
+            }
+            acc.unwrap_or((0.0, 0.0))
         })
         .collect()
+}
+
+/// `pair` folded into the running (min, max) `acc`, [`f32::min`]/[`f32::max`] as [`peaks`]' reduce folded them.
+fn fold_peak(acc: &mut Option<(f32, f32)>, pair: (f32, f32)) {
+    match acc {
+        Some((a, b)) => *acc = Some((a.min(pair.0), b.max(pair.1))),
+        None => *acc = Some(pair),
+    }
+}
+
+/// The frames of `range` folded into `acc`, the whole fine blocks among them by their pairs: with no fine
+/// summary (or one too short to cover them) the frames themselves, as [`peaks`] read its ends before the fine
+/// summary existed.
+fn range_peak(
+    samples: &[f32],
+    fine: &[(f32, f32)],
+    range: std::ops::Range<usize>,
+    acc: &mut Option<(f32, f32)>,
+) {
+    let (b0, b1) = (range.start.div_ceil(FINE_FRAMES), range.end / FINE_FRAMES);
+    let whole = fine.get(b0..b1).filter(|w| !w.is_empty());
+    let ends = match whole {
+        Some(_) => [range.start..b0 * FINE_FRAMES, b1 * FINE_FRAMES..range.end],
+        None => [range.clone(), range.end..range.end],
+    };
+    for end in ends {
+        for &s in &samples[end] {
+            fold_peak(acc, (s, s));
+        }
+    }
+    if let Some(whole) = whole {
+        for &pair in whole {
+            fold_peak(acc, pair);
+        }
+    }
 }

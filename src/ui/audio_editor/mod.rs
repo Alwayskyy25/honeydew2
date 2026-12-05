@@ -62,7 +62,7 @@ use eframe::egui::{
     self, Color32, Id, Mesh, Painter, Pos2, Rangef, Rect, Response, Sense, Stroke, Ui, pos2,
 };
 use honeydew_audio::sample::SampleData;
-use honeydew_audio::sample_edit::{peaks, speed_ratio};
+use honeydew_audio::sample_edit::{peaks_fine, speed_ratio};
 
 use crate::metrics::Metrics;
 use crate::sample_cache::Waveform;
@@ -204,11 +204,12 @@ pub fn stretch_of(slot: &SamplerSlot) -> f64 {
 }
 
 /// One channel's (min, max) per device-pixel column: `width` columns from content beat `left`, `beats_per_px`
-/// apart ([`peaks`], reading the channel's `summary` where a column covers whole blocks); a reversed sample's are the
-/// mirrored range's, in reverse.
+/// apart ([`peaks_fine`], reading the channel's `summary` where a column covers whole blocks and its `fine`
+/// summary at its ends); a reversed sample's are the mirrored range's, in reverse.
 pub fn columns(
     samples: &[f32],
     summary: &[(f32, f32)],
+    fine: &[(f32, f32)],
     wave: Wave,
     left: f64,
     beats_per_px: f64,
@@ -217,10 +218,10 @@ pub fn columns(
     let fpp = wave.per_beat * beats_per_px;
     let first = left * wave.per_beat;
     if !wave.reversed {
-        return peaks(samples, summary, fpp, first, width);
+        return peaks_fine(samples, summary, fine, fpp, first, width);
     }
     let mirrored = wave.frames as f64 - first - width as f64 * fpp;
-    let mut cols = peaks(samples, summary, fpp, mirrored, width);
+    let mut cols = peaks_fine(samples, summary, fine, fpp, mirrored, width);
     cols.reverse();
     cols
 }
@@ -492,8 +493,8 @@ impl Peaks {
         });
         if !hit {
             self.misses += 1;
-            self.cols = (source.channels())
-                .map(|(c, summary)| columns(c, summary, wave, left, bpp, width))
+            self.cols = (source.channels_fine())
+                .map(|(c, summary, fine)| columns(c, summary, fine, wave, left, bpp, width))
                 .collect();
             let key = (
                 Arc::downgrade(sample),
@@ -1266,6 +1267,10 @@ impl AudioEditor {
         let cols = self.peaks.get(source, wave, left, bpp, n);
         let rows = wave_rows(f.value, cols.len() == 2);
         let mut mesh = Mesh::default();
+        // One quad a column at most; sized once, a following view's per-frame rebuild skips the growth copies.
+        let total: usize = cols.iter().map(Vec::len).sum();
+        mesh.vertices.reserve(4 * total);
+        mesh.indices.reserve(6 * total);
         for (col, &row) in cols.iter().zip(&rows) {
             for (i, &peak) in col.iter().enumerate() {
                 let beat = left + i as f64 * bpp;
@@ -1297,9 +1302,15 @@ impl AudioEditor {
         let seg = |i: usize| if on(i) || on(i + 1) { text } else { ink };
         curve(painter, f, axis, pts, max, LINE_PX * px, seg);
         let k = self.anim_scale(now);
+        // As in [`curve`]: a point whose circle cannot reach the painter's clip rect draws nothing.
+        let reach = painter.clip_rect();
         for (i, p) in pts.iter().enumerate() {
             let centre = pos2(axis.x(p.tick.into()), f.point_y(p.value, max));
             let r = m.u(POINT_R) * if on(i) { k } else { 1.0 };
+            if !Rect::from_center_size(centre, egui::Vec2::splat(2.0 * (r + 1.0))).intersects(reach)
+            {
+                continue;
+            }
             painter.circle_filled(centre, r, if on(i) { text } else { ink });
         }
         let Some(bx) = self.sel_box(f, axis, pts, sel, max) else {
@@ -1462,8 +1473,16 @@ fn curve(
     color: impl Fn(usize) -> Color32,
 ) {
     let at = |p: &Point| pos2(axis.x(p.tick.into()), f.point_y(p.value, max));
+    // A segment the painter's clip rect cannot reach draws nothing (the tessellator clips it away), so at close
+    // zoom the points outside the view are not turned into shapes at all; the rect grows by the stroke and a
+    // pixel of fringe, so a segment that can touch the view is always kept.
+    let reach = painter.clip_rect().expand(width + 1.0);
     for (i, w) in pts.windows(2).enumerate() {
-        painter.line_segment([at(&w[0]), at(&w[1])], Stroke::new(width, color(i)));
+        let (a, z) = (at(&w[0]), at(&w[1]));
+        if a.x.max(z.x) < reach.left() || a.x.min(z.x) > reach.right() {
+            continue;
+        }
+        painter.line_segment([a, z], Stroke::new(width, color(i)));
     }
     if let Some(last) = pts.last() {
         let a = at(last);

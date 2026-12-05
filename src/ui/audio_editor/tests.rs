@@ -398,11 +398,11 @@ fn waveform_columns_are_the_peaks_mirrored_for_a_reversed_sample() {
     // 2 frames a column: 1 frame a beat, half a beat a column.
     let w = Wave::new(8, 1, 60.0, 0.5, 1.0, false);
     assert_eq!(
-        columns(&ramp, &[], w, 0.0, 2.0, 4),
+        columns(&ramp, &[], &[], w, 0.0, 2.0, 4),
         [(0.0, 1.0), (2.0, 3.0), (4.0, 5.0), (6.0, 7.0)]
     );
     assert_eq!(
-        columns(&ramp, &[], w, 1.0, 2.0, 2),
+        columns(&ramp, &[], &[], w, 1.0, 2.0, 2),
         peaks(&ramp, &[], 2.0, 1.0, 2)
     );
     let rev = Wave {
@@ -410,12 +410,12 @@ fn waveform_columns_are_the_peaks_mirrored_for_a_reversed_sample() {
         ..w
     };
     assert_eq!(
-        columns(&ramp, &[], rev, 0.0, 2.0, 4),
+        columns(&ramp, &[], &[], rev, 0.0, 2.0, 4),
         [(6.0, 7.0), (4.0, 5.0), (2.0, 3.0), (0.0, 1.0)]
     );
     // Past the end: nothing (the editor clips to the sample's extent).
-    assert_eq!(columns(&ramp, &[], rev, 2.0, 2.0, 4)[3], (0.0, 0.0));
-    assert_eq!(columns(&ramp, &[], w, 2.0, 2.0, 4)[3], (0.0, 0.0));
+    assert_eq!(columns(&ramp, &[], &[], rev, 2.0, 2.0, 4)[3], (0.0, 0.0));
+    assert_eq!(columns(&ramp, &[], &[], w, 2.0, 2.0, 4)[3], (0.0, 0.0));
 }
 
 #[test]
@@ -1742,4 +1742,48 @@ fn a_second_finger_cancels_a_stretch_drag() {
     fresh.run(vec![]);
     assert_ne!(rig.ed.handle.unwrap().center(), handle);
     assert_eq!(rig.ed.handle, fresh.ed.handle);
+}
+
+#[test]
+fn columns_with_the_fine_summary_equal_columns_without_it_as_the_view_follows() {
+    use honeydew_audio::sample_edit::{summarize, summarize_fine};
+    // A 60 s sample's frames (the follow bench's content), read at close-zoom column widths while `left`
+    // slides four ticks a frame, as follow moves it: with the fine summary the columns are the very ones the
+    // ends' frame scan gives, at every step (FIX-ZOOM-LAG).
+    let frames = 60 * 44100usize;
+    let samples: Vec<f32> = (0..frames)
+        .map(|i| {
+            let t = i as f32 / 44100.0;
+            (0.6 + 0.4 * (t * 0.7).sin())
+                * (0.5 * (t * 220.0 * std::f32::consts::TAU).sin()
+                    + 0.3 * (t * 441.0 * std::f32::consts::TAU).sin()
+                    + 0.2 * (t * 1230.0 * std::f32::consts::TAU).sin())
+        })
+        .collect();
+    let summary = summarize(&samples);
+    let fine = summarize_fine(&samples);
+    let wave = Wave {
+        frames,
+        per_beat: 22050.0,
+        reversed: false,
+    };
+    for wave in [
+        wave,
+        Wave {
+            reversed: true,
+            ..wave
+        },
+    ] {
+        for &bpp in &[1.0 / 1600.0, 1.0 / 512.0, 1.0 / 128.0] {
+            for step in 0..40 {
+                let left = 3.0 + f64::from(step) * (4.0 / 128.0);
+                assert_eq!(
+                    columns(&samples, &summary, &fine, wave, left, bpp, 400),
+                    columns(&samples, &summary, &[], wave, left, bpp, 400),
+                    "step {step}, bpp {bpp}, reversed {}",
+                    wave.reversed
+                );
+            }
+        }
+    }
 }

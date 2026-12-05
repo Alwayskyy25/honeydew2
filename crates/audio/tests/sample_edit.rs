@@ -333,3 +333,60 @@ fn frame_at_clamps_negative_and_non_finite_input_to_frame_0() {
     assert_eq!(f(0.0, 0.0, 1.0), 0, "0 / 0");
     assert_eq!(f(1.0, 120.0, 0.0), 0, "speed 0");
 }
+
+#[test]
+fn peaks_fine_equals_peaks_at_every_zoom_and_offset() {
+    use honeydew_audio::sample_edit::{peaks_fine, summarize_fine};
+    // Deterministic pseudo-random frames (an LCG), long enough for every summary level to matter.
+    let mut state = 0x2545_0000u32;
+    let mut next = move || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 8) as f32 / (1 << 24) as f32 * 2.0 - 1.0
+    };
+    let samples: Vec<f32> = (0..100_003).map(|_| next()).collect();
+    let summary = summarize(&samples);
+    let fine = summarize_fine(&samples);
+    // (frames per column, first frame): sub-frame columns, the close-zoom band whose ends dominate, whole-block
+    // columns, far zoom, and offsets before, inside and past the sample.
+    let cases = [
+        (0.37, 0.0),
+        (1.0, 13.25),
+        (7.3, 999.9),
+        (40.0, 5_000.5),
+        (90.0, 31.75),
+        (172.0, 65_536.0),
+        (300.0, 257.0),
+        (700.0, 99_000.0),
+        (3_000.0, 123.4),
+        (20_000.0, 0.0),
+        (64.0, -500.5),
+        (128.0, 200_000.0),
+    ];
+    for (fpp, first) in cases {
+        let want = peaks(&samples, &summary, fpp, first, 300);
+        assert_eq!(
+            peaks_fine(&samples, &summary, &fine, fpp, first, 300),
+            want,
+            "fine summary, fpp {fpp}, first {first}"
+        );
+        // No fine summary at all, and one too short to cover the ends: the frames are read, same result.
+        assert_eq!(
+            peaks_fine(&samples, &summary, &[], fpp, first, 300),
+            want,
+            "no fine summary, fpp {fpp}, first {first}"
+        );
+        assert_eq!(
+            peaks_fine(&samples, &summary, &fine[..7], fpp, first, 300),
+            want,
+            "short fine summary, fpp {fpp}, first {first}"
+        );
+        // No coarse summary either: the fine one alone still gives the frames' own peaks.
+        assert_eq!(
+            peaks_fine(&samples, &[], &fine, fpp, first, 300),
+            want,
+            "no coarse summary, fpp {fpp}, first {first}"
+        );
+    }
+    // Nothing to draw: no columns.
+    assert!(peaks_fine(&samples, &summary, &fine, 100.0, 0.0, 0).is_empty());
+}

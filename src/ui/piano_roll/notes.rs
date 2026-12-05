@@ -1142,6 +1142,10 @@ impl GhostKey {
             (hash.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95)
         }
         fn event(hash: u64, e: &Event) -> u64 {
+            // An event's fields packed into one or two words (each field at its own bits, the kind at a bit of
+            // its own), so a field still changes the fold exactly as mixing the fields one by one did — the fold
+            // runs every frame over every event in the song, and at seven mixes a note it cost more than the
+            // paint it guards on a big song (FIX-ZOOM-LAG).
             match *e {
                 Event::Note {
                     pos,
@@ -1151,13 +1155,13 @@ impl GhostKey {
                     pan,
                     slide,
                 } => {
-                    let hash = mix(hash, 0);
-                    let hash = mix(hash, u64::from(pos));
-                    let hash = mix(hash, len_beats.to_bits());
-                    let hash = mix(hash, u64::from(key));
-                    let hash = mix(hash, u64::from(velocity));
-                    let hash = mix(hash, u64::from(pan));
-                    mix(hash, slide as u64)
+                    let packed = u64::from(pos)
+                        | u64::from(key) << 32
+                        | u64::from(velocity) << 40
+                        | u64::from(pan) << 48
+                        | (slide as u64) << 56
+                        | 1 << 63;
+                    mix(mix(hash, packed), len_beats.to_bits())
                 }
                 Event::Drum {
                     pos,
@@ -1168,24 +1172,22 @@ impl GhostKey {
                     value,
                     repeat,
                 } => {
-                    let hash = mix(hash, 1);
-                    let hash = mix(hash, u64::from(pos));
-                    let hash = mix(hash, len_beats.to_bits());
-                    let hash = mix(hash, u64::from(pad));
-                    let hash = mix(hash, u64::from(velocity));
-                    let hash = mix(hash, u64::from(pan));
-                    let hash = mix(hash, u64::from(value));
-                    mix(hash, u64::from(repeat))
+                    let packed = u64::from(pos)
+                        | u64::from(pad) << 32
+                        | u64::from(velocity) << 40
+                        | u64::from(pan) << 48
+                        | 1 << 60;
+                    let hash = mix(hash, packed);
+                    let hash = mix(hash, u64::from(value) | u64::from(repeat) << 16);
+                    mix(hash, len_beats.to_bits())
                 }
                 Event::Automation {
                     pos,
                     value,
                     control,
                 } => {
-                    let hash = mix(hash, 2);
-                    let hash = mix(hash, u64::from(pos));
-                    let hash = mix(hash, u64::from(value.to_bits()));
-                    mix(hash, control as u64)
+                    let packed = u64::from(pos) | (control as u64) << 32 | 2 << 60;
+                    mix(mix(hash, packed), u64::from(value.to_bits()))
                 }
                 Event::Envelope {
                     pos,
@@ -1193,11 +1195,9 @@ impl GhostKey {
                     value,
                     control,
                 } => {
-                    let hash = mix(hash, 3);
-                    let hash = mix(hash, u64::from(pos));
-                    let hash = mix(hash, env_param as i64 as u64);
-                    let hash = mix(hash, u64::from(value.to_bits()));
-                    mix(hash, control as u64)
+                    let packed = u64::from(pos) | (env_param as i64 as u64) << 32;
+                    let rest = u64::from(value.to_bits()) | (control as u64) << 32 | 3 << 40;
+                    mix(mix(hash, packed), rest)
                 }
             }
         }

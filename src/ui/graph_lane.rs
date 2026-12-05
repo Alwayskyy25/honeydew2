@@ -607,8 +607,10 @@ pub fn spacer_wave(
     let fpp = frames as f64 / shown as f64;
     let rows = wave_rows(spacer, wave.summary.len() > 1);
     let mut mesh = Mesh::default();
-    for ((samples, summary), &row) in wave.channels().zip(&rows) {
-        let cols = columns(samples, summary, fit, 0.0, fpp, shown);
+    mesh.vertices.reserve(4 * shown * wave.summary.len());
+    mesh.indices.reserve(6 * shown * wave.summary.len());
+    for ((samples, summary, fine), &row) in wave.channels_fine().zip(&rows) {
+        let cols = columns(samples, summary, fine, fit, 0.0, fpp, shown);
         for (i, peak) in cols.into_iter().enumerate() {
             add_column(&mut mesh, x0 + i as f32 * px, peak, row, px, ink);
         }
