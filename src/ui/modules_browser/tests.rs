@@ -12,7 +12,6 @@ const SPEC: &[(&str, &[&str])] = &[
             "3x Osc",
             "DW Sampler",
             "GMSynth",
-            "Harmor",
             "MiniSynth",
             "Slicer",
             "SoundFont Player",
@@ -179,7 +178,6 @@ fn every_current_effect_is_listed_once_and_legacy_ids_never() {
     let current: Vec<u16> = (params::modules().chain(&params::LEMON_MODULES))
         .chain([&params::DYNAMIC_EQ, &params::MODULATOR])
         .chain([&params::DE_ESSER, &params::DENOISE, &params::HALF_TIME])
-        .chain([&params::HARMOR_MODULE])
         .filter(|m| !m.legacy)
         .map(|m| m.id)
         .collect();
@@ -201,11 +199,10 @@ fn every_current_effect_is_listed_once_and_legacy_ids_never() {
 }
 
 /// The SYNTH rows' module ids by display name.
-const SYNTH_IDS: [(&str, u16); 9] = [
+const SYNTH_IDS: [(&str, u16); 8] = [
     ("3x Osc", 39),
     ("DW Sampler", 1),
     ("GMSynth", 2),
-    ("Harmor", honeydew_audio::harmor::HARMOR),
     ("MiniSynth", 0),
     ("Slicer", 33),
     ("SoundFont Player", 52),
@@ -215,11 +212,10 @@ const SYNTH_IDS: [(&str, u16); 9] = [
 
 #[test]
 fn where_no_instrument_goes_the_list_leaves_out_instrument_the_synths_and_the_note_effects() {
-    // Each row picks its module; the actions are their own. (Harmor's row is a module entry, the
-    // others are synths: the name is what picks the row.)
+    // Each row picks its module; the actions are their own.
     for (name, id) in SYNTH_IDS {
         let entry = rows(name).into_iter().find_map(|r| match r {
-            Row::Item(e) if e.name() == name => Some(e),
+            Row::Item(e @ Entry::Synth(_)) => Some(e),
             _ => None,
         });
         let entry = entry.unwrap_or_else(|| panic!("{name} not listed"));
@@ -958,7 +954,7 @@ fn top_level_lists_the_actions_then_the_instruments_then_the_effects_each_by_typ
             "Randomizer",
             "Scale",
             "Arpeggiator",
-            // Honeydew's own: 1002 … 1009, then the built-in plugin.
+            // Honeydew's own: 1002 … 1008, then the built-in plugin.
             "Lemon Reverb",
             "Lemon Limiter",
             "Dynamic EQ",
@@ -966,7 +962,6 @@ fn top_level_lists_the_actions_then_the_instruments_then_the_effects_each_by_typ
             "De-esser",
             "Denoise",
             "Half Time",
-            "Harmor",
             "Lemon Balance",
             "Lemon Chorus",
             "Lemon Delay",

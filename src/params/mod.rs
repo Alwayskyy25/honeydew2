@@ -12,7 +12,6 @@ mod dynamic_eq;
 mod effects;
 mod effects_24_51;
 mod half_time;
-mod harmor;
 #[cfg(test)]
 mod inst_rows;
 #[cfg(test)]
@@ -40,8 +39,6 @@ pub use effects_24_51::snap_echo_delay;
 pub(crate) use effects_24_51::{arp_pattern, arp_steps};
 /// Half Time, Honeydew's own effect (`honeydew_audio::half_time`).
 pub use half_time::MODULE as HALF_TIME;
-/// The Harmor instrument, Honeydew's own (`honeydew_audio::harmor`).
-pub use harmor::MODULE as HARMOR_MODULE;
 pub(crate) use instruments::GMSYNTH_WAVESHAPES;
 /// Lemon Studio's reverb and limiter, Honeydew's own effects (`honeydew_audio::lemon`).
 pub use lemon::MODULES as LEMON_MODULES;
@@ -321,14 +318,7 @@ pub fn module_spec(id: u16) -> Option<&'static ModuleSpec> {
         .chain(instruments())
         .chain(&PLUGINS)
         .chain(&LEMON_MODULES)
-        .chain([
-            &DYNAMIC_EQ,
-            &MODULATOR,
-            &DE_ESSER,
-            &DENOISE,
-            &HALF_TIME,
-            &HARMOR_MODULE,
-        ])
+        .chain([&DYNAMIC_EQ, &MODULATOR, &DE_ESSER, &DENOISE, &HALF_TIME])
         .find(|m| m.id == id)
 }
 

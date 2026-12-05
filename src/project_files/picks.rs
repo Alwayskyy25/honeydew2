@@ -38,19 +38,16 @@ pub const WAVESHAPES_FOLDER: &str = "GMSynthWaveshapes";
 pub(crate) const DW_SAMPLER: u16 = 1;
 pub(crate) const SLICER: u16 = 33;
 pub(crate) const THREE_OSC: u16 = 39;
-/// Harmor, whose loader names its sample in its `CSTM` like the Slicer's.
-pub(crate) const HARMOR: u16 = honeydew_audio::harmor::HARMOR;
 /// The SoundFont Player, whose loader names the file in its `SF2D`.
 pub(crate) const SOUNDFONT_PLAYER: u16 = 52;
 
 /// The file `name` is no preset but a file module `type_id`'s loader names in its `CSTM`: a DW program (`.dwp`, `.sfz`)
-/// or audio file for the DW Sampler, an audio file for the Slicer, 3x Osc or Harmor, a `.sf2` or `.sfz` for the
-/// SoundFont Player.
+/// or audio file for the DW Sampler, an audio file for the Slicer or 3x Osc, a `.sf2` or `.sfz` for the SoundFont Player.
 fn named_file(name: &Path, type_id: u16) -> bool {
     let audio = is_audio(name);
     match type_id {
         DW_SAMPLER => audio || is(name, DWP_EXT) || is(name, super::SFZ_EXT),
-        SLICER | THREE_OSC | HARMOR => audio,
+        SLICER | THREE_OSC => audio,
         SOUNDFONT_PLAYER => is_soundfont(name),
         _ => false,
     }

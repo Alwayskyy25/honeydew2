@@ -5,7 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::samples::{harmor_path, sampler_zones, shape_key};
+use super::samples::{sampler_zones, shape_key};
 use crate::flm::sf2d::Sf2d;
 use crate::panels::cstm::settings_from_cstm;
 use crate::params::{Role, module_spec};
@@ -15,7 +15,6 @@ use crate::song::{Channel, ModuleInstance, TimeSig};
 use honeydew_audio::dw_sampler::{DwSampler, DwZone};
 use honeydew_audio::dwp::Cstm;
 use honeydew_audio::gmsynth::{self, GmSynth};
-use honeydew_audio::harmor::{HARMOR, Harmor};
 use honeydew_audio::instrument::{Instrument, InstrumentModule};
 use honeydew_audio::minisynth::MiniSynth;
 use honeydew_audio::soundfont::SoundFontPlayer;
@@ -68,15 +67,6 @@ fn instrument(
             samples,
             origin,
         ))),
-        // Harmor: its `CSTM` `PATH`'s analysed image, built once by the sample cache; without it
-        // (or a file that is missing) the module is silent.
-        HARMOR => {
-            let image = harmor_path(module)
-                .and_then(|path| samples.harmor(&crate::sample_cache::SampleKey::of_path(&path)));
-            image.as_ref().map(Arc::as_ptr).hash(origin);
-            module.file.custom_data.hash(origin);
-            Some(Box::new(Harmor::new(sample_rate, image)))
-        }
         // A hosted plugin (desktop only); its instance outlives engines, so the build is by which plugin it is.
         PLUGIN_INSTRUMENT => {
             module.file.plugin.as_ref().map(|p| p.uid()).hash(origin);
@@ -238,127 +228,6 @@ mod tests {
         for (index, (param, &dsp)) in registry.iter().zip(&gmsynth::DEFAULTS).enumerate() {
             assert_eq!(dsp, param.default, "param {index} ({})", param.name);
         }
-    }
-
-    #[test]
-    fn harmor_defaults_match_the_registry() {
-        let registry = &module_spec(HARMOR).unwrap().params;
-        assert_eq!(registry.len(), honeydew_audio::harmor::PARAMS);
-        for (index, (param, &dsp)) in registry
-            .iter()
-            .zip(&honeydew_audio::harmor::DEFAULTS)
-            .enumerate()
-        {
-            assert_eq!(dsp, param.default, "param {index} ({})", param.name);
-        }
-    }
-
-    /// A 16-bit mono PCM WAV at 44.1 kHz of a decaying harmonic tone at `freq` (as in
-    /// `samples`' tests).
-    fn tone_wav(freq: f32, seconds: f32) -> Vec<u8> {
-        use std::f32::consts::TAU;
-        let frames = (44_100.0 * seconds) as usize;
-        let pcm: Vec<i16> = (0..frames)
-            .map(|i| {
-                let t = i as f32 / 44_100.0;
-                let v: f32 = (1..=8)
-                    .map(|k| (TAU * freq * k as f32 * t).sin() / k as f32 * (-t * 3.0).exp())
-                    .sum();
-                (v * 12_000.0) as i16
-            })
-            .collect();
-        let data: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
-        let mut bytes = b"RIFF".to_vec();
-        bytes.extend((36 + data.len() as u32).to_le_bytes());
-        bytes.extend(b"WAVEfmt ");
-        bytes.extend(16u32.to_le_bytes());
-        bytes.extend(1u16.to_le_bytes());
-        bytes.extend(1u16.to_le_bytes());
-        bytes.extend(44_100u32.to_le_bytes());
-        bytes.extend(88_200u32.to_le_bytes());
-        bytes.extend(2u16.to_le_bytes());
-        bytes.extend(16u16.to_le_bytes());
-        bytes.extend(b"data");
-        bytes.extend((data.len() as u32).to_le_bytes());
-        bytes.extend(data);
-        bytes
-    }
-
-    /// A song whose channel 1 holds a Harmor naming `path` in its `CSTM` (none for `None`), with
-    /// its samples loaded through `read`.
-    fn harmor_song(
-        path: Option<ContentPath>,
-        read: &crate::sample_cache::Reader<'_>,
-    ) -> (crate::song::Song, SampleCache) {
-        let mut song = crate::song::Song::default();
-        song.add_channel(crate::song::ChannelKind::Synth(
-            crate::song::SynthKind::MiniSynth,
-        ));
-        let id = song.channels[1].rack.add(HARMOR);
-        let module = song.channels[1].rack.get_mut(id).unwrap();
-        if let Some(path) = path {
-            let picked = std::path::Path::new("tone.wav");
-            crate::project_files::load_pick(module, picked, &[], Some(path)).unwrap();
-        }
-        let mut samples = SampleCache::default();
-        samples.load(&song, read);
-        (song, samples)
-    }
-
-    #[test]
-    fn harmor_plays_the_sample_its_cstm_path_names() {
-        let path = app_path("My Samples/Tone.wav");
-        let bytes = tone_wav(220.0, 0.5);
-        let (song, samples) = harmor_song(Some(path.clone()), &|_| Some(bytes.clone()));
-        // The load analysed the sample into its image; the decoded sample itself is dropped.
-        let key = SampleKey::of_path(&path);
-        let image = samples.harmor(&key).expect("analysed at load");
-        assert_eq!(image.root, 57, "A3");
-        assert!(samples.get(&key).is_none());
-        assert_eq!(samples.missing().count(), 0);
-        let module = (song.channels[1].rack.modules.iter())
-            .find(|m| m.type_id == HARMOR)
-            .unwrap();
-        let mut built = instrument(
-            &song.channels[1],
-            module,
-            44_100.0,
-            &samples,
-            Default::default(),
-            &mut DefaultHasher::new(),
-        )
-        .unwrap();
-        built.note_on(57, 1.0, 0.5);
-        assert!(built.active());
-        let (mut left, mut right) = (vec![0.0; 22_050], vec![0.0; 22_050]);
-        let context = ProcessContext {
-            sample_rate: 44_100.0,
-            tempo_bpm: 120.0,
-            start_beat: 0.0,
-            playing: false,
-        };
-        built.process(&mut left, &mut right, context);
-        let peak = left.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
-        assert!(peak > 0.05, "the sample sounds (peak {peak})");
-    }
-
-    #[test]
-    fn a_harmor_without_a_sample_is_silent() {
-        let (song, samples) = harmor_song(None, &|_| None);
-        let module = (song.channels[1].rack.modules.iter())
-            .find(|m| m.type_id == HARMOR)
-            .unwrap();
-        let mut built = instrument(
-            &song.channels[1],
-            module,
-            44_100.0,
-            &samples,
-            Default::default(),
-            &mut DefaultHasher::new(),
-        )
-        .unwrap();
-        built.note_on(57, 1.0, 0.5);
-        assert!(!built.active());
     }
 
     /// A song whose channel 1 is a 3x Osc, its `CSTM` `PATH` naming `path` (none for `None`) as the sample picker writes

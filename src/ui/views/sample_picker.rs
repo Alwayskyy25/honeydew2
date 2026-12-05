@@ -243,9 +243,6 @@ pub(super) enum PickFor {
     /// A Slicer at this Sensitivity: the loop's slices, which the slice memo keeps by the loop's `Arc`, the one the
     /// app's cache takes ([`slices`]).
     Slicer(f32),
-    /// A Harmor: its image, analysed from the decode on the worker, the one the app's cache takes
-    /// ([`SampleCache::load_harmor`]).
-    Harmor,
 }
 
 /// Decodes a picked file's `bytes` (empty for ours, which render from code) as the sample `key` ([`sample_key`]), or
@@ -297,13 +294,10 @@ pub(super) fn decode_pick(
             samples.render_slot(&slot, &read);
         }
         (Some(PickFor::Slicer(sens)), Some(wave)) => drop(slices(&wave.data, sens)),
-        (Some(PickFor::Harmor), Some(_)) => samples.load_harmor(key.clone(), &read),
         _ => {}
     }
     let error = match bytes {
-        _ if wave.is_some() || samples.shape(&key).is_some() || samples.harmor(&key).is_some() => {
-            None
-        }
+        _ if wave.is_some() || samples.shape(&key).is_some() => None,
         Err(err) => Some(err),
         Ok(bytes) => streamed.unwrap_or_else(|| decode(&bytes).err().map(|err| format!("{err:?}"))),
     };
@@ -842,9 +836,6 @@ pub fn show_module(
     // picks in the strip and loads the last one on its close.
     let shape = type_id == three_osc::TYPE_ID;
     let into = |song: &Song, path: &Path, files: &ProjectFiles| {
-        if type_id == honeydew_audio::harmor::HARMOR {
-            return Some(PickFor::Harmor);
-        }
         slicer_pick(song.find_module(channel, module)?, path, files)
     };
     let (path, decoded) = match pick(state, ui, app, make, (!shape, shape, Some(type_id)), into) {

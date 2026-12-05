@@ -50,7 +50,7 @@ use crate::icons::{IconId, draw_icon};
 use crate::metrics::{FontSize, Metrics};
 use crate::midi::links;
 use crate::panels::inst::soundfont_player::{self, Press, SoundFonts};
-use crate::panels::inst::{harmor, slicer, three_osc};
+use crate::panels::inst::{slicer, three_osc};
 use crate::panels::{self, PanelState, cstm};
 use crate::params::{COMMON_PARAMS, ParamSpec, Role, module_spec};
 use crate::project_files::PresetSource;
@@ -183,8 +183,6 @@ pub fn ui_height(type_id: u16) -> Option<f32> {
         honeydew_audio::modulator::MODULATOR => 8.5,
         honeydew_audio::de_esser::DE_ESSER | honeydew_audio::denoise::DENOISE => 7.5,
         honeydew_audio::half_time::HALF_TIME => 6.0,
-        // Honeydew's own instrument, card-sized like the Slicer's, whose panel it is modelled on.
-        honeydew_audio::harmor::HARMOR => 8.5,
         _ => return None,
     })
 }
@@ -195,15 +193,6 @@ pub fn module_name(type_id: u16) -> &'static str {
         .map(|s| s.display_name)
         .or_else(|| instrument(type_id).map(SynthKind::label))
         .unwrap_or("")
-}
-
-/// A Harmor's numbered name, "Harmor 2", from the number stored in its `CSTM` — its identity in
-/// the song, given at its creation. `None` for another module, or a Harmor without a number.
-fn harmor_label(module: &ModuleInstance) -> Option<String> {
-    (module.type_id == harmor::TYPE_ID)
-        .then(|| crate::audio_engine::samples::harmor_number(module))
-        .flatten()
-        .map(|n| format!("Harmor {n}"))
 }
 
 /// The instrument of module type `type_id`, `None` for an effect or an unknown type.
@@ -1274,9 +1263,6 @@ pub struct RackActions {
     pub builder: Option<i32>,
     /// Issue #68: a Lemon card's full screen button: show the editor of the module with this instance id full screen.
     pub lemon_full: Option<i32>,
-    /// A Harmor card's full screen button: show its panel full screen, the Lemon editor's way
-    /// ([`crate::ui::views::harmor_editor`]).
-    pub harmor_full: Option<i32>,
     /// A Honeydew change (#183, #184): a tap on a send row's target name: make the channel with this id current, whose rack the
     /// open rack then shows.
     pub open_channel: Option<i32>,
@@ -1423,14 +1409,9 @@ pub struct RackPanel {
     soundfont_phone: Option<(f32, bool)>,
     /// The pointer was over a Lemon card's editor last frame: the wheel is the editor's, not the rack's.
     lemon_wheel: bool,
-    /// The pointer was over a Harmor card's image last frame: the wheel zooms it, not the rack's scroll.
-    harmor_wheel: bool,
     /// Issue #68: the Lemon card (channel index, instance id) whose editor shows full screen, which drives it: the card
     /// shows its last frame meanwhile.
     pub lemon_full: Option<(usize, i32)>,
-    /// The Harmor card (channel index, instance id) whose panel shows full screen, which drives it: the card's
-    /// body is left blank meanwhile.
-    pub harmor_full: Option<(usize, i32)>,
     /// The rack tab's centre height in points ([`crate::ui::main_screen::rack_tab_pill`]): a side rack's collapse tab
     /// sits there. The host sets it each frame.
     pub tab_y: f32,
@@ -1614,10 +1595,12 @@ impl RackPanel {
         };
         let scroll_id = ui.id().with("rack");
         if held.is_none() {
-            // Over a Lemon card's editor or a Harmor's image the wheel is theirs.
-            let over =
-                std::mem::take(&mut self.lemon_wheel) | std::mem::take(&mut self.harmor_wheel);
-            let wheel = if over { Rect::NOTHING } else { rect };
+            // Over a Lemon card's editor the wheel is the editor's.
+            let wheel = if std::mem::take(&mut self.lemon_wheel) {
+                Rect::NOTHING
+            } else {
+                rect
+            };
             let zones = Zones {
                 touch: [Rect::NOTHING, rect],
                 wheel_scroll: wheel,
@@ -2270,13 +2253,7 @@ impl RackPanel {
             actions.step_preset = Some((id, edits.step));
         }
         if edits.full {
-            // The full screen button is a Lemon editor's or a Harmor panel's; a module is
-            // never both.
-            if type_id == harmor::TYPE_ID {
-                actions.harmor_full = Some(id);
-            } else {
-                actions.lemon_full = Some(id);
-            }
+            actions.lemon_full = Some(id);
         }
         let ccs = edits.ccs.into_iter().map(|(param, value)| ParamChange {
             channel: index,
@@ -2367,10 +2344,8 @@ impl RackPanel {
             _ => None,
         };
         // Issue #68: a Lemon card showing its editor has the full screen button in that cell.
-        // A Harmor card has it too: its panel full screen is the big IMG view to work in.
         let full = lemon.is_some() && crate::plugins::lemon_open(self.channel_id, id).is_some();
-        let harmor = module.type_id == harmor::TYPE_ID;
-        let has_popout = window.is_some() || full || harmor;
+        let has_popout = window.is_some() || full;
         let preset = module.file.preset_name.clone();
         let preset_w = preset_width(text_width(ui, &preset, m.font_id(FontSize::Pt10)) * ppp, u);
         let [
@@ -2433,15 +2408,13 @@ impl RackPanel {
         if r.clicked_by(eframe::egui::PointerButton::Secondary) || long || r.clicked() {
             self.dialog = Some((id, icon.center()));
         }
-        // Truncated, keeping 5 tail characters. A Harmor's is its numbered name.
+        // Truncated, keeping 5 tail characters.
         let label = if plugin {
-            module.title().to_owned()
-        } else if let Some(label) = harmor_label(module) {
-            label
+            module.title()
         } else {
-            module_name(module.type_id).to_owned()
+            module_name(module.type_id)
         };
-        let (label, font) = (label, m.font_id(FontSize::Pt12));
+        let (label, font) = (label.to_owned(), m.font_id(FontSize::Pt12));
         // A sidechain's source and a Modulator's target, by name: 10 pt in the channel colour, at the label cell's right
         // 0.5 U short of the preset button, in at most half the cell, or with a target what the title leaves of it.
         let source = (module.key_source())
@@ -2504,7 +2477,7 @@ impl RackPanel {
             }
             crate::ui::tooltip::tip(ui, popout, "Open editor", None);
         }
-        if full || harmor {
+        if full {
             let b = icon_button(base.with("full screen"), popout, IconId::Expand);
             edits.full = widgets::button(ui, cx, &b, true).clicked();
             crate::ui::tooltip::tip(ui, popout, "Full screen", None);
@@ -2546,48 +2519,11 @@ impl RackPanel {
                         pick: None,
                     });
                 }
-            } else if self.harmor_full == Some((self.channel, id)) {
-                // Its panel shows full screen and is driven there: the card's body is left
-                // blank meanwhile, as a Lemon card's is while its editor shows full screen
-                // (the same widgets in two layers in one frame is not egui's to allow).
-                widgets::display_area(ui, cx, content);
             } else {
                 self.body(ui, cx, content, module, ink, channel_kind, &mut edits);
             }
         }
         edits
-    }
-
-    /// The panel of the module `module_id` of the song's channel `index`, drawn in `rect`
-    /// (points): the full-screen Harmor editor's pass
-    /// ([`crate::ui::views::harmor_editor`]) — the same [`Self::body`] its card draws, in the
-    /// bigger rect, over the same panel state. What it changed, as [`RackActions`].
-    pub fn show_module(
-        &mut self,
-        ui: &mut Ui,
-        cx: &UiCtx,
-        rect: Rect,
-        index: usize,
-        channel: &mut Channel,
-        module_id: i32,
-    ) -> RackActions {
-        self.channel = index;
-        self.channel_id = channel.id;
-        panels::set_cc_links(ui.ctx(), links::links(&channel.file.cc_links));
-        let ink = channel_color(channel.hue, cx.theme).to_color32();
-        let channel_kind = if channel.kind == ChannelKind::AudioRecord {
-            1
-        } else {
-            2
-        };
-        let mut actions = RackActions::default();
-        let Some(module) = channel.rack.get_mut(module_id) else {
-            return actions;
-        };
-        let mut edits = CardEdits::default();
-        self.body(ui, cx, rect, module, ink, channel_kind, &mut edits);
-        self.absorb(&mut actions, index, module, edits);
-        actions
     }
 
     /// The module panel of built-in module `module` (of the channel [`Self::channel`]) in `content` (points). Adds what
@@ -2638,9 +2574,6 @@ impl RackPanel {
         }
         if module.type_id == slicer::TYPE_ID {
             slicer::wire(module, state);
-        }
-        if module.type_id == harmor::TYPE_ID {
-            harmor::wire(module, state);
         }
         // A DW Sampler whose samples are all missing reads "Sample not found or corrupted :(" where
         // its controls would be, as FL Studio Mobile's does, and takes no edits.
@@ -2720,10 +2653,6 @@ impl RackPanel {
             let asked = slicer::asks_for_loop(ui, id, module, state, content, u, &shown.settings);
             edits.sample = asked;
             edits.auto = slicer::auto_pressed(state, &shown.settings);
-        }
-        if module.type_id == harmor::TYPE_ID {
-            edits.sample = harmor::asks_for_sample(ui, module, state, &shown.settings);
-            self.harmor_wheel |= harmor::wheel_over(ui, module);
         }
         if soundfont {
             let fonts = &self.soundfonts;
@@ -3421,9 +3350,8 @@ fn common_dialog(
             let rows = layout::layout(&column, content, u);
             let row = |i: u32| layout::rect_of(&rows, i).expect("shown") / ppp;
             // The 12 pt title is taller than its row; it may spill over the dialog's padding, not out of it.
-            // A plugin module by its plugin's name, as its card; a Harmor by its numbered name.
-            let label = harmor_label(module).unwrap_or_else(|| module.title().to_owned());
-            dialog_title(&ui.painter_at(rect), cx, row(0), &label, text);
+            // A plugin module by its plugin's name, as its card.
+            dialog_title(&ui.painter_at(rect), cx, row(0), module.title(), text);
             let (mut changed, mut touch) = (Vec::new(), None);
             let linked = panels::cc_links(ui);
             for (&(index, spec), i) in COMMON.iter().zip(1..) {
