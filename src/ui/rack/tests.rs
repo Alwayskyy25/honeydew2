@@ -102,6 +102,17 @@ fn instruments_take_the_card_heights_of_their_table() {
     assert_eq!(module_name(6), "Distortion");
 }
 
+#[test]
+fn the_harmor_has_a_card_height_and_a_panel() {
+    // Harmor registers outside the two tables the heading test walks (it is neither an effect in
+    // `modules()` nor a SynthKind instrument), so name it here: without a height its card is its
+    // header alone and its panel body never shows (the owner's device, 2026-12-05).
+    let id = honeydew_audio::harmor::HARMOR;
+    assert_eq!(ui_height(id), Some(8.5));
+    assert!(crate::panels::panel_for(id).is_some());
+    assert_eq!(module_name(id), "Harmor");
+}
+
 // ---- geometry ----
 
 const U: f32 = 32.0;
