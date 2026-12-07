@@ -2773,13 +2773,16 @@ fn notes(
         false => (len as f32 * axis.beat_w).max(2.0 * px),
     };
     // Keys from the whole content, so that nothing shifts while the playlist scrolls, and the widest note, in one pass.
-    let (lo, hi, widest) = (clip.events.iter().filter_map(note))
-        .fold((u8::MAX, u8::MIN, 0.0_f32), |(lo, hi, w), (len, key, _)| {
-            (lo.min(key), hi.max(key), w.max(width(len)))
+    // The widest note's width is the width of the longest note (`width` grows with the length), so the pass
+    // tracks the length, not a width per note.
+    let (lo, hi, longest_len) = (clip.events.iter().filter_map(note))
+        .fold((u8::MAX, u8::MIN, 0.0_f64), |(lo, hi, l), (len, key, _)| {
+            (lo.min(key), hi.max(key), l.max(len))
         });
     let Some(lp) = clip.loop_ticks().filter(|_| lo <= hi) else {
         return;
     };
+    let widest = width(longest_len);
     let seen = painter.clip_rect();
     // A note that starts before the view reaches into it by its width, at most a loop pass: it is cut at its pass's end.
     // A held note of a take outgrows the view as it records, and stays drawn while any of it shows (issue #26).
