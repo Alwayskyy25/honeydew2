@@ -2058,17 +2058,28 @@ impl PianoRoll {
                 ink.gamma_multiply(GHOST_ALPHA),
             );
         }
-        for pass in [false, true] {
-            for (e, _) in events
-                .iter()
-                .zip(&self.selected)
-                .filter(|(_, s)| **s == pass)
-            {
-                let (Some((pos, len, _)), Some(v)) = (note(e), prop.get(e)) else {
-                    continue;
-                };
-                mark(pos, len, v, graph_lane::hit_color(&tints, prop, v, pass));
+        // One scan for what used to be two passes over every event: the unselected marks draw as
+        // they come, the selected ones are kept and drawn after (they lie on top, as the two passes
+        // drew them), and a note whose span cannot reach the value area is skipped on its raw ticks
+        // (the window is widened by two pixels) — `mark` still decides for the rest.
+        let (v0, v1) = (g.tick(values.left()), g.tick(values.right()));
+        let v_slack = 2.0 * BEAT / f64::from(g.beat_w) + 1.0;
+        let mut on_top: Vec<(f64, f64, u16)> = Vec::new();
+        for (e, &sel) in events.iter().zip(&self.selected) {
+            let (Some((pos, len, _)), Some(v)) = (note(e), prop.get(e)) else {
+                continue;
+            };
+            if len >= 0.0 && (pos + len < v0 - v_slack || pos > v1 + v_slack) {
+                continue;
             }
+            if sel {
+                on_top.push((pos, len, v));
+            } else {
+                mark(pos, len, v, graph_lane::hit_color(&tints, prop, v, false));
+            }
+        }
+        for (pos, len, v) in on_top {
+            mark(pos, len, v, graph_lane::hit_color(&tints, prop, v, true));
         }
         // The value under a dragging finger, on its cap's row ([`value_label`]).
         if let Some((p, v)) = touch {
@@ -2916,7 +2927,31 @@ fn paint_notes(
     );
     let ink = theme.colors.background.to_color32();
     let font = names.and(label_font(g, m));
+    // Cheap rejection in tick/key space before a rect is built for every event: the window is the
+    // painter's clip widened by two pixels and two rows, so every note the exact rect test below
+    // would draw survives it — the rect test still decides what is drawn; this only skips its cost
+    // for the far-off rest, which at close zoom is nearly every event of a long clip.
+    let window = (g.beat_w > 0.0 && g.row_h > 0.0).then(|| {
+        let t_slack = 2.0 * BEAT / f64::from(g.beat_w) + 1.0;
+        let k_lo = (f32::from(TOP_KEY) - (clip.bottom() + 2.0 * g.row_h - g.origin.y) / g.row_h)
+            .ceil() as i32;
+        let k_hi = (f32::from(TOP_KEY) + 1.0 - (clip.top() - 2.0 * g.row_h - g.origin.y) / g.row_h)
+            .floor() as i32;
+        (
+            g.tick(clip.left()) - t_slack,
+            g.tick(clip.right()) + t_slack,
+            k_lo.max(0),
+            k_hi.min(i32::from(TOP_KEY)),
+        )
+    });
     for (i, e) in events.iter().enumerate() {
+        if let Some((t0, t1, k_lo, k_hi)) = window
+            && let Some((pos, len, key)) = note(e)
+            && len >= 0.0
+            && (pos + len < t0 || pos > t1 || i32::from(key) < k_lo || i32::from(key) > k_hi)
+        {
+            continue;
+        }
         if let Some(r) = g.note_rect(e).filter(|r| clip.intersects(*r)) {
             let fill = if selected.get(i) == Some(&true) {
                 pale

@@ -1236,8 +1236,8 @@ mod component {
             let (roll, song, opts) = (&mut self.roll, &mut self.song, self.opts);
             let mut last = Vec::new();
             let output = self.ctx.run(raw, |ctx| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
+                eframe::egui::CentralPanel::default()
+                    .frame(eframe::egui::Frame::NONE)
                     .show(ctx, |ui| last = roll.show(ui, RECT, &cx, song, &opts));
             });
             for action in std::mem::take(&mut last) {
@@ -4603,5 +4603,66 @@ mod grid {
             (0..128).filter(|&k| lit[k]).collect::<Vec<usize>>(),
             [40, 57, 127]
         );
+    }
+
+    #[test]
+    fn paint_notes_draws_the_same_cells_whatever_the_clip() {
+        // Notes across 512 beats and keys 30..100; the same scrolled close-zoom geometry painted
+        // under a full clip and under a small sub-clip must emit exactly the cells whose note rects
+        // reach the sub-clip (the tick/key pre-filter may only skip rects the exact test would drop).
+        let mut events = Vec::new();
+        for i in 0..4_000u32 {
+            let pos = (i * 512 * crate::song::PPQ) / 4_000;
+            events.push(n(pos, 240.0, 30 + (i % 70) as u8));
+        }
+        let selected = vec![false; events.len()];
+        let m = Metrics::from_pixels_per_point(1.0, DEFAULT_UI_SCALE);
+        let theme = theme_by_id(0);
+        let cx = UiCtx {
+            theme: &theme,
+            m: &m,
+        };
+        let g = Geom {
+            origin: pos2(-100.0 * 128.0, -20.0 * 16.0),
+            beat_w: 128.0,
+            row_h: 16.0,
+        };
+        let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1170.0, 600.0));
+        let sub = Rect::from_min_max(pos2(300.0, 150.0), pos2(700.0, 390.0));
+        let cells = |clip: Rect| -> Vec<Rect> {
+            let ctx = Context::default();
+            let out = ctx.run(RawInput::default(), |ctx| {
+                let p = ctx
+                    .layer_painter(LayerId::background())
+                    .with_clip_rect(clip);
+                paint_notes(&p, &g, (&events, &selected), &[], None, (RED, None), &cx);
+            });
+            (out.shapes.into_iter())
+                .filter_map(|s| match s.shape {
+                    Shape::Rect(r) => Some(r.rect),
+                    _ => None,
+                })
+                .collect()
+        };
+        let px = 1.0f32;
+        let cell = |r: Rect| {
+            Rect::from_min_max(
+                r.min,
+                pos2((r.right() - px).max(r.left() + px), r.bottom() - px),
+            )
+        };
+        let want: Vec<Rect> = (events.iter())
+            .filter_map(|e| g.note_rect(e))
+            .filter(|r| sub.intersects(*r))
+            .map(cell)
+            .collect();
+        assert!(!want.is_empty() && want.len() < events.len());
+        assert_eq!(cells(sub), want);
+        assert_eq!(cells(full).len(), {
+            (events.iter())
+                .filter_map(|e| g.note_rect(e))
+                .filter(|r| full.intersects(*r))
+                .count()
+        });
     }
 }
