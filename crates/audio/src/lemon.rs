@@ -329,4 +329,80 @@ mod tests {
         running.take_buffers(&mut built);
         assert_eq!(size(&running), reverb::RANGES[reverb::ROOM].1);
     }
+
+    /// Ring-audit regression (FIX-REVERB2-RING): the tank's worst reachable
+    /// settings — longest decay, strongest bass lift, no damping, smallest
+    /// room, deepest modulation — must still decay: the loop gain is the
+    /// -60 dB-over-decay-time law per circulation, and this pins that the
+    /// tail falls instead of sustaining or growing.
+    #[test]
+    fn worst_case_lemon_tail_decays_at_both_rates() {
+        for rate in [44_100.0f32, 48_000.0] {
+            let mut effect = AudioEffect::new(REVERB, rate).unwrap();
+            for (knob, v) in [
+                (reverb::DECAY, 1.0),
+                (reverb::BASS, 1.0),
+                (reverb::DAMPING, 1.0),
+                (reverb::HIGH_CUT, 1.0),
+                (reverb::ROOM, 0.0),
+                (reverb::DIFFUSION, 1.0),
+                (reverb::MOD_SPEED, 1.0),
+                (reverb::MOD_DEPTH, 1.0),
+            ] {
+                effect.set_parameter(1 + knob, v).unwrap();
+            }
+            let context = ProcessContext {
+                sample_rate: rate,
+                tempo_bpm: 120.0,
+                start_beat: 0.0,
+                playing: true,
+            };
+            let per = rate as usize;
+            let mut prof = Vec::new();
+            for sec in 0..24 {
+                let mut sum = 0.0f64;
+                for chunk in 0..per / 512 {
+                    let mut left = [0.0f32; 512];
+                    let mut right = [0.0f32; 512];
+                    if sec < 4 {
+                        for i in 0..512 {
+                            let t = (sec * per + chunk * 512 + i) as f32 / rate;
+                            let s = 0.09 * (std::f32::consts::TAU * 261.63 * t).sin()
+                                + 0.09 * (std::f32::consts::TAU * 329.63 * t).sin()
+                                + 0.09 * (std::f32::consts::TAU * 392.0 * t).sin();
+                            left[i] = s;
+                            right[i] = s;
+                        }
+                    }
+                    effect.process(&mut left, &mut right, context).unwrap();
+                    if sec >= 4 {
+                        sum += left
+                            .iter()
+                            .chain(&right)
+                            .map(|v| {
+                                assert!(v.is_finite(), "@{rate}");
+                                (v * v) as f64
+                            })
+                            .sum::<f64>();
+                    }
+                }
+                if sec >= 4 {
+                    prof.push((sum / (2.0 * per as f64)).sqrt());
+                }
+            }
+            assert!(prof[0] > 1e-3, "@{rate}: tail should sound, {}", prof[0]);
+            assert!(
+                prof[19] < prof[0] * 0.05,
+                "@{rate}: tail not decaying: {} -> {}",
+                prof[0],
+                prof[19]
+            );
+            assert!(
+                prof[19] < prof[9] * 0.5,
+                "@{rate}: tail flattening or growing late: {} -> {}",
+                prof[9],
+                prof[19]
+            );
+        }
+    }
 }

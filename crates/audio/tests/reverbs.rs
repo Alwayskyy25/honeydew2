@@ -120,3 +120,127 @@ fn reset_flushes_the_delay_network() {
         assert_eq!((l, r), (0.0, 0.0));
     }
 }
+
+/// Ring-audit regression (FIX-REVERB2-RING): the late network's worst reachable
+/// settings — longest decay, least damping, strongest bass lift, deepest
+/// modulation — must still decay: the mixing matrix is a lossless reflection,
+/// so stability rests entirely on every line gain staying below 1, and this
+/// test pins that the tails fall instead of sustaining or growing.
+#[test]
+fn worst_case_tails_decay_at_both_rates() {
+    fn pad(t: f32, phase: f32) -> f32 {
+        let freqs = [130.81f32, 196.0, 261.63, 329.63, 392.0, 523.25];
+        let mut s = 0.0;
+        for (i, f) in freqs.iter().enumerate() {
+            s += 0.09 * (std::f32::consts::TAU * f * t + phase * i as f32).sin();
+            s += 0.03 * (std::f32::consts::TAU * f * 2.0 * t + phase).sin();
+        }
+        s
+    }
+    fn tail_rms(id: u16, params: &[f32], rate: f32) -> Vec<f64> {
+        let mut st = ReverbState::new(id, params, rate);
+        st.prepare_block(120.0);
+        let excite = (6.0 * rate) as usize;
+        for i in 0..excite {
+            let t = i as f32 / rate;
+            st.process_frame(pad(t, 0.0), pad(t, 0.7));
+        }
+        let per = rate as usize;
+        let mut prof = Vec::new();
+        for _ in 0..24 {
+            let mut sum = 0.0f64;
+            for _ in 0..per {
+                let (l, r) = st.process_frame(0.0, 0.0);
+                assert!(l.is_finite() && r.is_finite(), "ID {id} @{rate}");
+                sum += (l * l + r * r) as f64;
+            }
+            prof.push((sum / (2.0 * per as f64)).sqrt());
+        }
+        prof
+    }
+    let worst: [(u16, Vec<f32>); 3] = [
+        (35, {
+            let mut p = defaults(35);
+            p[4] = 1.0;
+            p[3] = 0.0;
+            p[6] = 1.0;
+            p[14] = 1.0;
+            p[13] = 1.0;
+            p[16] = 1.0;
+            p
+        }),
+        (32, {
+            let mut p = defaults(32);
+            p[1] = 1.0;
+            p[7] = 0.0;
+            p[2] = 0.0;
+            p[13] = 1.0;
+            p[12] = 1.0;
+            p
+        }),
+        (12, {
+            let mut p = defaults(12);
+            p[1] = 1.0;
+            p[5] = 0.0;
+            p[2] = 0.0;
+            p[17] = 1.0;
+            p[20] = 1.0;
+            p[19] = 1.0;
+            p
+        }),
+    ];
+    for rate in [44_100.0f32, 48_000.0] {
+        for (id, params) in &worst {
+            let prof = tail_rms(*id, params, rate);
+            assert!(
+                prof[0] > 1e-3,
+                "ID {id} @{rate}: tail should sound, {}",
+                prof[0]
+            );
+            assert!(
+                prof[23] < prof[0] * 0.1,
+                "ID {id} @{rate}: tail not decaying: {} -> {}",
+                prof[0],
+                prof[23]
+            );
+            assert!(
+                prof[23] < prof[12],
+                "ID {id} @{rate}: tail flattening or growing late: {} -> {}",
+                prof[12],
+                prof[23]
+            );
+        }
+    }
+}
+
+/// The exact rack Reverb 2 settings of Spectre's "Arvezo Pad - Dreams" channel
+/// (decay 1.45 s): its tail must be long gone 12 s after the input stops — the
+/// module passes a ring fed into it but cannot sustain one itself.
+#[test]
+fn the_arvezo_rack_reverb_2_tail_dies_within_seconds() {
+    let params: [f32; 19] = [
+        1.0, 0.16, 0.0187, 0.5, 0.068, 1.0, 0.16, 0.8, 0.8, 0.3234691, 0.0, 0.0, 0.0, 0.0, 0.28,
+        0.5, 0.33, 0.2405, 0.5,
+    ];
+    for rate in [44_100.0f32, 48_000.0] {
+        let mut st = ReverbState::new(35, &params, rate);
+        st.prepare_block(128.0);
+        let per = rate as usize;
+        for i in 0..6 * per {
+            let t = i as f32 / rate;
+            let s = 0.05 * (std::f32::consts::TAU * 1881.42 * t).sin();
+            st.process_frame(s, s);
+        }
+        let mut last = 0.0f64;
+        for s in 0..12 {
+            let mut sum = 0.0f64;
+            for _ in 0..per {
+                let (l, r) = st.process_frame(0.0, 0.0);
+                sum += (l * l + r * r) as f64;
+            }
+            last = (sum / (2.0 * per as f64)).sqrt();
+            let _ = s;
+        }
+        assert!(last < 1e-9, "@{rate}: tail still sounding: {last}");
+    }
+}

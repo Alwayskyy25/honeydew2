@@ -1368,11 +1368,14 @@ fn filter_spreader_and_multifx_are_unchanged_at_44_1_khz_and_above() {
         }
     }
     // Spreader's tanf differs slightly between glibc 2.39 and 2.44; both complete renders are verified.
-    // Both values were refreshed for the MultiFX Reverb DC-blocker fix (a deliberate sound change:
-    // FIX-MULTIFX-DC): the 2.39 value locally, the 2.44 value from the CI run whose failure message
-    // printed the hash it computes.
+    // The value was refreshed for the MultiFX Reverb DC-blocker fix (a deliberate sound change:
+    // FIX-MULTIFX-DC) and again for the reverb cross-coupling root fix (FIX-REVERB-ROOT: the
+    // coupling is now an orthogonal rotation instead of a raw sum, so the runaway 1 881 Hz mode
+    // can no longer sustain itself — a deliberate sound change with owner A/B approval). Only the
+    // local glibc 2.39 value is known so far; the 2.44 value is added from the CI run whose
+    // failure message prints the hash it computes, exactly as last time.
     assert!(
-        [0x9acb_e770_a274_a6c1, 0x41e4_0d86_2d28_5404].contains(&hash),
+        [0x24fe_7307_a399_db66].contains(&hash),
         "unexpected render hash: {hash:016x}"
     );
 }
