@@ -263,6 +263,9 @@ pub struct HoneydewApp {
     last_action: Option<f64>,
     /// The audio commands queued so far ([`AudioLink::sent`]) and the egui time that count last moved.
     sent_at: (u64, f64),
+    /// The audio-priority UI shedding state ([`ShedState`]): how hard the playing screen is holding back its
+    /// redraws for the audio callback this session.
+    shed: ShedState,
     /// The audio editor's region op waiting to be saved (`app/audio_edit.rs`).
     audio_edit: Option<audio_edit::Pending>,
     /// The audio export rendering behind the busy screen (`app/export.rs`).
@@ -375,6 +378,7 @@ impl Default for HoneydewApp {
             reopen_at: 0.0,
             last_action: None,
             sent_at: (0, 0.0),
+            shed: ShedState::default(),
             audio_edit: None,
             export: None,
             export_abort: false,
@@ -2055,14 +2059,123 @@ fn rack_channel_picker(at: Option<usize>) -> Nav {
 /// #172: a phone redraws the playing song at most 60 times a second (not at every refresh of its 120 or 144 Hz screen),
 /// which leaves its CPU to the audio; input still redraws at once. Elsewhere at every refresh. `begun`: when the frame
 /// began.
-fn repaint_playing(ctx: &egui::Context, begun: os_plugkit::time::Instant, phone: bool) {
-    if !phone {
-        return ctx.request_repaint();
-    }
-    // The next frame is due a 60th of a second after this one began. egui takes its predicted frame time (a 60th) off
-    // a delay, so a delay of a 60th alone would be none.
-    let left = (1.0 / 60.0 - begun.elapsed().as_secs_f32()).max(0.0);
+///
+/// Stage-2 #1 (audio-priority shedding, FLM-style): while [`Shed::Off`], exactly the behaviour above. Under audio
+/// pressure ([`ShedState`]), the cap drops to 30, then 20 frames a second on every platform: the playhead moves
+/// coarser — as FL Studio Mobile's does at deep zoom — while the audio thread keeps its CPU. No audio path is
+/// touched; only how often the playing screen asks to redraw.
+fn repaint_playing(ctx: &egui::Context, begun: os_plugkit::time::Instant, phone: bool, shed: Shed) {
+    let cap = match shed {
+        Shed::Off if !phone => return ctx.request_repaint(),
+        Shed::Off => 60.0,
+        Shed::Light => 30.0,
+        Shed::Deep => 20.0,
+    };
+    // The next frame is due a `cap`th of a second after this one began. egui takes its predicted frame time off
+    // a delay, so the delay is padded by it, as the 60 Hz path always did.
+    let left = (1.0 / cap - begun.elapsed().as_secs_f32()).max(0.0);
     ctx.request_repaint_after_secs(left + ctx.input(|i| i.predicted_dt));
+}
+
+/// How hard the playing screen is shedding redraws to protect the audio callback ([`repaint_playing`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Shed {
+    #[default]
+    Off,
+    Light,
+    Deep,
+}
+
+impl Shed {
+    /// One stage calmer; [`Self::Off`] stays.
+    fn calmer(self) -> Self {
+        match self {
+            Shed::Deep => Shed::Light,
+            Shed::Light | Shed::Off => Shed::Off,
+        }
+    }
+}
+
+/// The shedding state machine: fed each drawn frame with the output snapshot's smoothed callback load
+/// ([`honeydew_audio::device::OutputSnapshot::cpu_load`], 1.0 = a callback lasting its whole buffer) and its
+/// underrun count. Load at or above [`SHED_LIGHT_LOAD`] sustained [`SHED_DWELL_S`] engages [`Shed::Light`]; at or
+/// above [`SHED_DEEP_LOAD`], or any new underrun while already shedding, [`Shed::Deep`]. A new underrun from
+/// [`Shed::Off`] engages Light at once — an underrun is the deadline already missed. Calm (load below
+/// [`SHED_CALM_LOAD`] and no new underrun for [`SHED_CALM_S`]) steps one stage down at a time, so the screen
+/// eases back instead of flapping between rates.
+#[derive(Clone, Copy, Debug, Default)]
+struct ShedState {
+    stage: Shed,
+    /// Egui time the load first reached the current stage's enter threshold; `None` while below it.
+    hot_since: Option<f64>,
+    /// Egui time the load last left the calm band (or an underrun last landed).
+    calm_since: Option<f64>,
+    /// The underrun count at the last update.
+    underruns: u64,
+}
+
+const SHED_LIGHT_LOAD: f32 = 0.80;
+const SHED_DEEP_LOAD: f32 = 0.95;
+const SHED_CALM_LOAD: f32 = 0.55;
+const SHED_DEEP_CALM_LOAD: f32 = 0.70;
+const SHED_DWELL_S: f64 = 0.4;
+const SHED_CALM_S: f64 = 2.0;
+
+impl ShedState {
+    /// One frame's reading; returns the stage in force for the repaint this frame asks for. `playing` false
+    /// resets to [`Shed::Off`]: shedding exists only to protect a rolling callback.
+    fn update(&mut self, now: f64, playing: bool, load: f32, underruns: u64) -> Shed {
+        if !playing {
+            *self = Self {
+                underruns,
+                ..Self::default()
+            };
+            return Shed::Off;
+        }
+        let new_underrun = underruns > self.underruns;
+        self.underruns = underruns;
+        if new_underrun {
+            self.calm_since = None;
+            self.stage = match self.stage {
+                Shed::Off => Shed::Light,
+                Shed::Light | Shed::Deep => Shed::Deep,
+            };
+            return self.stage;
+        }
+        let target = if load >= SHED_DEEP_LOAD {
+            Shed::Deep
+        } else if load >= SHED_LIGHT_LOAD {
+            Shed::Light
+        } else {
+            Shed::Off
+        };
+        if target == Shed::Off || self.stage == target {
+            self.hot_since = None;
+        } else {
+            let since = *self.hot_since.get_or_insert(now);
+            if now - since >= SHED_DWELL_S {
+                self.stage = target;
+                self.hot_since = None;
+            }
+        }
+        // The calm band sits a hysteresis step below the stage's own enter threshold, so a load hovering at a
+        // threshold holds its stage instead of flapping.
+        let calm_limit = match self.stage {
+            Shed::Off => 0.0,
+            Shed::Light => SHED_CALM_LOAD,
+            Shed::Deep => SHED_DEEP_CALM_LOAD,
+        };
+        if self.stage != Shed::Off && load < calm_limit {
+            let since = *self.calm_since.get_or_insert(now);
+            if now - since >= SHED_CALM_S {
+                self.stage = self.stage.calmer();
+                self.calm_since = None;
+            }
+        } else {
+            self.calm_since = None;
+        }
+        self.stage
+    }
 }
 
 /// One-time egui setup: the app font, and no built-in keyboard zoom (the UI scale replaces it).
@@ -2978,10 +3091,16 @@ impl HoneydewApp {
         match snapshot.filter(|s| !s.stream_failed) {
             Some(s) if playing || lit(&s) => {
                 let phone = cfg!(any(target_os = "android", target_os = "ios"));
-                repaint_playing(ctx, begun, phone)
+                let shed = self.shed.update(self.now, playing, s.cpu_load, s.underruns);
+                repaint_playing(ctx, begun, phone, shed)
             }
-            Some(s) if stirs(&s) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
-            _ => {}
+            Some(s) if stirs(&s) => {
+                self.shed.update(self.now, false, 0.0, s.underruns);
+                ctx.request_repaint_after(std::time::Duration::from_millis(50))
+            }
+            _ => {
+                self.shed.update(self.now, false, 0.0, self.shed.underruns);
+            }
         }
         #[cfg(debug_assertions)]
         self.icon_sheet(ctx, &metrics);
@@ -3034,6 +3153,42 @@ impl HoneydewApp {
 mod tests {
     use super::*;
     use crate::audio_link::testing::{Recorder, warnings};
+
+    /// Stage-2 #1: the shedding state machine engages on sustained load and on underruns, and eases back off
+    /// one stage at a time only after a calm dwell — never while stopped.
+    #[test]
+    fn shedding_engages_on_pressure_and_eases_off_when_calm() {
+        let mut shed = ShedState::default();
+        // Comfortable load: off, however long it runs.
+        for frame in 0..100 {
+            assert_eq!(shed.update(frame as f64 * 0.016, true, 0.40, 0), Shed::Off);
+        }
+        // A brief hot spike inside the dwell does not engage.
+        let mut shed = ShedState::default();
+        assert_eq!(shed.update(0.0, true, 0.90, 0), Shed::Off);
+        assert_eq!(shed.update(0.2, true, 0.90, 0), Shed::Off);
+        assert_eq!(shed.update(0.3, true, 0.40, 0), Shed::Off);
+        assert_eq!(shed.update(1.0, true, 0.40, 0), Shed::Off);
+        // Sustained load at the Light threshold engages Light after the dwell; Deep load escalates.
+        assert_eq!(shed.update(2.0, true, 0.85, 0), Shed::Off);
+        assert_eq!(shed.update(2.5, true, 0.85, 0), Shed::Light);
+        assert_eq!(shed.update(3.0, true, 0.99, 0), Shed::Light);
+        assert_eq!(shed.update(3.5, true, 0.99, 0), Shed::Deep);
+        // An underrun engages at once from Off, and deepens an engaged stage.
+        let mut shed = ShedState::default();
+        assert_eq!(shed.update(0.0, true, 0.10, 0), Shed::Off);
+        assert_eq!(shed.update(0.1, true, 0.10, 1), Shed::Light);
+        assert_eq!(shed.update(0.2, true, 0.10, 2), Shed::Deep);
+        // Calm below the Deep hysteresis band for the calm dwell steps down one stage, then the next.
+        assert_eq!(shed.update(1.0, true, 0.60, 2), Shed::Deep);
+        assert_eq!(shed.update(3.5, true, 0.60, 2), Shed::Light);
+        assert_eq!(shed.update(4.0, true, 0.40, 2), Shed::Light);
+        assert_eq!(shed.update(6.5, true, 0.40, 2), Shed::Off);
+        // Stopping resets at once, whatever the load says.
+        let mut shed = ShedState::default();
+        assert_eq!(shed.update(0.0, true, 0.10, 7), Shed::Light);
+        assert_eq!(shed.update(0.1, false, 0.99, 7), Shed::Off);
+    }
     use crate::metrics::DEFAULT_UI_SCALE;
     use crate::song::SynthKind;
     use crate::ui::keyboard_settings::PANEL_H;

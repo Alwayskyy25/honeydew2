@@ -607,6 +607,13 @@ impl Bank {
         }
     }
 
+    /// True when no slot is running. An unselected bank in this state passes every frame
+    /// through unchanged (each stopped slot returns its input), so a caller may skip
+    /// `process_frame` for it without changing the output.
+    pub(crate) fn is_rest(&self) -> bool {
+        self.slots.iter().all(|slot| !slot.running)
+    }
+
     /// The controls for a block of `frames` frames at `tempo_bpm`, starting at song beat `start_beat` (negative:
     /// none, so the LFO runs on from its stored phase).
     pub(crate) fn prepare_block(

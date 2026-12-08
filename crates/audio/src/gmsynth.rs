@@ -117,6 +117,15 @@ const FILTER_TABLE_LEN: usize = 65_536;
 const STAGES: usize = 8;
 /// Soft clip x/(1 + 0.05|x|) at the filter input.
 const CLIP: f32 = 0.05;
+/// Coefficient hold (waiver optimisation): the filter law is re-evaluated at most every
+/// COEF_HOLD_MAX + 1 samples per voice, and immediately whenever the cutoff has moved far
+/// enough from the held evaluation's cutoff that the table axis (see [`FilterTable::at`]) has
+/// travelled more than COEF_AXIS_TOL entries. The axis is exponential in the cutoff, so the
+/// tolerance is set in axis units at each evaluation; per-entry coefficient steps are tiny
+/// (≤ 1.5e-4), which bounds the held coefficients' error. The check is a pure function of the
+/// voice's own sample history, so any block split renders alike.
+const COEF_HOLD_MAX: u8 = 3;
+const COEF_AXIS_TOL: f32 = 1.0;
 
 /// The xorshift seed of the dither and phase generator, and the base seed of each voice's noise (our choice).
 const SEED: u32 = 0x2545_F491;
@@ -192,6 +201,15 @@ impl FilterTable {
         let t = x - j as f32;
         let ([a0, b0], [a1, b1]) = (self.0[j], self.0[j + 1]);
         (a0 + t * (a1 - a0), b0 + t * (b1 - b0))
+    }
+
+    /// How far the cutoff may move from `c` before the table axis has travelled
+    /// COEF_AXIS_TOL entries: x ∝ 2^(9.27c), so dx/dc = x·ln2·9.27 at `c`.
+    fn axis_tolerance(&self, c: f32) -> f32 {
+        let f = CUTOFF_HZ * (CUTOFF_OCTAVES * c).exp2();
+        let x = ((PEAK_SCALE * f + PEAK_OFFSET_HZ - AXIS_START_HZ) / AXIS_STEP_HZ)
+            .clamp(1.0, (FILTER_TABLE_LEN - 1) as f32);
+        COEF_AXIS_TOL / (x * (std::f32::consts::LN_2 * CUTOFF_OCTAVES))
     }
 }
 
@@ -343,6 +361,14 @@ struct Voice {
     table_b: usize,
     stages: [[f32; STAGES]; 2],
     noise: u32,
+    /// The held filter coefficients, the cutoff they were evaluated at, the movement in cutoff
+    /// units that keeps the table axis within COEF_AXIS_TOL of that evaluation, samples since
+    /// it, and whether they are valid yet.
+    coef_hold: [f32; 2],
+    coef_base: f32,
+    coef_tol: f32,
+    coef_age: u8,
+    coef_valid: bool,
 }
 
 impl Voice {
@@ -430,16 +456,31 @@ impl Voice {
                 .clamp(0.0, 1.0);
             let active = m > MOD_THRESHOLD;
             let (fm, ring) = (active && c.mod_kind == FM, active && c.mod_kind == RING);
+            let filter_mod_live = active && c.mod_kind == FILTER;
+            // Exact skips: B feeds the mix only through gain_b, FM's phase offset, Ring's
+            // multiplier or the Filter mod; A only through gain_a, FM or Ring. Where none of
+            // those apply the read's value cannot reach the output, so it is not taken (the
+            // phases still advance exactly as before).
+            let need_b = c.gain_b != 0.0 || fm || ring || filter_mod_live;
+            let need_a = c.gain_a != 0.0 || fm || ring;
             let (mut left, mut right, mut b0) = (0.0, 0.0, 0.0);
             for k in 0..c.copies {
-                let b = read(table_b, self.phase_b[k], dither);
+                let b = if need_b {
+                    read(table_b, self.phase_b[k], dither)
+                } else {
+                    0.0
+                };
                 // FM: A is read at φ_A + (B + 1)·m cycles.
                 let phase_a = if fm {
                     self.phase_a[k].wrapping_add(cycles((b + 1.0) * m))
                 } else {
                     self.phase_a[k]
                 };
-                let mut a = read(table_a, phase_a, dither);
+                let mut a = if need_a {
+                    read(table_a, phase_a, dither)
+                } else {
+                    0.0
+                };
                 if ring {
                     a *= 1.0 + 3.0 * m * b;
                 }
@@ -472,7 +513,26 @@ impl Voice {
                 + c.lfo_filter * lfo[i]
                 + filter_mod)
                 .clamp(0.0, 1.0);
-            let (a, b) = filter.at(cutoff);
+            // Coefficient hold: with no live Filter mod, reuse the last law evaluation while
+            // the cutoff stays within the axis tolerance of it (at most COEF_HOLD_MAX samples);
+            // a moving cutoff leaves the tolerance and re-evaluates at once.
+            let (a, b) = if filter_mod != 0.0 {
+                filter.at(cutoff)
+            } else if self.coef_valid
+                && self.coef_age < COEF_HOLD_MAX
+                && (cutoff - self.coef_base).abs() <= self.coef_tol
+            {
+                self.coef_age += 1;
+                (self.coef_hold[0], self.coef_hold[1])
+            } else {
+                let fresh = filter.at(cutoff);
+                self.coef_hold = [fresh.0, fresh.1];
+                self.coef_base = cutoff;
+                self.coef_tol = filter.axis_tolerance(cutoff);
+                self.coef_age = 0;
+                self.coef_valid = true;
+                fresh
+            };
             let feedback = c.resonance * b;
             let out_l = ladder(
                 &mut self.stages[0],
@@ -807,6 +867,10 @@ impl GmSynth {
             // FX 1 → FX 2 → FX 3 in series, then the master level and pan.
             let mut out = [bus[0][i], bus[1][i]];
             for (bank, &kind) in self.fx.iter_mut().zip(&self.fx_kinds) {
+                // An unselected bank at rest passes the frame through unchanged.
+                if kind.is_none() && bank.is_rest() {
+                    continue;
+                }
                 out = bank.process_frame(out, kind);
             }
             self.level += SMOOTHING * (c.level - self.level);
