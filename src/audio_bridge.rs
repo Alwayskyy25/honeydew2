@@ -22,6 +22,20 @@ pub struct SongAudioBridge {
     pub audio: AudioPlayback,
 }
 
+/// A stored value on its way into the engine at build: FL Studio Mobile saves some knob values outside the
+/// normalised range (a MultiFX param at −0.398, a bipolar value saved raw), and clamps them to the range when it
+/// loads the song. The engine's setters reject what is outside 0..=1, so an unclamped stored value would fail the
+/// whole song's build over one knob on one module — a silent channel's, in the song that found this. Build
+/// therefore clamps, exactly the setters' range; a value already inside it passes unchanged, bit for bit. A NaN
+/// has no place in the range and reads as its floor.
+fn stored_value(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 1.0)
+    }
+}
+
 /// A plugin effect module (desktop only), where its plugin runs: else it is left out and the sound passes.
 fn add_plugin_effect(
     audio: &mut AudioPlayback,
@@ -40,12 +54,12 @@ fn add_plugin_effect(
         .map_err(SongAudioError::Effect)?;
     for (index, value) in module.params.iter().copied().enumerate() {
         effect
-            .set_parameter(index, value)
+            .set_parameter(index, stored_value(value))
             .map_err(SongAudioError::Effect)?;
     }
     for (index, value) in module.common.0.into_iter().enumerate() {
         effect
-            .set_common_parameter(0x7fc0 + index as u16, value)
+            .set_common_parameter(0x7fc0 + index as u16, stored_value(value))
             .map_err(SongAudioError::Effect)?;
     }
     audio
@@ -71,7 +85,7 @@ impl SongAudioBridge {
                             instance_id: 0,
                             parameter_index: index as i32,
                         },
-                        value,
+                        stored_value(value),
                     )
                     .map_err(SongAudioError::Playback)?;
             }
@@ -101,12 +115,12 @@ impl SongAudioBridge {
                     .take(info.parameter_count)
                 {
                     effect
-                        .set_parameter(index, value)
+                        .set_parameter(index, stored_value(value))
                         .map_err(SongAudioError::Effect)?;
                 }
                 for (index, value) in module.common.0.into_iter().enumerate() {
                     effect
-                        .set_common_parameter(0x7fc0 + index as u16, value)
+                        .set_common_parameter(0x7fc0 + index as u16, stored_value(value))
                         .map_err(SongAudioError::Effect)?;
                 }
                 audio
@@ -140,7 +154,9 @@ impl SongAudioBridge {
                     continue;
                 };
                 // A MIDI CC (channel param ≥ 6) has no value in the song; it rests at 0.
-                let value = channel.param(song_target).unwrap_or(0.0);
+                // The value is a stored channel param, so it clamps like the build's ([`stored_value`]); a clip's
+                // automation values below are performance data and keep the strict check.
+                let value = stored_value(channel.param(song_target).unwrap_or(0.0));
                 valid_value(value)?;
                 if seen.insert(target) {
                     initial.push((target, value));
