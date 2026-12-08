@@ -15,6 +15,36 @@ const LATE_RIGHT_SECONDS: [f32; 4] = [0.0473, 0.0659, 0.0829, 0.1091];
 /// unity, so the decay, tone and density are unchanged.
 const DC_BLOCK_HZ: f32 = 10.0;
 
+/// The stability guard's window: input peaks and loop-output RMS are compared
+/// over 1 s windows, twelve at a time.
+const GUARD_WINDOW_SECONDS: f32 = 1.0;
+/// A window whose wet-input peak stays below this counts as silent input.
+const GUARD_IN_QUIET: f32 = 1e-4;
+/// The guard only drains a loop whose output RMS exceeds this; below it the
+/// residue is inaudible and left to decay (or sit) untouched.
+const GUARD_OUT_FLOOR: f32 = 3e-3;
+/// A silent-input tail whose later-half RMS maximum exceeds the earlier
+/// half's by this factor is growing — no healthy tail does that.
+const GUARD_GROWTH: f32 = 1.10;
+/// At high level even a flat tail is self-sustaining: a healthy tail's
+/// maxima always fall by more than this over the guard's span.
+const GUARD_FLAT: f32 = 0.99;
+/// The level above which the flat-tail rule applies.
+const GUARD_HIGH_FLOOR: f32 = 0.05;
+/// Per-drain attenuation of the late loop's state.
+const GUARD_DRAIN: f32 = 0.5;
+/// The fast arm: over just 3 s of silent input, a high-level tail that grows
+/// by this factor is unambiguously running away (the worst healthy tail
+/// measured anywhere in the stable region manages 0.90 — it only falls).
+const GUARD_FAST_GROWTH: f32 = 1.75;
+/// Per-drain attenuation when the fast arm or the watch drains the loop.
+const GUARD_DRAIN_HARD: f32 = 0.25;
+/// Once any arm has fired, the instance is known-unstable at its current
+/// settings: for this long the watch re-drains the loop whenever a silent
+/// window fails to fall by at least this factor from the previous one.
+const GUARD_WATCH_SECONDS: f32 = 30.0;
+const GUARD_WATCH_RATIO: f32 = 0.9;
+
 struct Ring {
     samples: Vec<f32>,
     cursor: usize,
@@ -109,6 +139,22 @@ pub struct MultiFxReverbState {
     diffusion: [Diffuser; 4],
     left: [LateLine; 4],
     right: [LateLine; 4],
+    /// Stability-guard window accumulators: the running peak of the wet input
+    /// and the running sum of squares of the late loop's own output over the
+    /// current window.
+    guard_win_in: f32,
+    guard_win_out_sq: f32,
+    /// Samples left in the current guard window.
+    guard_win_left: u32,
+    /// The last twelve closed windows' input peaks and output RMS, oldest first.
+    guard_hist_in: [f32; 12],
+    guard_hist_out: [f32; 12],
+    guard_hist_len: usize,
+    /// Samples of watch left after an arm fired (see GUARD_WATCH_SECONDS).
+    guard_watch: u32,
+    /// How many times the guard has drained the loop (diagnostic; cumulative
+    /// since construction, never reset).
+    pub(crate) drains: u32,
 }
 
 impl MultiFxReverbState {
@@ -147,6 +193,14 @@ impl MultiFxReverbState {
             diffusion,
             left: build_late(LATE_LEFT_SECONDS),
             right: build_late(LATE_RIGHT_SECONDS),
+            guard_win_in: 0.0,
+            guard_win_out_sq: 0.0,
+            guard_win_left: (GUARD_WINDOW_SECONDS * sample_rate).round().max(1.0) as u32,
+            guard_hist_in: [0.0; 12],
+            guard_hist_out: [0.0; 12],
+            guard_hist_len: 0,
+            guard_watch: 0,
+            drains: 0,
         };
         state.refresh(0.5, 0.5, sample_rate);
         // The late level starts at its target.
@@ -189,10 +243,121 @@ impl MultiFxReverbState {
         let right_taps = std::array::from_fn::<_, 4, _>(|index| self.right[index].read());
         let late_left = self.advance_branch(left_taps, right_taps, diffused, true);
         let late_right = self.advance_branch(right_taps, left_taps, diffused, false);
+        self.guard_track(input, late_left, late_right);
         (
             left + self.late_level * late_left,
             right + self.late_level * late_right,
         )
+    }
+
+    /// The stability guard. The late loop's 0.08 cross-branch coupling pushes
+    /// its worst-case modal gain past unity over a broad region of its
+    /// settings (measured: X = 0.7416, Y = 0.7685 at 44.1 kHz grows a
+    /// 1 881 Hz mode ≈ ×1.11 per second under a sustained pad and rings
+    /// forever after the input stops — the stuck "nging" of the Arvezo Pad
+    /// channel; X = 1.0 grows ≈ ×1.79 per second at either rate). The loop's
+    /// real decay is far slower than the design law even when stable (the
+    /// coupling again), so the guard cannot police a decay rate; what no
+    /// healthy tail ever does, with the input silent, is GROW — or, at high
+    /// level, merely hold its level over a long span: every mode of a stable
+    /// loop loses amplitude, so the maxima of any long window fall strictly.
+    /// Three arms watch for exactly that, over 1 s windows of the wet input's
+    /// peak and the loop output's RMS: a fast arm (3 s span, gross growth at
+    /// high level), a slow arm (two 6 s halves: growth, or a flat high
+    /// level), and — once either has fired, marking the instance unstable at
+    /// its current settings — a 30 s watch that re-drains whenever a silent
+    /// window fails to fall. Draining attenuates the loop state: what
+    /// resetting the module does by hand, in miniature. A healthy tail always
+    /// satisfies every bound, so the guard never engages on one and its
+    /// output is bit-identical; the regression tests pin both halves of that
+    /// claim.
+    fn guard_track(&mut self, input: f32, late_left: f32, late_right: f32) {
+        self.guard_win_in = self.guard_win_in.max(input.abs());
+        self.guard_win_out_sq += late_left * late_left + late_right * late_right;
+        self.guard_watch = self.guard_watch.saturating_sub(1);
+        self.guard_win_left -= 1;
+        if self.guard_win_left > 0 {
+            return;
+        }
+        let win_len = (GUARD_WINDOW_SECONDS * self.sample_rate).round().max(1.0) as u32;
+        self.guard_win_left = win_len;
+        if self.guard_hist_len == 12 {
+            self.guard_hist_in.copy_within(1..12, 0);
+            self.guard_hist_out.copy_within(1..12, 0);
+            self.guard_hist_len = 11;
+        }
+        let slot = self.guard_hist_len;
+        self.guard_hist_in[slot] = self.guard_win_in;
+        self.guard_hist_out[slot] = (self.guard_win_out_sq / (2.0 * win_len as f32)).sqrt();
+        self.guard_hist_len += 1;
+        self.guard_win_in = 0.0;
+        self.guard_win_out_sq = 0.0;
+        let len = self.guard_hist_len;
+        let latest = self.guard_hist_out[len - 1];
+        // The watch: this instance already proved unstable at its settings,
+        // so a silent window that fails to fall is drained on the spot.
+        if self.guard_watch > 0
+            && len >= 2
+            && self.guard_hist_in[len - 1] < GUARD_IN_QUIET
+            && latest > GUARD_OUT_FLOOR
+            && latest >= self.guard_hist_out[len - 2] * GUARD_WATCH_RATIO
+        {
+            self.drain_loop(GUARD_DRAIN_HARD);
+            // A loop that still fails to fall is still unstable: the watch
+            // runs from this drain, not from the first one.
+            self.guard_watch = (GUARD_WATCH_SECONDS * self.sample_rate) as u32;
+            return;
+        }
+        // The fast arm: gross growth over 3 s at high level.
+        if len >= 4 {
+            let recent_in = self.guard_hist_in[len - 4..]
+                .iter()
+                .copied()
+                .fold(0.0f32, f32::max);
+            if recent_in < GUARD_IN_QUIET
+                && latest > GUARD_HIGH_FLOOR
+                && latest > self.guard_hist_out[len - 4] * GUARD_FAST_GROWTH
+            {
+                self.drain_loop(GUARD_DRAIN_HARD);
+                self.guard_watch = (GUARD_WATCH_SECONDS * self.sample_rate) as u32;
+                return;
+            }
+        }
+        // The slow arm: two 6 s halves of silent input.
+        if len < 12 {
+            return;
+        }
+        let in_max = self.guard_hist_in.iter().copied().fold(0.0f32, f32::max);
+        let prev = self.guard_hist_out[..6]
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
+        let now = self.guard_hist_out[6..]
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
+        if in_max < GUARD_IN_QUIET
+            && now > GUARD_OUT_FLOOR
+            && (now > prev * GUARD_GROWTH || (now > prev * GUARD_FLAT && now > GUARD_HIGH_FLOOR))
+        {
+            self.drain_loop(GUARD_DRAIN);
+            self.guard_watch = (GUARD_WATCH_SECONDS * self.sample_rate) as u32;
+        }
+    }
+
+    /// Attenuates every state of the late loop (delay contents, damping and
+    /// DC-blocker states) by `factor`. The diffusers are feedforward and empty
+    /// themselves within a diffuser length, so they need no draining.
+    fn drain_loop(&mut self, factor: f32) {
+        self.drains += 1;
+        for line in self.left.iter_mut().chain(self.right.iter_mut()) {
+            for sample in line.delay.samples.iter_mut() {
+                *sample *= factor;
+            }
+            line.damping *= factor;
+            line.dc_prev *= factor;
+            line.dc_state *= factor;
+        }
     }
 
     fn advance_branch(
@@ -236,6 +401,10 @@ impl MultiFxReverbState {
 
     pub fn reset(&mut self) {
         self.wet = 0.0;
+        self.guard_win_in = 0.0;
+        self.guard_win_out_sq = 0.0;
+        self.guard_hist_len = 0;
+        self.guard_watch = 0;
         self.input_highpass_state = 0.0;
         self.input_previous = 0.0;
         for stage in &mut self.diffusion {
@@ -304,6 +473,159 @@ mod tests {
         assert!(
             late <= early,
             "tail DC grew in silence: second 2 mean {early:.6}, second 35 mean {late:.6}"
+        );
+    }
+
+    /// The Arvezo Pad GMSynth patch's embedded-reverb settings (Spectre,
+    /// FIX-GMSYNTH-STUCK): the sustained chords that pump the loop.
+    const ARVEZO_X: f32 = 0.74161124;
+    const ARVEZO_Y: f32 = 0.76845694;
+
+    /// A sustained harmonic chord stack, changing chord every 1.875 s (the
+    /// Arvezo Pad's 4-beat chords at 128 BPM), at `rate`.
+    fn chord_stack(rate: f32, seconds: f32) -> Vec<f32> {
+        let mut out = Vec::with_capacity((seconds * rate) as usize);
+        let mut phase = 0.0f64;
+        for i in 0..(seconds * rate) as usize {
+            let t = i as f64 / f64::from(rate);
+            let keys: &[u8] = match ((t / 1.875) as usize) % 4 {
+                0 => &[50, 65, 57],
+                1 => &[58, 65, 46],
+                2 => &[53, 65, 60],
+                _ => &[48, 55, 60],
+            };
+            let mut s = 0.0f32;
+            for &key in keys {
+                let f = 440.0 * ((f64::from(key) - 69.0) / 12.0).exp2();
+                for h in 1..=10 {
+                    s += (phase * f * f64::from(h)).sin() as f32 / (h as f32 * h as f32);
+                }
+            }
+            out.push(s * 0.08);
+            phase += 2.0 * std::f64::consts::TAU / f64::from(rate);
+        }
+        out
+    }
+
+    fn tail_rms(state: &mut MultiFxReverbState, rate: f32, seconds: usize) -> Vec<f64> {
+        (0..seconds)
+            .map(|_| {
+                let mut sq = 0.0f64;
+                for _ in 0..rate as usize {
+                    let (l, _) = state.process_frame(0.0, 0.0, true);
+                    sq += f64::from(l) * f64::from(l);
+                }
+                (sq / f64::from(rate)).sqrt()
+            })
+            .collect()
+    }
+
+    /// The stuck-ring regression: at 44.1 kHz the Arvezo settings' late loop
+    /// has a mode past unity (≈1 881 Hz, growing ≈ ×1.11/s), so without the
+    /// stability guard the tail grows without bound after the input stops
+    /// (measured pre-guard: RMS 419 after 89 s of silence). The guard must
+    /// drain it: the tail ends quiet and the drain counter proves the guard —
+    /// not luck — did it.
+    #[test]
+    fn the_arvezo_tail_cannot_sustain_itself_at_44k1() {
+        let rate = 44_100.0f32;
+        let mut state = MultiFxReverbState::new(rate);
+        state.refresh(ARVEZO_X, ARVEZO_Y, rate);
+        for s in chord_stack(rate, 30.0) {
+            state.process_frame(s, s, true);
+        }
+        let rms = tail_rms(&mut state, rate, 40);
+        assert!(
+            state.drains > 0,
+            "the guard never drained a self-sustaining tail (last RMS {})",
+            rms[39]
+        );
+        assert!(
+            rms[39] < 1.0e-3,
+            "tail still sounding after 40 s of silence: RMS {}",
+            rms[39]
+        );
+        // Below the drain floor the mode may re-grow and be drained again,
+        // but it stays bounded at residue level — never audible again.
+        assert!(
+            rms[39] < rms[8],
+            "tail not bounded: second 8 {}, second 39 {}",
+            rms[8],
+            rms[39]
+        );
+    }
+
+    /// The guard's other half: a healthy tail — a long decay from the
+    /// verified stable region (X = 0.65, τ ≈ 4.3 s; the design's highest
+    /// decays are themselves inside the unstable region, see the guard's
+    /// comment), fed loud and left to ring down in silence — decays
+    /// strictly, so the guard must never engage and the tail must still be
+    /// audible seconds after the input stops.
+    #[test]
+    fn a_healthy_long_tail_is_never_drained() {
+        let rate = RATE;
+        let mut state = MultiFxReverbState::new(rate);
+        state.refresh(0.65, 0.5, rate);
+        for s in chord_stack(rate, 12.0) {
+            state.process_frame(s, s, true);
+        }
+        let rms = tail_rms(&mut state, rate, 20);
+        assert_eq!(state.drains, 0, "the guard drained a healthy tail");
+        assert!(
+            rms[..3].iter().copied().fold(0.0f64, f64::max) > 8.0e-4,
+            "the healthy tail is missing: first seconds {rms:?}"
+        );
+        assert!(
+            rms[19] < 1.0e-5,
+            "the healthy tail failed to decay: second 19 RMS {}",
+            rms[19]
+        );
+    }
+
+    /// The violent end of the unstable region: at X = 1.0 the loop grows
+    /// ≈ ×1.79 per second. The guard must still bound and silence it — the
+    /// fast arm and the watch, not the slow arm, do the work here.
+    #[test]
+    fn a_max_decay_runaway_is_bounded_and_silenced() {
+        let rate = RATE;
+        let mut state = MultiFxReverbState::new(rate);
+        state.refresh(1.0, 0.5, rate);
+        for s in chord_stack(rate, 15.0) {
+            state.process_frame(s, s, true);
+        }
+        let rms = tail_rms(&mut state, rate, 60);
+        assert!(state.drains > 0, "the guard never drained a runaway tail");
+        assert!(
+            rms[59] < 1.0e-3,
+            "runaway tail still sounding after 60 s of silence: RMS {}",
+            rms[59]
+        );
+        assert!(
+            rms[59] < rms[30],
+            "runaway tail not decaying late: second 30 {}, second 59 {}",
+            rms[30],
+            rms[59]
+        );
+    }
+
+    /// At 48 kHz the Arvezo settings are only marginal: the same excitation
+    /// leaves a faint, very slowly decaying residue but nothing the guard
+    /// needs to touch — its window peaks stay under the drain floor, so the
+    /// render is the unguarded one, sample for sample.
+    #[test]
+    fn the_arvezo_tail_at_48k_needs_no_drain() {
+        let rate = 48_000.0f32;
+        let mut state = MultiFxReverbState::new(rate);
+        state.refresh(ARVEZO_X, ARVEZO_Y, rate);
+        for s in chord_stack(rate, 30.0) {
+            state.process_frame(s, s, true);
+        }
+        let rms = tail_rms(&mut state, rate, 20);
+        assert_eq!(state.drains, 0, "the guard engaged at 48 kHz");
+        assert!(
+            rms[19] < 1.0e-3,
+            "tail still sounding after 20 s of silence: RMS {}",
+            rms[19]
         );
     }
 }
