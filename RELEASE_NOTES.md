@@ -43,3 +43,4 @@ Honeydew 0.5.6 fixes Citrus volume envelopes silencing operators, adds built-in 
 - Stabilitas putar: saat beban prosesor tinggi, laju gambar antarmuka diturunkan lebih dulu agar audio tetap lancar; suara tidak berubah.
 - Perbaikan performa: GMSynth lebih ringan, total biaya putar turun sekitar 4%; hasil render terukur setara, selisih jauh di bawah ambang dengar.
 - Perbaikan muat lagu: project dengan nilai parameter efek di luar rentang kini tetap terbuka dan berbunyi (nilainya dijepit, seperti di FL Studio Mobile), tidak lagi gagal total.
+- Perbaikan denging nyangkut: reverb MultiFX yang ekornya bisa tumbuh sendiri sampai berdenging terus (terdengar misalnya di GMSynth Arvezo Pad dan channel DW Sampler) kini dikuras otomatis saat membandel — suara lagu yang sehat tidak berubah.
