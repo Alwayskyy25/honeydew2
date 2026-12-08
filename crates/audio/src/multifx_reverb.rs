@@ -250,27 +250,30 @@ impl MultiFxReverbState {
         )
     }
 
-    /// The stability guard. The late loop's 0.08 cross-branch coupling pushes
-    /// its worst-case modal gain past unity over a broad region of its
-    /// settings (measured: X = 0.7416, Y = 0.7685 at 44.1 kHz grows a
-    /// 1 881 Hz mode ≈ ×1.11 per second under a sustained pad and rings
-    /// forever after the input stops — the stuck "nging" of the Arvezo Pad
-    /// channel; X = 1.0 grows ≈ ×1.79 per second at either rate). The loop's
-    /// real decay is far slower than the design law even when stable (the
-    /// coupling again), so the guard cannot police a decay rate; what no
-    /// healthy tail ever does, with the input silent, is GROW — or, at high
-    /// level, merely hold its level over a long span: every mode of a stable
-    /// loop loses amplitude, so the maxima of any long window fall strictly.
+    /// The stability guard — now a safety net, not a load-bearing fix. The
+    /// late loop's 0.08 cross-branch coupling originally entered the damping
+    /// drive as a raw sum, pushing its worst-case modal gain past unity over
+    /// a broad region of its settings (measured: X = 0.7416, Y = 0.7685 at
+    /// 44.1 kHz grew a 1 881 Hz mode ≈ ×1.11 per second under a sustained pad
+    /// and rang on after the input stopped — the stuck "nging" of the Arvezo
+    /// Pad channel; X = 1.0 grew ≈ ×1.79 per second at either rate). The
+    /// coupling now enters as an orthogonal rotation between the branches
+    /// (see
+    /// `advance_branch`), which makes the loop strictly passive: every mode
+    /// decays at every setting and rate, so on the current loop this guard
+    /// can never engage — the regression tests pin drains == 0 on the very
+    /// cases that used to run away. It is kept, at its original thresholds,
+    /// purely as a net under future changes to this loop: what no healthy
+    /// tail ever does, with the input silent, is GROW — or, at high level,
+    /// merely hold its level over a long span: every mode of a stable loop
+    /// loses amplitude, so the maxima of any long window fall strictly.
     /// Three arms watch for exactly that, over 1 s windows of the wet input's
     /// peak and the loop output's RMS: a fast arm (3 s span, gross growth at
     /// high level), a slow arm (two 6 s halves: growth, or a flat high
     /// level), and — once either has fired, marking the instance unstable at
     /// its current settings — a 30 s watch that re-drains whenever a silent
     /// window fails to fall. Draining attenuates the loop state: what
-    /// resetting the module does by hand, in miniature. A healthy tail always
-    /// satisfies every bound, so the guard never engages on one and its
-    /// output is bit-identical; the regression tests pin both halves of that
-    /// claim.
+    /// resetting the module does by hand, in miniature.
     fn guard_track(&mut self, input: f32, late_left: f32, late_right: f32) {
         self.guard_win_in = self.guard_win_in.max(input.abs());
         self.guard_win_out_sq += late_left * late_left + late_right * late_right;
@@ -382,16 +385,44 @@ impl MultiFxReverbState {
             let line = &mut lines[index];
             let seconds = line.frames / self.sample_rate;
             let feedback = 10.0_f32.powf(-3.0 * seconds / self.decay_seconds);
-            line.damping = flush(
-                line.damping
-                    + self.damping_alpha
-                        * (transformed[index] + 0.08 * opposite[index] - line.damping),
-            );
+            // The cross-branch coupling enters as a rotation, not a raw sum.
+            // Fed in raw (+0.08 × the opposite branch's tap on BOTH branches),
+            // the symmetric (in-phase) mode of the two branches sees its
+            // damping drive scaled by 1 + 0.08 — the one gain element in the
+            // loop that is not a contraction: the Hadamard mix is orthonormal,
+            // the damping low-pass and the DC blocker have magnitude ≤ 1, the
+            // delays are pure phase, and `feedback` is < 1 by construction.
+            // That coherent addition pushed the worst-case modal gain past
+            // unity over a broad region of settings (measured: a 1 881 Hz
+            // mode growing ≈ ×1.11/s at the Arvezo settings, ×1.79/s at
+            // X = 1.0), so tails grew instead of decaying. Giving the right
+            // branch the opposite sign and scaling by 1/√(1 + 0.08²) makes
+            // the 8×8 branch-mixing matrix [[H, +cI], [−cI, H]] orthogonal
+            // (H is symmetric, so the cross terms cancel in QᵀQ): the
+            // coupling then only rotates energy between the branches,
+            // adding no gain and no loss in any L/R combination, the loop is
+            // a composition of contractions, and the design's −60 dB per τ
+            // decay law is preserved exactly — an earlier normalised-sum
+            // version was also passive but quietly damped the antisymmetric
+            // mode by ≈ 8.6 dB/s, collapsing long diffuse tails. The
+            // stability guard below stays as a safety net only: on a passive
+            // loop it can never engage, and its tests now pin exactly that.
+            let sign = if is_left { 1.0 } else { -1.0 };
+            let drive = (transformed[index] + sign * 0.08 * opposite[index]) * 0.996_82;
+            line.damping = flush(line.damping + self.damping_alpha * (drive - line.damping));
             // The write-back is the one point every circulation passes: run it
             // through the line's DC blocker so the loop's DC mode cannot
-            // sustain itself (see DC_BLOCK_HZ).
+            // sustain itself (see DC_BLOCK_HZ). The blocker is scaled by
+            // (1 + R)/2 so its magnitude peaks at exactly 1 (at Nyquist)
+            // instead of 2/(1 + R) > 1 — at audio sample rates the difference
+            // is ≈ 0.007 dB, but at very low rates the unscaled peak could
+            // otherwise add a hair of loop gain at Nyquist; its DC gain is
+            // still exactly zero.
             let raw = input * 0.25 + feedback * line.damping;
-            let blocked = flush(raw - line.dc_prev + line.dc_coeff * line.dc_state);
+            let blocked = flush(
+                (raw - line.dc_prev + line.dc_coeff * line.dc_state)
+                    * (0.5 * (1.0 + line.dc_coeff)),
+            );
             line.dc_prev = raw;
             line.dc_state = blocked;
             line.delay.push(blocked);
@@ -521,11 +552,12 @@ mod tests {
     }
 
     /// The stuck-ring regression: at 44.1 kHz the Arvezo settings' late loop
-    /// has a mode past unity (≈1 881 Hz, growing ≈ ×1.11/s), so without the
-    /// stability guard the tail grows without bound after the input stops
-    /// (measured pre-guard: RMS 419 after 89 s of silence). The guard must
-    /// drain it: the tail ends quiet and the drain counter proves the guard —
-    /// not luck — did it.
+    /// used to have a mode past unity (≈1 881 Hz, growing ≈ ×1.11/s) because
+    /// the cross-branch coupling entered the damping drive as a raw sum; the
+    /// tail grew without bound after the input stopped (measured then: RMS
+    /// 419 after 89 s of silence). With the coupling made an orthogonal
+    /// rotation the loop is passive: the tail now decays on the design
+    /// law and the stability guard — kept as a safety net — never engages.
     #[test]
     fn the_arvezo_tail_cannot_sustain_itself_at_44k1() {
         let rate = 44_100.0f32;
@@ -535,9 +567,9 @@ mod tests {
             state.process_frame(s, s, true);
         }
         let rms = tail_rms(&mut state, rate, 40);
-        assert!(
-            state.drains > 0,
-            "the guard never drained a self-sustaining tail (last RMS {})",
+        assert_eq!(
+            state.drains, 0,
+            "the guard engaged on a passive loop (last RMS {})",
             rms[39]
         );
         assert!(
@@ -545,22 +577,19 @@ mod tests {
             "tail still sounding after 40 s of silence: RMS {}",
             rms[39]
         );
-        // Below the drain floor the mode may re-grow and be drained again,
-        // but it stays bounded at residue level — never audible again.
         assert!(
             rms[39] < rms[8],
-            "tail not bounded: second 8 {}, second 39 {}",
+            "tail not decaying: second 8 {}, second 39 {}",
             rms[8],
             rms[39]
         );
     }
 
     /// The guard's other half: a healthy tail — a long decay from the
-    /// verified stable region (X = 0.65, τ ≈ 4.3 s; the design's highest
-    /// decays are themselves inside the unstable region, see the guard's
-    /// comment), fed loud and left to ring down in silence — decays
-    /// strictly, so the guard must never engage and the tail must still be
-    /// audible seconds after the input stops.
+    /// verified stable region (X = 0.65, τ ≈ 4.3 s), fed loud and left to
+    /// ring down in silence — decays strictly, so the guard must never
+    /// engage and the tail must still be audible seconds after the input
+    /// stops.
     #[test]
     fn a_healthy_long_tail_is_never_drained() {
         let rate = RATE;
@@ -582,11 +611,13 @@ mod tests {
         );
     }
 
-    /// The violent end of the unstable region: at X = 1.0 the loop grows
-    /// ≈ ×1.79 per second. The guard must still bound and silence it — the
-    /// fast arm and the watch, not the slow arm, do the work here.
+    /// The violent end of the old unstable region: at X = 1.0 the raw-sum
+    /// loop grew ≈ ×1.79 per second. With the coupling normalised, even the
+    /// longest decay the controls can express (τ = 15 s) simply rings down
+    /// on its design law — slowly, but always down — and the guard stays out
+    /// of it entirely.
     #[test]
-    fn a_max_decay_runaway_is_bounded_and_silenced() {
+    fn a_max_decay_tail_decays_without_the_guard() {
         let rate = RATE;
         let mut state = MultiFxReverbState::new(rate);
         state.refresh(1.0, 0.5, rate);
@@ -594,15 +625,15 @@ mod tests {
             state.process_frame(s, s, true);
         }
         let rms = tail_rms(&mut state, rate, 60);
-        assert!(state.drains > 0, "the guard never drained a runaway tail");
+        assert_eq!(state.drains, 0, "the guard engaged on a passive loop");
         assert!(
             rms[59] < 1.0e-3,
-            "runaway tail still sounding after 60 s of silence: RMS {}",
+            "max-decay tail still sounding after 60 s of silence: RMS {}",
             rms[59]
         );
         assert!(
             rms[59] < rms[30],
-            "runaway tail not decaying late: second 30 {}, second 59 {}",
+            "max-decay tail not decaying late: second 30 {}, second 59 {}",
             rms[30],
             rms[59]
         );
