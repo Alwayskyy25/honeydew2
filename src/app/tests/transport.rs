@@ -995,25 +995,33 @@ fn playing_outside_a_clipped_loop_seeks_to_its_start_and_a_recording_keeps_its_e
 }
 
 /// #172: a playing phone asks for its next frame a 60th of a second after this one began, net of the frame time egui
-/// takes off a delay; elsewhere at once.
+/// takes off a delay; elsewhere at once. Stage-2 #1: with shedding off the delays are exactly those; engaged, the
+/// cap drops to a 30th (Light) or a 20th (Deep) of a second on a phone and off one alike.
 #[test]
 fn a_playing_phone_redraws_at_most_60_times_a_second() {
     for phone in [true, false] {
         let ctx = egui::Context::default();
         // A fresh context's first passes ask for repaints of their own.
-        let pass = || {
+        let pass = |shed| {
             let out = ctx.run(egui::RawInput::default(), |ctx| {
-                repaint_playing(ctx, os_plugkit::time::Instant::now(), phone)
+                repaint_playing(ctx, os_plugkit::time::Instant::now(), phone, shed)
             });
             out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
         };
-        pass();
-        pass();
-        let ms = pass().as_secs_f64() * 1e3;
+        pass(Shed::Off);
+        pass(Shed::Off);
+        let ms = pass(Shed::Off).as_secs_f64() * 1e3;
         if phone {
             assert!((15.0..16.7).contains(&ms), "{ms}");
         } else {
             assert_eq!(ms, 0.0);
         }
+        // A change of delay takes a pass to settle in egui's own repaint bookkeeping, as the warmups above.
+        pass(Shed::Light);
+        let ms = pass(Shed::Light).as_secs_f64() * 1e3;
+        assert!((31.0..33.4).contains(&ms), "light {ms}");
+        pass(Shed::Deep);
+        let ms = pass(Shed::Deep).as_secs_f64() * 1e3;
+        assert!((47.0..50.0).contains(&ms), "deep {ms}");
     }
 }
