@@ -2054,7 +2054,7 @@ pub(crate) fn paint_pulse(
     let text = cx.theme.colors.text;
     painter.rect_filled(b, corner, Rgba { a, ..text }.to_color32());
     *pulse = (*pulse + PULSE[2]).fract();
-    painter.ctx().request_repaint();
+    crate::ui::request_animated_repaint(painter.ctx());
 }
 
 /// The clip editors' selection handles on the box `b` (piano roll, drum note grid, automation), each with its touch

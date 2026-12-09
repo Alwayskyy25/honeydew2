@@ -79,6 +79,36 @@ pub struct UiCtx<'a> {
     pub m: &'a Metrics,
 }
 
+fn frame_interval_id() -> egui::Id {
+    egui::Id::new("honeydew.frame_interval")
+}
+
+/// The app publishes its current repaint pacing here every frame (egui temp data): while playing, the
+/// shedding governor's cap interval; at rest, the interval its own tail polls at. See `repaint_playing`
+/// in app.rs.
+pub(crate) fn publish_frame_interval(ctx: &egui::Context, interval: std::time::Duration) {
+    ctx.data_mut(|d| d.insert_temp(frame_interval_id(), interval));
+}
+
+/// Ask for the next frame on an animation's behalf (a sounding key's release, a pulse, a glow), at the
+/// pacing the app published with [`publish_frame_interval`] — never sooner. egui merges a frame's
+/// repaint requests by taking the earliest, so a bare `request_repaint()` from a widget silently
+/// defeats the governor's cap for that frame; while notes sound in the editor that happened every
+/// frame, and the shedding the app engaged to protect the audio never took effect. With nothing
+/// published (or a zero interval, the unthrottled desktop path) this is exactly `request_repaint()`.
+/// `track_caller` keeps egui's repaint-cause bookkeeping pointing at the animation site, not here.
+#[track_caller]
+pub(crate) fn request_animated_repaint(ctx: &egui::Context) {
+    match ctx.data(|d| d.get_temp::<std::time::Duration>(frame_interval_id())) {
+        // Padded by egui's predicted frame time, as `repaint_playing` pads its own delay: egui takes
+        // that much off a requested delay, so an unpadded request would land a frame early.
+        Some(interval) if !interval.is_zero() => {
+            ctx.request_repaint_after_secs(interval.as_secs_f32() + ctx.input(|i| i.predicted_dt))
+        }
+        _ => ctx.request_repaint(),
+    }
+}
+
 /// The window lost the focus this frame; on the web also when the page is hidden.
 pub fn focus_lost(input: &egui::InputState) -> bool {
     (input.events.iter()).any(|e| matches!(e, egui::Event::WindowFocused(false)))
