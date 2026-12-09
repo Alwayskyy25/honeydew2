@@ -3149,7 +3149,7 @@ impl RackPanel {
         self.input_frames = self.input_frames.saturating_add(1);
         let appear = input_appear(self.input_frames);
         if appear < 1.0 {
-            ctx.request_repaint();
+            crate::ui::request_animated_repaint(&ctx);
         }
         if row.peaks.is_some() {
             ctx.request_repaint_after(METER_REPAINT);

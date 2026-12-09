@@ -563,7 +563,7 @@ impl ChordKeyboard {
                 .request_repaint_after_secs((next - now).max(0.0) as f32);
         }
         if self.glow.iter().flatten().any(|&b| b > 0.0 && b < 1.0) {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         self.paint(ui, cx, &strips, &layouts, channel, input);
         out

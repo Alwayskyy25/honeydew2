@@ -2066,11 +2066,15 @@ fn rack_channel_picker(at: Option<usize>) -> Nav {
 /// touched; only how often the playing screen asks to redraw.
 fn repaint_playing(ctx: &egui::Context, begun: os_plugkit::time::Instant, phone: bool, shed: Shed) {
     let cap = match shed {
-        Shed::Off if !phone => return ctx.request_repaint(),
+        Shed::Off if !phone => {
+            crate::ui::publish_frame_interval(ctx, std::time::Duration::ZERO);
+            return ctx.request_repaint();
+        }
         Shed::Off => 60.0,
         Shed::Light => 30.0,
         Shed::Deep => 20.0,
     };
+    crate::ui::publish_frame_interval(ctx, std::time::Duration::from_secs_f32(1.0 / cap));
     // The next frame is due a `cap`th of a second after this one began. egui takes its predicted frame time off
     // a delay, so the delay is padded by it, as the 60 Hz path always did.
     let left = (1.0 / cap - begun.elapsed().as_secs_f32()).max(0.0);
@@ -3096,10 +3100,12 @@ impl HoneydewApp {
             }
             Some(s) if stirs(&s) => {
                 self.shed.update(self.now, false, 0.0, s.underruns);
+                crate::ui::publish_frame_interval(ctx, std::time::Duration::from_millis(50));
                 ctx.request_repaint_after(std::time::Duration::from_millis(50))
             }
             _ => {
                 self.shed.update(self.now, false, 0.0, self.shed.underruns);
+                crate::ui::publish_frame_interval(ctx, std::time::Duration::from_millis(16));
             }
         }
         #[cfg(debug_assertions)]

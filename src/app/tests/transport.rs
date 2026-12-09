@@ -1025,3 +1025,28 @@ fn a_playing_phone_redraws_at_most_60_times_a_second() {
         assert!((47.0..50.0).contains(&ms), "deep {ms}");
     }
 }
+
+/// An animation poll inside a widget (the editor keyboard's sounding-key poll is the live case) asks for
+/// its next frame through `ui::request_animated_repaint`, at the pacing the governor published the frame
+/// before — so under Light shedding the merged delay stays at the cap instead of collapsing to zero the
+/// way a bare `request_repaint()` would leave it every playing frame.
+#[test]
+fn an_animation_poll_cannot_outshout_the_shedding_governor() {
+    let ctx = egui::Context::default();
+    // The widget poll runs first in a pass, the governor's pacing at the tail — the app's own order.
+    let pass = |shed| {
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            crate::ui::request_animated_repaint(ctx);
+            repaint_playing(ctx, os_plugkit::time::Instant::now(), true, shed)
+        });
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    // The first pass publishes the interval; the poll picks it up from the next pass on.
+    pass(Shed::Light);
+    pass(Shed::Light);
+    let ms = pass(Shed::Light).as_secs_f64() * 1e3;
+    assert!((31.0..33.4).contains(&ms), "light {ms}");
+    pass(Shed::Deep);
+    let ms = pass(Shed::Deep).as_secs_f64() * 1e3;
+    assert!((47.0..50.0).contains(&ms), "deep {ms}");
+}

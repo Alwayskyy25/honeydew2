@@ -403,9 +403,11 @@ pub fn keyboard_at(
         }
         *press
     });
-    // While a note only sounds (no live key holds it), the frames poll the engine for its note-off.
+    // While a note only sounds (no live key holds it), the frames poll the engine for its note-off — at the app's
+    // pacing, never sooner: this fires on nearly every playing frame in the editor, and an immediate request
+    // would defeat the shedding governor's cap every time (see `ui::request_animated_repaint`).
     if input.sounding & !held != 0 || (0..=127).zip(press).any(|(midi, p)| p != target(midi)) {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     }
     // Clipped to R's sides only (a key partly shown never draws over the wheels); below, overflow is not clipped.
     let sides = Rect::from_x_y_ranges(piano.rect.x_range(), Rangef::EVERYTHING);
