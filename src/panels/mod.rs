@@ -463,7 +463,7 @@ pub fn panel_for(type_id: u16) -> Option<&'static Panel> {
         let inst = inst::IDS
             .iter()
             .filter_map(|&id| Some((id, inst::panel(id)?)));
-        let lemon = [
+        let own = [
             (honeydew_audio::lemon::REVERB, fx::lemon::reverb()),
             (honeydew_audio::lemon::LIMITER, fx::lemon::limiter()),
             (
@@ -474,8 +474,9 @@ pub fn panel_for(type_id: u16) -> Option<&'static Panel> {
             (honeydew_audio::de_esser::DE_ESSER, fx::de_esser::panel()),
             (honeydew_audio::denoise::DENOISE, fx::denoise::panel()),
             (honeydew_audio::half_time::HALF_TIME, fx::half_time::panel()),
+            (honeydew_audio::harmor::HARMOR, inst::harmor::panel()),
         ];
-        fx.chain(inst).chain(lemon).collect()
+        fx.chain(inst).chain(own).collect()
     });
     PANELS.iter().find(|(id, _)| *id == type_id).map(|(_, p)| p)
 }

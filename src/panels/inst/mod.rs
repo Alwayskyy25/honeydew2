@@ -3,6 +3,8 @@
 
 mod dw_sampler;
 mod gm_synth;
+// Not in `modules!`: Honeydew's own instrument, outside the registry's `instruments()`.
+pub(super) mod harmor;
 mod mini_synth;
 pub(crate) mod slicer;
 pub(crate) mod soundfont_player;
