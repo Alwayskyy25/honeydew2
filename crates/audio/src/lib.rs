@@ -16,6 +16,8 @@ pub mod flac_writer;
 pub mod gm_waveshapes;
 pub mod gmsynth;
 pub mod half_time;
+pub mod harmor;
+pub mod harmor_synth;
 pub mod input;
 pub mod instrument;
 pub mod lemon;

@@ -55,10 +55,12 @@ pub enum SynthKind {
     Slicer,
     ThreeXOsc,
     SoundFontPlayer,
+    /// Honeydew's own additive / resynthesis instrument (the ML Studio Resynth model).
+    Harmor,
 }
 
 impl SynthKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::MiniSynth,
         Self::DwSampler,
         Self::GmSynth,
@@ -67,6 +69,7 @@ impl SynthKind {
         Self::Slicer,
         Self::ThreeXOsc,
         Self::SoundFontPlayer,
+        Self::Harmor,
     ];
 
     pub fn label(self) -> &'static str {
@@ -79,6 +82,7 @@ impl SynthKind {
             Self::Slicer => "Slicer",
             Self::ThreeXOsc => "3x Osc",
             Self::SoundFontPlayer => "SoundFont Player",
+            Self::Harmor => "Harmor",
         }
     }
 
@@ -93,6 +97,7 @@ impl SynthKind {
             Self::Slicer => 33,
             Self::ThreeXOsc => 39,
             Self::SoundFontPlayer => 52,
+            Self::Harmor => honeydew_audio::harmor::HARMOR,
         }
     }
 }

@@ -29,6 +29,7 @@ use std::path::Path;
 
 mod effects;
 mod gm_synth;
+mod harmor;
 mod three_osc;
 
 use super::{Entry, PRESETS, ROOT};
@@ -56,6 +57,7 @@ fn banks() -> impl Iterator<Item = (u16, &'static [Preset])> {
         .chain(once((19, TRANSISTOR_BASS)))
         .chain(once((2, gm_synth::BANK)))
         .chain(once((39, three_osc::BANK)))
+        .chain(once((honeydew_audio::harmor::HARMOR, harmor::BANK)))
         .chain(effects::BANKS.iter().copied())
 }
 
