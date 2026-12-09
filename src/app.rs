@@ -378,7 +378,7 @@ impl Default for HoneydewApp {
             reopen_at: 0.0,
             last_action: None,
             sent_at: (0, 0.0),
-            shed: ShedState::default(),
+            shed: ShedState::new(cfg!(any(target_os = "android", target_os = "ios"))),
             audio_edit: None,
             export: None,
             export_abort: false,
@@ -2107,6 +2107,11 @@ impl Shed {
 /// [`Shed::Off`] engages Light at once — an underrun is the deadline already missed. Calm (load below
 /// [`SHED_CALM_LOAD`] and no new underrun for [`SHED_CALM_S`]) steps one stage down at a time, so the screen
 /// eases back instead of flapping between rates.
+///
+/// Lightening round 2, lever 2: on a phone (`phone`) Light engages earlier, at [`SHED_LIGHT_LOAD_PHONE`].
+/// A phone's UI thread shares its two fast cores with the callback and with whatever else the
+/// owner runs beside the app (a screen recorder, say), so the redraws step aside sooner; below
+/// the threshold a phone's screen is exactly as before, and the desktop thresholds never move.
 #[derive(Clone, Copy, Debug, Default)]
 struct ShedState {
     stage: Shed,
@@ -2116,22 +2121,35 @@ struct ShedState {
     calm_since: Option<f64>,
     /// The underrun count at the last update.
     underruns: u64,
+    /// A phone (Android or iOS): its Light thresholds are the earlier phone ones.
+    phone: bool,
 }
 
 const SHED_LIGHT_LOAD: f32 = 0.80;
+const SHED_LIGHT_LOAD_PHONE: f32 = 0.65;
 const SHED_DEEP_LOAD: f32 = 0.95;
 const SHED_CALM_LOAD: f32 = 0.55;
+const SHED_CALM_LOAD_PHONE: f32 = 0.50;
 const SHED_DEEP_CALM_LOAD: f32 = 0.70;
 const SHED_DWELL_S: f64 = 0.4;
 const SHED_CALM_S: f64 = 2.0;
 
 impl ShedState {
+    /// The state machine for this device: `phone` selects the earlier Light thresholds.
+    fn new(phone: bool) -> Self {
+        Self {
+            phone,
+            ..Self::default()
+        }
+    }
+
     /// One frame's reading; returns the stage in force for the repaint this frame asks for. `playing` false
     /// resets to [`Shed::Off`]: shedding exists only to protect a rolling callback.
     fn update(&mut self, now: f64, playing: bool, load: f32, underruns: u64) -> Shed {
         if !playing {
             *self = Self {
                 underruns,
+                phone: self.phone,
                 ..Self::default()
             };
             return Shed::Off;
@@ -2146,9 +2164,14 @@ impl ShedState {
             };
             return self.stage;
         }
+        let light_load = if self.phone {
+            SHED_LIGHT_LOAD_PHONE
+        } else {
+            SHED_LIGHT_LOAD
+        };
         let target = if load >= SHED_DEEP_LOAD {
             Shed::Deep
-        } else if load >= SHED_LIGHT_LOAD {
+        } else if load >= light_load {
             Shed::Light
         } else {
             Shed::Off
@@ -2166,6 +2189,7 @@ impl ShedState {
         // threshold holds its stage instead of flapping.
         let calm_limit = match self.stage {
             Shed::Off => 0.0,
+            Shed::Light if self.phone => SHED_CALM_LOAD_PHONE,
             Shed::Light => SHED_CALM_LOAD,
             Shed::Deep => SHED_DEEP_CALM_LOAD,
         };
@@ -3195,6 +3219,39 @@ mod tests {
         assert_eq!(shed.update(0.0, true, 0.10, 7), Shed::Light);
         assert_eq!(shed.update(0.1, false, 0.99, 7), Shed::Off);
     }
+
+    /// Lightening round 2, lever 2: a phone's Light engages at the earlier phone load and
+    /// holds until the lower phone calm load; the desktop machine at the same loads never
+    /// engages, and a phone below its threshold is untouched.
+    #[test]
+    fn a_phone_sheds_light_earlier_and_holds_it_longer() {
+        // Comfortable on a phone too: off, however long it runs.
+        let mut shed = ShedState::new(true);
+        for frame in 0..100 {
+            assert_eq!(shed.update(frame as f64 * 0.016, true, 0.60, 0), Shed::Off);
+        }
+        // Sustained 0.70 engages Light after the dwell on a phone, never on the desktop.
+        let mut phone = ShedState::new(true);
+        assert_eq!(phone.update(2.0, true, 0.70, 0), Shed::Off);
+        assert_eq!(phone.update(2.5, true, 0.70, 0), Shed::Light);
+        let mut desktop = ShedState::default();
+        assert_eq!(desktop.update(2.0, true, 0.70, 0), Shed::Off);
+        assert_eq!(desktop.update(2.5, true, 0.70, 0), Shed::Off);
+        assert_eq!(desktop.update(9.0, true, 0.70, 0), Shed::Off);
+        // At 0.52 — under the desktop calm limit, over the phone one — the phone holds
+        // Light past the calm dwell while a desktop machine would have stepped down.
+        assert_eq!(phone.update(3.0, true, 0.52, 0), Shed::Light);
+        assert_eq!(phone.update(5.5, true, 0.52, 0), Shed::Light);
+        // Under the phone calm limit for the calm dwell it steps back down.
+        assert_eq!(phone.update(6.0, true, 0.40, 0), Shed::Light);
+        assert_eq!(phone.update(8.5, true, 0.40, 0), Shed::Off);
+        // Stopping keeps the phone flag: the next play sheds on phone thresholds again.
+        let mut shed = ShedState::new(true);
+        assert_eq!(shed.update(0.0, true, 0.10, 3), Shed::Light);
+        assert_eq!(shed.update(0.1, false, 0.99, 3), Shed::Off);
+        assert_eq!(shed.update(1.0, true, 0.70, 3), Shed::Off);
+        assert_eq!(shed.update(1.5, true, 0.70, 3), Shed::Light);
+    }
     use crate::metrics::DEFAULT_UI_SCALE;
     use crate::song::SynthKind;
     use crate::ui::keyboard_settings::PANEL_H;
@@ -3206,6 +3263,8 @@ mod tests {
     mod audio_edit;
     mod automation;
     mod automation_editor;
+    #[allow(dead_code)]
+    mod bench_frame;
     mod chrome;
     mod demo_songs;
     mod drumsets;

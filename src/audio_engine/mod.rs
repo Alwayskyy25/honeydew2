@@ -48,6 +48,17 @@ pub use slicer::{auto_clip as slicer_auto_clip, settle_first_notes};
 
 const BLOCK_FRAMES: usize = 1024;
 
+/// The parallel rack pass's floor (lightening round 2, lever 1): at least this many awake
+/// racks in multi-channel stages, and at least this many rack-frames of work in the segment,
+/// before spreading the racks over the worker pool can pay for its dispatch. Below the line
+/// the sequential pass renders the same samples without waking the pool: on a phone with
+/// two fast cores the dispatch cost more than the work it spread on light songs and on
+/// heavy songs gone quiet, which the owner measured as lag with multi-core on.
+#[cfg(multi_core)]
+const MIN_PARALLEL_RACKS: usize = 8;
+#[cfg(multi_core)]
+const MIN_PARALLEL_WORK: usize = 4096;
+
 /// A channel counts as silent, for sleeping its rack, while its peak stays under this (−80 dB):
 /// a tail that quiet is inaudible in any mix, and two full seconds of it only decay further.
 const QUIET_PEAK: f32 = 1e-4;
@@ -228,6 +239,17 @@ pub struct SongAudioEngine {
     /// in and out. At two seconds of it the channel's rack sleeps until sound returns
     /// ([`rack_rests`]); the count resets the moment anything on the channel sounds.
     quiet: Vec<u64>,
+    /// Scratch for the parallel rack pass: per channel, whether it can sound and whether its
+    /// rack stands still this segment. Kept on the engine, rebuilt every segment, so the audio
+    /// thread never allocates them (lightening round 2, lever 4).
+    #[cfg(multi_core)]
+    rack_active: Vec<bool>,
+    #[cfg(multi_core)]
+    rack_skips: Vec<bool>,
+    /// Per channel, whether its buffer held only silence (every sample ±0.0) when
+    /// [`Self::process_racks`] finished with it this segment: the channel meters then read
+    /// 0 without folding the buffer (lightening round 2, lever 3).
+    out_silent: Vec<bool>,
     /// Each meter's peaks over the last render call, which actions split into segments.
     held_meters: Vec<MeterSnapshot>,
     sample_rate: f32,
@@ -565,6 +587,11 @@ impl SongAudioEngine {
             note_slabs,
             channel_meters: vec![MeterSnapshot::default(); count],
             quiet: vec![0; count],
+            #[cfg(multi_core)]
+            rack_active: Vec::new(),
+            #[cfg(multi_core)]
+            rack_skips: Vec::new(),
+            out_silent: vec![true; count],
             sample_rate,
             tempo_bpm,
             built_bpm: tempo_bpm,
@@ -914,15 +941,26 @@ impl SongAudioEngine {
         if !self.process_racks(context, frames) {
             return;
         }
-        for (meter, buffer) in self.channel_meters.iter_mut().zip(&self.buffers) {
-            meter.peak_left = buffer
-                .left
-                .iter()
-                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-            meter.peak_right = buffer
-                .right
-                .iter()
-                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        for ((meter, buffer), silent) in self
+            .channel_meters
+            .iter_mut()
+            .zip(&self.buffers)
+            .zip(&self.out_silent)
+        {
+            // A buffer the rack pass left all silence folds to exactly 0.0; skip the fold.
+            if *silent {
+                meter.peak_left = 0.0;
+                meter.peak_right = 0.0;
+            } else {
+                meter.peak_left = buffer
+                    .left
+                    .iter()
+                    .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+                meter.peak_right = buffer
+                    .right
+                    .iter()
+                    .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+            }
             meter.gain_reduction_db = 0.0;
         }
         // The click and the sample preview go out past the master and its meter.
@@ -943,6 +981,35 @@ impl SongAudioEngine {
         }
     }
 
+    /// Whether spreading this segment's racks over the worker pool can pay for the dispatch:
+    /// enough racks in multi-channel stages are awake — held, sounding, or not yet proven
+    /// quiet for the whole hold (a rack whose input sounds this segment is counted from the
+    /// next one; the estimate only picks a path, and both render the same samples) — and
+    /// none of them out of the mix. See [`MIN_PARALLEL_RACKS`].
+    #[cfg(multi_core)]
+    fn parallel_pays(&self, hold: u64, frames: usize) -> bool {
+        let mut awake = 0usize;
+        for stage in self.mixer.stages() {
+            if stage.len() < 2 {
+                continue;
+            }
+            for &index in stage {
+                let active = channel_active(
+                    &self.held[index],
+                    &self.sustained[index],
+                    self.held_keys[index],
+                    &self.instruments[index],
+                );
+                if (active || self.quiet[index] < hold)
+                    && !rack_skips(self.out[index], self.mixer.keyed(index))
+                {
+                    awake += 1;
+                }
+            }
+        }
+        awake >= MIN_PARALLEL_RACKS && awake * frames >= MIN_PARALLEL_WORK
+    }
+
     fn process_racks(&mut self, context: ProcessContext, frames: usize) -> bool {
         // Two seconds of silence at the engine's rate, after which a quiet channel's rack sleeps.
         let hold = (f64::from(self.sample_rate) * 2.0) as u64;
@@ -950,9 +1017,22 @@ impl SongAudioEngine {
         if self.multi_core
             && frames >= 128
             && self.mixer.has_parallel_stage()
+            && self.parallel_pays(hold, frames)
             && let Some(pool) = parallel::pool()
         {
-            let (mixer, buffers, instruments, audio, quiet, held, sustained, held_keys) = (
+            let (
+                mixer,
+                buffers,
+                instruments,
+                audio,
+                quiet,
+                held,
+                sustained,
+                held_keys,
+                active,
+                skips,
+                out_silent,
+            ) = (
                 &self.mixer,
                 &mut self.buffers,
                 &mut self.instruments,
@@ -961,26 +1041,30 @@ impl SongAudioEngine {
                 &self.held,
                 &self.sustained,
                 &self.held_keys,
+                &mut self.rack_active,
+                &mut self.rack_skips,
+                &mut self.out_silent,
             );
-            let active: Vec<bool> = (0..buffers.len())
-                .map(|index| {
-                    channel_active(
-                        &held[index],
-                        &sustained[index],
-                        held_keys[index],
-                        &instruments[index],
-                    )
-                })
-                .collect();
-            let skips: Vec<bool> = (0..buffers.len())
-                .map(|index| rack_skips(self.out[index], mixer.keyed(index)))
-                .collect();
+            active.clear();
+            active.extend((0..buffers.len()).map(|index| {
+                channel_active(
+                    &held[index],
+                    &sustained[index],
+                    held_keys[index],
+                    &instruments[index],
+                )
+            }));
+            skips.clear();
+            skips.extend(
+                (0..buffers.len()).map(|index| rack_skips(self.out[index], mixer.keyed(index))),
+            );
             let processors = audio.channels_mut();
             let stages = mixer.stage_of();
             for stage in 0..mixer.stages().len() {
                 if let [index] = mixer.stages()[stage].as_slice() {
                     let index = *index;
                     let in_peak = peak(&buffers[index].left, &buffers[index].right);
+                    let mut silent = in_peak == 0.0;
                     if !rack_rests(active[index], in_peak, quiet[index], hold) && !skips[index] {
                         let buffer = &mut buffers[index];
                         if process_rack(
@@ -995,12 +1079,14 @@ impl SongAudioEngine {
                             return false;
                         }
                         let out_peak = peak(&buffers[index].left, &buffers[index].right);
+                        silent = out_peak == 0.0;
                         if !active[index] && in_peak < QUIET_PEAK && out_peak < QUIET_PEAK {
                             quiet[index] += frames as u64;
                         } else {
                             quiet[index] = 0;
                         }
                     }
+                    out_silent[index] = silent;
                     tap_keys(mixer, processors, buffers, index);
                     mixer.route_stage(buffers, stage);
                     continue;
@@ -1013,12 +1099,17 @@ impl SongAudioEngine {
                         .zip(quiet.par_iter_mut())
                         .zip(active.par_iter().map(|on| *on))
                         .zip(skips.par_iter().map(|skip| *skip))
+                        .zip(out_silent.par_iter_mut())
                         .enumerate()
                         .filter(|(index, _)| stages[*index] == stage)
                         .try_for_each(
-                            |(_, (((((audio, instruments), buffer), quiet), active), skip))| {
+                            |(
+                                _,
+                                ((((((audio, instruments), buffer), quiet), active), skip), silent),
+                            )| {
                                 let in_peak = peak(&buffer.left, &buffer.right);
                                 if rack_rests(active, in_peak, *quiet, hold) || skip {
+                                    *silent = in_peak == 0.0;
                                     return Ok(());
                                 }
                                 let result = process_rack(
@@ -1029,6 +1120,7 @@ impl SongAudioEngine {
                                     context,
                                 );
                                 let out_peak = peak(&buffer.left, &buffer.right);
+                                *silent = out_peak == 0.0;
                                 if !active && in_peak < QUIET_PEAK && out_peak < QUIET_PEAK {
                                     *quiet += frames as u64;
                                 } else {
@@ -1050,13 +1142,14 @@ impl SongAudioEngine {
         }
         // As `Mixer::mix`, each channel's rack output keying the channels it keys before its strip.
         let audio = self.audio.channels_mut();
-        let (instruments, buffers, held, sustained, held_keys, quiet) = (
+        let (instruments, buffers, held, sustained, held_keys, quiet, out_silent) = (
             &mut self.instruments,
             &mut self.buffers,
             &self.held,
             &self.sustained,
             &self.held_keys,
             &mut self.quiet,
+            &mut self.out_silent,
         );
         for &index in self.mixer.order() {
             // A channel that has been silent long enough sleeps through the segment: its
@@ -1071,6 +1164,7 @@ impl SongAudioEngine {
                 held_keys[index],
                 &instruments[index],
             );
+            let mut silent = in_peak == 0.0;
             if !rack_rests(active, in_peak, quiet[index], hold)
                 && !rack_skips(self.out[index], self.mixer.keyed(index))
             {
@@ -1088,12 +1182,14 @@ impl SongAudioEngine {
                     return false;
                 }
                 let out_peak = peak(&buffers[index].left, &buffers[index].right);
+                silent = out_peak == 0.0;
                 if !active && in_peak < QUIET_PEAK && out_peak < QUIET_PEAK {
                     quiet[index] += frames as u64;
                 } else {
                     quiet[index] = 0;
                 }
             }
+            out_silent[index] = silent;
             tap_keys(&self.mixer, audio, buffers, index);
             self.mixer.route_channel(buffers, index);
         }
@@ -1494,7 +1590,10 @@ mod parallel_tests {
         }
         let mut song = Song::default();
         song.add_channel(ChannelKind::EffectTrack);
-        for _ in 0..3 {
+        // Nine synths: the parallel gate (lightening round 2, lever 1) only spreads a
+        // segment with at least MIN_PARALLEL_RACKS awake racks, so a smaller fixture
+        // would silently stop exercising the parallel path at all.
+        for _ in 0..9 {
             song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
         }
         let bus = song.channels[1].id;
@@ -1513,7 +1612,7 @@ mod parallel_tests {
         let mut serial = SongAudioEngine::new(&song, 48_000.0).unwrap();
         let mut parallel = SongAudioEngine::new(&song, 48_000.0).unwrap();
         assert!(parallel.mixer.has_parallel_stage());
-        for channel in 2..=4 {
+        for channel in 2..=10 {
             serial.note_on(channel, 60 + channel as u8, 0.8);
             parallel.note_on(channel, 60 + channel as u8, 0.8);
         }
@@ -1581,6 +1680,232 @@ mod parallel_tests {
                 at(0.99),
                 at(1.0),
             );
+        }
+    }
+
+    /// The parallel path against the sequential one, sample for sample: the tolerance test above
+    /// allows 1e-5, this one wants the exact bits, so a workload gate that picks a path per block
+    /// can be judged against the truth.
+    #[test]
+    fn parallel_racks_are_bit_identical_to_sequential() {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if cores < 2 || !prepare_multi_core() {
+            return;
+        }
+        let mut song = Song::default();
+        song.add_channel(ChannelKind::EffectTrack);
+        for _ in 0..9 {
+            song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+        }
+        let bus = song.channels[1].id;
+        for index in [2, 4] {
+            song.channels[index].file.sends.push(SendState {
+                target_channel_id: bus,
+                ..SendState::default()
+            });
+        }
+        song.channels[1].rack.add(20);
+        let (id, key) = (song.channels[2].rack.add(8), song.channels[4].id);
+        let compressor = song.channels[2].rack.get_mut(id).unwrap();
+        (compressor.params[1], compressor.params[2]) = (0.0, 1.0);
+        compressor.sidechain = Some(key);
+        let mut serial = SongAudioEngine::new(&song, 48_000.0).unwrap();
+        let mut parallel = SongAudioEngine::new(&song, 48_000.0).unwrap();
+        for channel in 2..=10 {
+            serial.note_on(channel, 60 + channel as u8, 0.8);
+            parallel.note_on(channel, 60 + channel as u8, 0.8);
+        }
+        // The gate must actually let this fixture through at the big block sizes, or the
+        // comparison below stops proving anything about the parallel path.
+        let hold = (f64::from(parallel.sample_rate) * 2.0) as u64;
+        assert!(parallel.parallel_pays(hold, 1024));
+        parallel.set_multi_core(true);
+        let mut worst = 0.0f32;
+        for frames in [1, 127, 128, 1024, 333, 2048, 511] {
+            let (mut expected, mut actual) = (vec![0.0; frames * 2], vec![0.0; frames * 2]);
+            serial.render(&mut expected, 2);
+            parallel.render(&mut actual, 2);
+            for (a, b) in actual.iter().zip(&expected) {
+                worst = worst.max((a - b).abs());
+            }
+            assert_eq!(actual, expected, "frames {frames}");
+        }
+        println!("parallel vs sequential: max abs delta {worst}");
+    }
+
+    /// Lightening round 2, lever 1: the pool engages only when enough racks are awake —
+    /// a small sounding song, a big silent one and a big song gone quiet all stay sequential,
+    /// however the multi-core setting sits.
+    #[test]
+    fn the_parallel_gate_keeps_light_and_resting_songs_sequential() {
+        let hold = (48_000.0_f64 * 2.0) as u64;
+        // Three sounding synths: under the rack floor at any block size.
+        let mut engine = SongAudioEngine::new(&light_song(3), 48_000.0).unwrap();
+        for channel in 1..=3 {
+            engine.note_on(channel, 60, 0.8);
+        }
+        assert!(!engine.parallel_pays(hold, 1024));
+        // Nine sounding synths: over the floor at a full block, under it in a small segment.
+        let mut engine = SongAudioEngine::new(&light_song(9), 48_000.0).unwrap();
+        for channel in 1..=9 {
+            engine.note_on(channel, 60, 0.8);
+        }
+        assert!(engine.parallel_pays(hold, 1024));
+        assert!(!engine.parallel_pays(hold, 128));
+        // The same nine, silent past the whole hold: resting, so sequential again.
+        let mut engine = SongAudioEngine::new(&light_song(9), 48_000.0).unwrap();
+        for quiet in &mut engine.quiet {
+            *quiet = hold;
+        }
+        assert!(!engine.parallel_pays(hold, 1024));
+    }
+
+    /// A light song: `channels` MiniSynth channels, each with a MultiFX in its rack and two
+    /// notes held. Every channel sends only to the master, so all of them sit in one stage.
+    fn light_song(channels: usize) -> Song {
+        let mut song = Song::default();
+        for _ in 0..channels {
+            song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+            let index = song.channels.len() - 1;
+            song.channels[index].rack.add(4); // MultiFX
+        }
+        song
+    }
+
+    fn timed_blocks(
+        engine: &mut SongAudioEngine,
+        frames: usize,
+        warm: usize,
+        blocks: usize,
+    ) -> (f64, f64) {
+        let mut block = vec![0.0; frames * 2];
+        for _ in 0..warm {
+            engine.render(&mut block, 2);
+        }
+        let mut us: Vec<f64> = (0..blocks)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                engine.render(&mut block, 2);
+                start.elapsed().as_secs_f64() * 1e6
+            })
+            .collect();
+        us.sort_by(f64::total_cmp);
+        (us.iter().sum::<f64>() / us.len() as f64, us[us.len() / 2])
+    }
+
+    /// BENCH (lightening round 2, lever 1): where does parallel stop paying? Per-block cost of a
+    /// light song, sequential against multi-core, across channel counts and block sizes.
+    /// `cargo test --release --lib bench_light_song_paths -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_light_song_paths() {
+        assert!(prepare_multi_core());
+        for channels in [1usize, 2, 4, 8, 16, 32] {
+            let song = light_song(channels);
+            for frames in [128usize, 1024] {
+                for multi in [false, true] {
+                    let mut engine = SongAudioEngine::new(&song, 48_000.0).unwrap();
+                    for channel in 1..=channels {
+                        engine.note_on(channel, 60, 0.8);
+                        engine.note_on(channel, 67, 0.8);
+                    }
+                    engine.set_multi_core(multi);
+                    let (mean, median) = timed_blocks(&mut engine, frames, 30, 200);
+                    println!(
+                        "LIGHT {channels:2} ch frames {frames:4} multi {multi}: mean {mean:8.1} us, median {median:8.1} us"
+                    );
+                }
+            }
+        }
+    }
+
+    /// BENCH (lightening round 2, lever 3 audit): notes end on a 24-channel song with a
+    /// Reverb 2 and a MultiFX per rack; windowed per-block cost as the tails decay and the
+    /// racks fall asleep, against the sounding cost and the silent floor.
+    /// `cargo test --release --lib bench_sleep_onset -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_sleep_onset() {
+        let mut song = Song::default();
+        for _ in 0..24 {
+            song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+            let index = song.channels.len() - 1;
+            song.channels[index].rack.add(35); // Reverb 2
+            song.channels[index].rack.add(4); // MultiFX
+        }
+        let mut engine = SongAudioEngine::new(&song, 48_000.0).unwrap();
+        engine.play();
+        for channel in 1..=24 {
+            engine.note_on(channel, 60, 0.8);
+        }
+        let frames = 1024usize;
+        let mut block = vec![0.0; frames * 2];
+        let blocks_per_s = 48_000 / frames;
+        let mut window = |label: &str, engine: &mut SongAudioEngine, seconds: usize| {
+            let n = blocks_per_s * seconds;
+            let mut us: Vec<f64> = (0..n)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    engine.render(&mut block, 2);
+                    start.elapsed().as_secs_f64() * 1e6
+                })
+                .collect();
+            us.sort_by(f64::total_cmp);
+            println!(
+                "ONSET {label}: mean {:8.1} us, median {:8.1} us",
+                us.iter().sum::<f64>() / us.len() as f64,
+                us[us.len() / 2],
+            );
+        };
+        window("sounding 0-1s", &mut engine, 1);
+        for channel in 1..=24 {
+            engine.note_off(channel, 60);
+        }
+        window("released 0-1s", &mut engine, 1);
+        window("released 1-3s", &mut engine, 2);
+        window("released 3-6s", &mut engine, 3);
+        window("released 6-12s", &mut engine, 6);
+        let resting = engine.quiet.iter().filter(|&&q| q >= 96_000).count();
+        println!("ONSET channels past the 2 s quiet hold at the end: {resting}/24");
+    }
+
+    /// BENCH (lightening round 2, lever 3 audit): the floor under a big silent song — every
+    /// rack asleep — split into the whole render and `process_racks` alone.
+    /// `cargo test --release --lib bench_resting_floor -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_resting_floor() {
+        assert!(prepare_multi_core());
+        for channels in [51usize, 125] {
+            let mut song = Song::default();
+            for _ in 0..channels {
+                song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+                let index = song.channels.len() - 1;
+                song.channels[index].rack.add(35);
+                song.channels[index].rack.add(4);
+            }
+            for multi in [false, true] {
+                let mut engine = SongAudioEngine::new(&song, 48_000.0).unwrap();
+                engine.set_multi_core(multi);
+                engine.play();
+                // Four seconds of silence first: every rack proves itself quiet and sleeps.
+                let (warm_mean, _) = timed_blocks(&mut engine, 1024, 190, 10);
+                let (mean, median) = timed_blocks(&mut engine, 1024, 10, 300);
+                let context = ProcessContext {
+                    sample_rate: 48_000.0,
+                    tempo_bpm: engine.tempo_bpm,
+                    start_beat: 0.0,
+                    playing: true,
+                };
+                let start = std::time::Instant::now();
+                for _ in 0..300 {
+                    assert!(engine.process_racks(context, 1024));
+                }
+                let racks_us = start.elapsed().as_secs_f64() * 1e6 / 300.0;
+                println!(
+                    "FLOOR {channels} ch multi {multi}: warm mean {warm_mean:8.1} us, resting mean {mean:8.1} us, median {median:8.1} us, process_racks alone {racks_us:8.1} us"
+                );
+            }
         }
     }
 }

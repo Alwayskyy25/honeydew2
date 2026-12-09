@@ -134,13 +134,12 @@ const DEFAULT_SOUND_MODE: u8 = 0;
 #[cfg(not(any(desktop, target_os = "android")))]
 const DEFAULT_SOUND_MODE: u8 = 3;
 
-/// The `Multi core processing` state a store that never chose one loads with: on for Android (a Honeydew change,
-/// 2026-12-07: the parallel racks spread a heavy song's work over the phone's cores and so put off the thermal
-/// throttling that starves the audio callback on long plays; the rendered samples are the sequential ones, only
-/// computed in parallel), off elsewhere. A stored `multiCore` always wins over this: it is a default, not an override.
-#[cfg(target_os = "android")]
-const DEFAULT_MULTI_CORE: bool = true;
-#[cfg(not(target_os = "android"))]
+/// The `Multi core processing` state a store that never chose one loads with: off, on every platform. Android
+/// defaulted on for two days (a Honeydew change, 2026-12-07: the parallel racks were to spread a heavy song's work
+/// over the phone's cores), but on a phone with few fast cores the pool's dispatch costs more than the work it
+/// spreads: the owner measured even light songs lagging with it on and playing smoothly with it off, so the default
+/// is off again (a Honeydew change, 2026-12-09). A stored `multiCore` always wins over this: it is a default, not
+/// an override.
 const DEFAULT_MULTI_CORE: bool = false;
 
 /// Every SETTINGS value the app keeps. For the defaults see [`Settings::default`].
@@ -154,7 +153,7 @@ pub struct Settings {
     pub midi_device: String,
     /// `Multi core processing`: parallel independent channel racks, on the desktop and (a Honeydew change, #145, #156)
     /// Android. Our own key: the older `multithreaded` moves here once, off on Android ([`migrate_keys`]). A store
-    /// that never chose one defaults on for Android, off elsewhere ([`DEFAULT_MULTI_CORE`]).
+    /// that never chose one defaults off everywhere ([`DEFAULT_MULTI_CORE`]).
     #[serde(rename = "multiCore")]
     pub multi_core: bool,
     /// `Play notes that started earlier` (PR #199, a Honeydew deviation, off by default as FL Studio Mobile never
@@ -402,8 +401,8 @@ pub const ORIENTATIONS: [(&str, i32); 3] = [("Auto", 13), ("Portrait", 7), ("Lan
 
 impl Default for Settings {
     /// The fresh-install state: ghost notes, range labels, the count-in, the recording's metronome and the CPU and RAM
-    /// meters on, the latency toggle unset (shown ON, compensating), the other toggles off (multi-core on, on
-    /// Android: [`DEFAULT_MULTI_CORE`]), `NATIVE`, `Classic Gray` (the fallback theme), `100 %` and `Animation`
+    /// meters on, the latency toggle unset (shown ON, compensating), the other toggles off (multi-core too:
+    /// [`DEFAULT_MULTI_CORE`]), `NATIVE`, `Classic Gray` (the fallback theme), `100 %` and `Animation`
     /// `Full`. The metronome level is half way; the drum pads are locked.
     fn default() -> Self {
         Self {
@@ -957,8 +956,8 @@ mod tests {
         assert!(d.picker_keys);
         // The latency toggle is ON: it compensates.
         assert!(d.latency_compensation);
-        // The other toggles are off; multi-core follows its platform default (on, on Android).
-        assert!(d.multi_core == DEFAULT_MULTI_CORE && d.low_latency == 0 && !d.background_audio);
+        // The other toggles are off; multi-core too, and the buffer is the device default (`Native`).
+        assert!(!d.multi_core && d.low_latency == 0 && !d.background_audio);
         assert!(!d.multitrack_recording);
         assert!(!d.key_names && !d.middle_c_is_c4 && !d.continuous_scroll);
         // `NATIVE`, `Classic Gray`, `100%`.
@@ -1060,13 +1059,13 @@ mod tests {
         assert_eq!(s.multi_core, !cfg!(target_os = "android"));
     }
 
-    /// A Honeydew change (2026-12-07): a store that never chose multi-core loads the platform default (on, on
-    /// Android: [`DEFAULT_MULTI_CORE`]); a stored choice, on or off, is the user's and stays.
+    /// A Honeydew change (2026-12-09): a store that never chose multi-core loads it off, on every platform
+    /// ([`DEFAULT_MULTI_CORE`]); a stored choice, on or off, is the user's and stays.
     #[test]
-    fn multi_core_defaults_by_platform_and_a_stored_choice_stays() {
+    fn multi_core_defaults_off_and_a_stored_choice_stays() {
         let s = Settings::load(&stored("{}"));
         assert_eq!(s.multi_core, DEFAULT_MULTI_CORE);
-        assert_eq!(s.multi_core, cfg!(target_os = "android"));
+        assert!(!s.multi_core);
         for (json, want) in [
             (r#"{"multiCore": true}"#, true),
             (r#"{"multiCore": false}"#, false),
@@ -1077,6 +1076,25 @@ mod tests {
             s.save(&mut mem);
             assert_eq!(Settings::load(&mem).multi_core, want, "{json} reloaded");
         }
+    }
+
+    /// A Honeydew change (2026-12-09): a fresh install starts with the combination the owner measured playing
+    /// smoothly on a weak phone: multi-core off and the buffer at `Native` — index 0, the device default, the
+    /// slider's minimum. Stored choices of either are the user's and stay.
+    #[test]
+    fn a_fresh_install_starts_with_multi_core_off_and_the_native_buffer() {
+        for s in [Settings::default(), Settings::load(&Mem::default())] {
+            assert!(!s.multi_core);
+            assert_eq!(s.low_latency, 0);
+            assert_eq!(
+                BUFFER_SIZES[usize::from(s.low_latency)],
+                0,
+                "index 0 keeps the device default"
+            );
+        }
+        let s = Settings::load(&stored(r#"{"multiCore": true, "lowlatency": 5}"#));
+        assert!(s.multi_core);
+        assert_eq!(s.low_latency, 5);
     }
 
     /// A Honeydew change (0.5.6): every Android install kept NATIVE (3), 0.5.4's low-latency output; it loads as STABLE (0) once.
