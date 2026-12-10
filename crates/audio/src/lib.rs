@@ -688,7 +688,8 @@ impl AudioEffect {
             .get_mut(index)
             .ok_or(EffectError::InvalidParameter(index))?;
         // An edit wakes it: its smoothing settles in the silence it then runs, as if it had never slept.
-        if *parameter != value {
+        let mut changed = *parameter != value;
+        if changed {
             self.silent = 0;
         }
         *parameter = value;
@@ -701,11 +702,17 @@ impl AudioEffect {
         if self.id == 46 {
             if index == 3 && self.params[4] > value {
                 self.params[4] = value;
+                changed = true;
             } else if index == 4 && self.params[3] < value {
                 self.params[3] = value;
+                changed = true;
             }
         }
-        self.refresh_coefficients();
+        // The same value again (automation re-asserting, a merge's param sweep) refreshes nothing:
+        // the coefficients already hold it. The wake above is kept either way.
+        if changed {
+            self.refresh_coefficients();
+        }
         Ok(())
     }
 
@@ -3067,6 +3074,71 @@ mod tests {
         effect.process(&mut left, &mut right, context).unwrap();
         left.extend(right);
         left
+    }
+
+    /// Runs `frames` frames of a unit ramp (L = R = the frame index) through effect `id` and
+    /// returns the left output: for a ramp the output is the ramp delayed, so the frame index
+    /// minus the output is the delay in samples at that frame.
+    fn ramp_delays(id: u16, params: &[(usize, f32)], frames: usize) -> Vec<f32> {
+        let mut effect = effect_with(id, params);
+        let mut out = Vec::with_capacity(frames);
+        let mut done = 0;
+        while done < frames {
+            let n = 512.min(frames - done);
+            let (mut left, mut right): (Vec<f32>, Vec<f32>) =
+                (done..done + n).map(|i| (i as f32, i as f32)).unzip();
+            let context = ProcessContext {
+                sample_rate: 48_000.0,
+                tempo_bpm: 120.0,
+                start_beat: 0.0,
+                playing: true,
+            };
+            effect.process(&mut left, &mut right, context).unwrap();
+            out.extend(left);
+            done += n;
+        }
+        out.iter().enumerate().map(|(i, &v)| i as f32 - v).collect()
+    }
+
+    /// The (period in samples, half the peak-to-peak swing) of a delay estimate over `window`,
+    /// the period from the mean spacing of upward crossings of the swing's midpoint.
+    fn modulation(delays: &[f32], window: std::ops::Range<usize>) -> (f32, f32) {
+        let part = &delays[window];
+        let (mut low, mut high) = (f32::MAX, f32::MIN);
+        for &d in part {
+            low = low.min(d);
+            high = high.max(d);
+        }
+        let mid = 0.5 * (low + high);
+        let crossings: Vec<usize> = (1..part.len())
+            .filter(|&i| part[i - 1] < mid && part[i] >= mid)
+            .collect();
+        assert!(crossings.len() >= 2, "crossings: {crossings:?}");
+        let spans: Vec<f32> = crossings.windows(2).map(|w| (w[1] - w[0]) as f32).collect();
+        (
+            spans.iter().sum::<f32>() / spans.len() as f32,
+            0.5 * (high - low),
+        )
+    }
+
+    #[test]
+    fn the_wow_flutter_modulation_period_and_depth_measure_as_set() {
+        // Wow only: rate #1 at 0.1837 is 0.1 + 4.9·v ≈ 1.00 Hz, amount #3 at full is a depth of
+        // (e^5 − 1)·0.00678 ≈ 1.0, so the delay swings ±½·0.142·48000 = ±3408 samples around its
+        // centre with a 48000-sample period. Random amount (#10) off, flutter amount (#6) off.
+        let delays = ramp_delays(43, &[(1, 0.1837), (3, 1.0), (6, 0.0), (10, 0.0)], 144_000);
+        let (period, depth) = modulation(&delays, 48_000..144_000);
+        assert!(
+            (period - 48_000.0).abs() <= 0.05 * 48_000.0,
+            "period {period}"
+        );
+        assert!((depth - 3408.0).abs() <= 0.15 * 3408.0, "depth {depth}");
+        // Flutter only: rate #4 at 1/3 is 5 + 15·v = 10 Hz, amount #6 at full swings the delay
+        // ±½·0.003·48000 = ±72 samples with a 4800-sample period. Wow amount (#3) off.
+        let delays = ramp_delays(43, &[(3, 0.0), (4, 1.0 / 3.0), (6, 1.0), (10, 0.0)], 96_000);
+        let (period, depth) = modulation(&delays, 24_000..96_000);
+        assert!((period - 4800.0).abs() <= 0.06 * 4800.0, "period {period}");
+        assert!((depth - 72.0).abs() <= 0.25 * 72.0, "depth {depth}");
     }
 
     /// The 13 synced LFO periods of Flanger and Phaser.

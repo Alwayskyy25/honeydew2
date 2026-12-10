@@ -12,7 +12,7 @@ use honeydew_audio::device::{
 };
 use honeydew_audio::sample::SampleData;
 
-use crate::audio_engine::{LiveInput, SongAudioEngine, settings, strip_param};
+use crate::audio_engine::{EngineError, LiveInput, SongAudioEngine, settings, strip_param};
 use crate::sample_cache::{Reader, SampleCache};
 use crate::song::Song;
 
@@ -699,6 +699,60 @@ fn warn(msg: &str) {
     eprintln!("{msg}");
 }
 
+/// A song at least this many channels, edited while it plays, gets its engine built on a worker
+/// thread instead of the UI thread: building one is whole-song work (every rack, kit, clip and
+/// prepared action), measured at some 3 ms on this host for 34 channels and 12 ms for 98 — on a
+/// two-big-core phone that stall lands in the frame the note was tapped in, against the callback.
+/// Below it the build is a fraction of a frame and the note is heard at once, as before.
+const BACKGROUND_BUILD_CHANNELS: usize = 24;
+
+/// One engine build for the worker thread: the edited song, the song the playing engine was built
+/// from (the diff's scratch), and what the build reads.
+struct BuildJob {
+    song: Song,
+    last: Song,
+    samples: SampleCache,
+    input: Option<LiveInput>,
+    rate: u32,
+    moved: bool,
+}
+
+/// A finished build, back on the UI thread to hand over.
+struct Built {
+    song: Song,
+    last: Song,
+    edit: edits::Edit,
+    engine: Result<SongAudioEngine, EngineError>,
+}
+
+/// What the worker is asked: build an engine, or drop a superseded one off the UI thread (freeing
+/// a whole engine's allocations there would stall the frame the coalescing just saved).
+enum BuildWork {
+    Build(Box<BuildJob>),
+    Drop(Box<SongAudioEngine>),
+}
+
+/// An edit whose engine is building (or waiting to build) on the worker: the handover it completes
+/// as, and what was sent to the playing engine meanwhile that the new one must hear again — params
+/// and settings a merge would otherwise revert to the built song's values, the loop and live lane
+/// a fresh engine starts without, and the transport's Play state as last sent.
+struct Building {
+    how: Handover,
+    playing: bool,
+    /// The link's build generation when it started; a synchronous engine (a fresh song, Preview,
+    /// a reopen) bumps it, and a build that lands after that is stale and dropped.
+    generation: u64,
+}
+
+/// An edit waiting for the worker: only the latest is kept, so tapping notes into a big song
+/// builds one engine for the last of them, not one per note.
+struct PendingBuild {
+    song: Song,
+    how: Handover,
+    playing: bool,
+    rate: u32,
+}
+
 /// The audio output and the commands waiting for room in its queue. Without an output, or while its stream is
 /// failed, commands are dropped.
 #[derive(Default)]
@@ -778,6 +832,22 @@ pub struct AudioLink {
     /// a snapshot shows the audio thread has taken it (up to a buffer later), the snapshot's tick is that tick: REV, Play's
     /// start point and an edit's engine count from where the transport is going, not from where it was.
     seeking: Option<(u64, u64)>,
+    /// The engine-build worker ([`BACKGROUND_BUILD_CHANNELS`]): jobs out, finished builds back.
+    /// Spawned on first use; never on the web, which has no threads to spare.
+    builder: Option<(
+        std::sync::mpsc::Sender<BuildWork>,
+        std::sync::mpsc::Receiver<Built>,
+    )>,
+    /// The edit building on the worker now.
+    building: Option<Building>,
+    /// The latest edit waiting for the worker, coalesced over any before it.
+    pending_build: Option<PendingBuild>,
+    /// Params, settings, loop and live lane sent while an engine builds, to hear again on the
+    /// engine that takes over ([`Building`]).
+    build_replay: Vec<Command>,
+    /// Bumped whenever an engine is built or reopened on this thread, superseding a background
+    /// build still running.
+    build_generation: u64,
 }
 
 impl AudioLink {
@@ -870,6 +940,60 @@ impl AudioLink {
         {
             waiting.push(cmd);
             return;
+        }
+        // While an engine builds on the worker, what the playing one hears that a merge would
+        // undo is kept to replay on the new one, and the transport state follows the last word.
+        if self.building.is_some() || self.pending_build.is_some() {
+            match &cmd {
+                AudioCommand::Play => {
+                    if let Some(building) = &mut self.building {
+                        building.playing = true;
+                    }
+                    if let Some(pending) = &mut self.pending_build {
+                        pending.playing = true;
+                    }
+                }
+                AudioCommand::Stop => {
+                    if let Some(building) = &mut self.building {
+                        building.playing = false;
+                    }
+                    if let Some(pending) = &mut self.pending_build {
+                        pending.playing = false;
+                    }
+                }
+                AudioCommand::SetParam {
+                    channel,
+                    instance_id,
+                    index,
+                    value,
+                } => self.build_replay.push(AudioCommand::SetParam {
+                    channel: *channel,
+                    instance_id: *instance_id,
+                    index: *index,
+                    value: *value,
+                }),
+                AudioCommand::SetSetting {
+                    channel,
+                    instance_id,
+                    key,
+                    value,
+                } => self.build_replay.push(AudioCommand::SetSetting {
+                    channel: *channel,
+                    instance_id: *instance_id,
+                    key: *key,
+                    value: *value,
+                }),
+                AudioCommand::SetLoop(range) => {
+                    self.build_replay.push(AudioCommand::SetLoop(*range))
+                }
+                AudioCommand::LiveLane { channel, notes } => {
+                    self.build_replay.push(AudioCommand::LiveLane {
+                        channel: *channel,
+                        notes: *notes,
+                    })
+                }
+                _ => {}
+            }
         }
         match cmd {
             AudioCommand::Metronome { on, click, level } => {
@@ -1106,6 +1230,8 @@ impl AudioLink {
         if self.running() {
             return;
         }
+        self.build_generation = self.build_generation.wrapping_add(1);
+        self.pending_build = None;
         self.samples.load_live(song, keep, read);
         // The song's plugins run before an engine is built for it.
         crate::plugins::sync(keep);
@@ -1181,6 +1307,8 @@ impl AudioLink {
 
     /// Changes the output buffer policy, reopening the current stream while preserving transport state.
     pub fn set_low_latency(&mut self, song: &Song, low_latency: u8) {
+        self.build_generation = self.build_generation.wrapping_add(1);
+        self.pending_build = None;
         if self.low_latency == low_latency {
             return;
         }
@@ -1202,6 +1330,8 @@ impl AudioLink {
     /// went).
     #[cfg(target_os = "ios")]
     pub fn reopen(&mut self, song: &Song) {
+        self.build_generation = self.build_generation.wrapping_add(1);
+        self.pending_build = None;
         let mode = self.buffer_mode();
         let Some(sink) = &mut self.sink else { return };
         self.seeking = None;
@@ -1222,6 +1352,8 @@ impl AudioLink {
     }
 
     pub fn set_sound_mode(&mut self, song: &Song, sound_mode: u8) {
+        self.build_generation = self.build_generation.wrapping_add(1);
+        self.pending_build = None;
         if self.sound_mode == sound_mode {
             return;
         }
@@ -1243,6 +1375,8 @@ impl AudioLink {
     /// Reopens the running output at `song`'s sample rate (PR #87), the transport kept, the samples already loaded.
     /// A failure leaves it failed, as a sound-mode change does; without an output the next one opens at the rate.
     fn set_sample_rate(&mut self, song: &Song) {
+        self.build_generation = self.build_generation.wrapping_add(1);
+        self.pending_build = None;
         let mode = self.buffer_mode();
         let Some(sink) = &mut self.sink else { return };
         self.seeking = None;
@@ -1322,6 +1456,8 @@ impl AudioLink {
     // ponytail: the snapshot's meters are a fresh Vec each frame (32 bytes a module, built in `crates/audio`), one
     // allocation per frame while playing; reuse a buffer there if a profile ever shows it.
     pub fn poll(&mut self) -> Option<OutputSnapshot> {
+        // A background engine build that finished hands over now, before this frame's commands.
+        self.complete_build();
         // The previews the engine (and any command still queued) let go of are freed here, on this thread.
         self.previews.retain(|d| Arc::strong_count(d) > 1);
         let mut snapshot = self.sink.as_mut().map(|s| s.snapshot());
@@ -1371,6 +1507,195 @@ impl AudioLink {
         self.count_in.is_some()
     }
 
+    /// Spawns the engine-build worker on first use ([`BACKGROUND_BUILD_CHANNELS`]); false where
+    /// there is none to spawn (the web), so the caller builds on this thread as before.
+    fn ensure_builder(&mut self) -> bool {
+        if self.builder.is_some() {
+            return true;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (jobs, work) = std::sync::mpsc::channel::<BuildWork>();
+            let (done, built) = std::sync::mpsc::channel::<Built>();
+            let spawned = std::thread::Builder::new()
+                .name("honeydew-engine-build".into())
+                .spawn(move || {
+                    while let Ok(work) = work.recv() {
+                        match work {
+                            BuildWork::Drop(engine) => drop(engine),
+                            BuildWork::Build(job) => {
+                                let BuildJob {
+                                    song,
+                                    mut last,
+                                    samples,
+                                    input,
+                                    rate,
+                                    moved,
+                                } = *job;
+                                let edit = edits::edit(&mut last, &song, moved);
+                                let engine = SongAudioEngine::with_input(
+                                    &song,
+                                    rate as f32,
+                                    &samples,
+                                    input.as_ref(),
+                                );
+                                if done
+                                    .send(Built {
+                                        song,
+                                        last,
+                                        edit,
+                                        engine,
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                return false;
+            }
+            self.builder = Some((jobs, built));
+            true
+        }
+    }
+
+    /// Sends the waiting edit to the worker. The song the playing engine was built from goes with
+    /// it as the diff's scratch and comes back in [`Built`]; until a build completes, that song
+    /// is still the one playing, however many edits coalesce over it.
+    fn start_pending_build(&mut self) {
+        let Some(pending) = self.pending_build.take() else {
+            return;
+        };
+        let Some(last) = self.song.take() else {
+            // Nothing built to take over from: the next edit builds on this thread.
+            self.pending_build = None;
+            self.build_replay.clear();
+            return;
+        };
+        let job = BuildJob {
+            song: pending.song,
+            last,
+            samples: self.samples.clone(),
+            input: self.input.clone(),
+            rate: pending.rate,
+            moved: self.tempo.is_some(),
+        };
+        self.building = Some(Building {
+            how: pending.how,
+            playing: pending.playing,
+            generation: self.build_generation,
+        });
+        if let Some((jobs, _)) = &self.builder
+            && jobs.send(BuildWork::Build(Box::new(job))).is_err()
+        {
+            // The worker is gone; forget it, so the next edit builds on this thread. This edit's
+            // engine never arrives: the playing one goes on, and the next edit rebuilds whole.
+            self.builder = None;
+            self.building = None;
+            self.build_replay.clear();
+        }
+    }
+
+    /// Takes a finished background build in, once a frame from [`Self::poll`]: a superseded one
+    /// is dropped on the worker and the latest waiting edit starts; the last one hands over as
+    /// the synchronous path does, then hears again what was sent while it built.
+    fn complete_build(&mut self) {
+        let Some((_, built)) = &self.builder else {
+            return;
+        };
+        let Ok(built) = built.try_recv() else {
+            return;
+        };
+        let Some(building) = self.building.take() else {
+            return;
+        };
+        let Built {
+            song,
+            last,
+            edit,
+            engine,
+        } = built;
+        if building.generation != self.build_generation {
+            // A synchronous engine superseded this build while it ran; the song it would have
+            // replaced is not `last` any more, so nothing is restored.
+            self.build_replay.clear();
+            if let Ok(engine) = engine
+                && let Some((jobs, _)) = &self.builder
+            {
+                let _ = jobs.send(BuildWork::Drop(Box::new(engine)));
+            }
+            if self.pending_build.is_some() {
+                self.start_pending_build();
+            }
+            return;
+        }
+        if self.pending_build.is_some() {
+            // A newer edit is waiting: this engine is already stale. Its song never played, so
+            // the diff's scratch goes back for the waiting edit to diff against.
+            self.song = Some(last);
+            if let Ok(engine) = engine
+                && let Some((jobs, _)) = &self.builder
+            {
+                let _ = jobs.send(BuildWork::Drop(Box::new(engine)));
+            }
+            self.start_pending_build();
+            return;
+        }
+        if !self.running() {
+            // The stream failed or stopped while it built: a reopen builds from the current
+            // song, and this engine would only be dropped by it.
+            self.song = Some(last);
+            self.build_replay.clear();
+            if let Ok(engine) = engine
+                && let Some((jobs, _)) = &self.builder
+            {
+                let _ = jobs.send(BuildWork::Drop(Box::new(engine)));
+            }
+            return;
+        }
+        match engine {
+            Ok(mut engine) => {
+                engine.set_multi_core(self.multi_core);
+                engine.set_truncated_notes(self.truncated_notes);
+                self.keep_controllers(&mut engine, &last, &song);
+                let resync = (edit.resync || building.how == Handover::Undo)
+                    && building.how != Handover::Quiet;
+                let engine = engine.adopting_edit(resync, edit.silence);
+                self.built_input.clone_from(&self.input);
+                self.send(AudioCommand::ReplaceSong(Box::new(engine)));
+                if building.playing {
+                    self.send(AudioCommand::Play);
+                }
+                // What the playing engine heard while this one built, again for this one: a
+                // merge reverts params to the built song's values, and a fresh engine starts
+                // with the song's loop and no live lane.
+                for cmd in std::mem::take(&mut self.build_replay) {
+                    self.send(cmd);
+                }
+                if let Some(tempo) = self.tempo {
+                    self.send(AudioCommand::SetTempo(tempo as f32));
+                } else {
+                    self.tempo = None;
+                }
+                self.resend_settings(&song);
+                self.refresh_recovery(&song);
+                self.song = Some(song);
+            }
+            Err(error) => {
+                warn(&format!("the edited song does not build: {error:?}"));
+                self.song = Some(last);
+                self.build_replay.clear();
+            }
+        }
+    }
+
     /// Hands the audio an engine rebuilt from `song` after an edit, at `tick` (the transport position before the
     /// edit; Stop is a pause, so a stopped position is kept too), playing if `playing`. The new samples are read with
     /// `read` first. On failure the old engine keeps playing the old song. Without a running output nothing is built
@@ -1414,9 +1739,43 @@ impl AudioLink {
                 return false;
             }
         };
-        self.samples.load_live(song, keep, read);
+        // A Quiet edit (a tapped note or hit, Clear, Fill) changes no sample reference and no
+        // module: the cache and the plugin instances already hold what its engine builds from,
+        // so the two whole-song walks are skipped. Every other handover pays them as before.
+        if how != Handover::Quiet {
+            self.samples.load_live(song, keep, read);
+            crate::plugins::sync(keep);
+        }
         crate::plugins::set_rate(rate);
-        crate::plugins::sync(keep);
+        // A big song edited while it plays builds its engine on the worker thread, coalescing
+        // edits that land while one builds ([`BACKGROUND_BUILD_CHANNELS`]): the playing engine
+        // goes on until the new one is ready, a frame or few later, and the tap's frame pays a
+        // song clone instead of a whole-song build. A fresh engine and Preview keep their
+        // transport semantics on this thread, as does a song with nothing built to take over.
+        if playing
+            && matches!(how, Handover::Quiet | Handover::Edit | Handover::Undo)
+            && song.channels.len() >= BACKGROUND_BUILD_CHANNELS
+            && (self.song.is_some() || self.building.is_some())
+            && self.ensure_builder()
+        {
+            self.pending_build = Some(PendingBuild {
+                song: song.clone(),
+                how,
+                playing,
+                rate,
+            });
+            if self.building.is_none() {
+                self.start_pending_build();
+            }
+            return true;
+        }
+        // A synchronous build supersedes any waiting edit: its engine is the newest, and the
+        // waiting one must not land after it. A build already running is discarded the same way
+        // when it lands, against the song this build leaves in `self.song`.
+        if self.pending_build.take().is_some() {
+            self.build_replay.clear();
+        }
+        self.build_generation = self.build_generation.wrapping_add(1);
         let moved = self.tempo.is_some();
         let mut last = self.song.take().filter(|_| how != Handover::Fresh);
         let edit = last.as_mut().map(|last| match how {
@@ -3034,5 +3393,137 @@ mod tests {
             learn.as_str(),
         ];
         assert_eq!(rec.take(), sent);
+    }
+
+    /// A big song edited while it plays builds its engine on the worker: the edit returns at
+    /// once with nothing sent, edits landing while one builds coalesce into one engine for the
+    /// latest, and what was sent meanwhile (a param, a Stop) is heard again on the new engine —
+    /// the Stop wins over the edit's Play.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_big_song_edited_while_playing_builds_in_the_background_and_coalesces() {
+        let rec = Recorder::default();
+        let mut link = started(&rec);
+        let mut song = Song::default();
+        while song.channels.len() < BACKGROUND_BUILD_CHANNELS {
+            song.insert_channel(1, ChannelKind::Synth(SynthKind::MiniSynth));
+        }
+        assert!(fresh(&mut link, &song, true, 0));
+        rec.take();
+        // Two Quiet edits and a param and a Stop, all before any poll takes a build in.
+        assert!(link.replace_song_keeping(&song, &song, true, 0, &|_| None, Handover::Quiet));
+        assert!(link.replace_song_keeping(&song, &song, true, 0, &|_| None, Handover::Quiet));
+        link.send(AudioCommand::SetParam {
+            channel: 1,
+            instance_id: 0,
+            index: 0,
+            value: 0.5,
+        });
+        link.send(AudioCommand::Stop);
+        assert_eq!(rec.take(), ["SetParam 1 0 0 0.500", "Stop"]);
+        // Poll until the coalesced engine lands: exactly one ReplaceSong, no Play (the Stop
+        // came after), and the param replayed after it.
+        let mut sent = Vec::new();
+        for _ in 0..500 {
+            link.poll();
+            sent.extend(rec.take());
+            if sent.iter().any(|c| c.starts_with("ReplaceSong")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            sent,
+            ["ReplaceSong adopting no-resync", "SetParam 1 0 0 0.500",],
+            "one coalesced engine, the Stop kept, the param replayed"
+        );
+    }
+
+    /// BENCH (lightening round 3): what one note edit pays on the UI thread — the stages of
+    /// `replace_song_keeping` for a Quiet edit, on the demo song stacked like `bench_stacked_demo`.
+    /// `cargo test --release --lib bench_rebuild_edit -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_rebuild_edit() {
+        for copies in [8usize, 24] {
+            let mut song = crate::flm::read(&crate::content::demo_songs().remove(0).1).unwrap();
+            for index in (1..song.channels.len()).rev() {
+                if matches!(
+                    song.channels[index].kind,
+                    ChannelKind::Synth(_) | ChannelKind::Drums
+                ) {
+                    for _ in 1..copies {
+                        song.clone_channel(index);
+                    }
+                }
+            }
+            let clips: usize = song
+                .channels
+                .iter()
+                .flat_map(|c| &c.lanes)
+                .map(|l| l.clips.len())
+                .sum();
+            let mut cache = SampleCache::default();
+            cache.load(&song, &|_| None);
+            let n = 30;
+            let time = |label: &str, mut f: Box<dyn FnMut() + '_>| {
+                let mut us: Vec<f64> = (0..n)
+                    .map(|_| {
+                        let start = Instant::now();
+                        f();
+                        start.elapsed().as_secs_f64() * 1e6
+                    })
+                    .collect();
+                us.sort_by(f64::total_cmp);
+                println!(
+                    "REBUILD {copies} copies ({} ch, {clips} clips) {label}: mean {:8.1} us, median {:8.1} us",
+                    song.channels.len(),
+                    us.iter().sum::<f64>() / us.len() as f64,
+                    us[us.len() / 2],
+                );
+            };
+            time(
+                "song.clone",
+                Box::new(|| {
+                    std::hint::black_box(song.clone());
+                }),
+            );
+            let mut last = song.clone();
+            time(
+                "edits::edit",
+                Box::new(|| {
+                    std::hint::black_box(edits::edit(&mut last, &song, false));
+                }),
+            );
+            time(
+                "engine build",
+                Box::new(|| {
+                    std::hint::black_box(
+                        SongAudioEngine::with_samples(&song, 48_000.0, &cache).unwrap(),
+                    );
+                }),
+            );
+            let read = |_: &ContentPath| None;
+            time(
+                "samples load_live (hit)",
+                Box::new(|| {
+                    cache.load_live(&song, &song, &read);
+                }),
+            );
+            let mut history = crate::history::History::new(&song);
+            time(
+                "history sync+edited",
+                Box::new(|| {
+                    history.sync(&song);
+                    std::hint::black_box(history.edited(&song, true));
+                }),
+            );
+            time(
+                "cache.clone",
+                Box::new(|| {
+                    std::hint::black_box(cache.clone());
+                }),
+            );
+        }
     }
 }

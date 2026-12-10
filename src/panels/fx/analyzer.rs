@@ -765,7 +765,7 @@ impl Graphs {
         // What the input changed shows on the next frame.
         let touched = plot.is_pointer_button_down_on() || plot.clicked() || plot.double_clicked();
         if frozen || zoomed || touched {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
     }
 

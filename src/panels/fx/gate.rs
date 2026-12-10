@@ -124,7 +124,7 @@ fn level_meter(
     let level = level(ui, module, left);
     let peak = animate(ui, id, -60.0, |peak, dt| peak_step(peak, dt, level));
     if peak > level {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     }
     let caption = if left { "Left" } else { "Right" };
     let center = Align2::CENTER_CENTER;

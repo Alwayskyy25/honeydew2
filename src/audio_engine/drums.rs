@@ -62,6 +62,12 @@ impl Kit {
     /// its channel being out of the mix ([`Self::out`]).
     pub fn render(&mut self, buffers: &mut [OwnedStereoBuffer]) {
         for (pad, &output) in self.outputs.iter().enumerate() {
+            // A pad with no active voice adds exact silence: skip its fill, process and add, which
+            // otherwise cost two stereo passes per pad per segment, sounding or not.
+            if !self.sampler.pad_sounding(pad) {
+                self.peaks[pad] = [0.0; 2];
+                continue;
+            }
             let buffer = &mut buffers[output];
             let frames = buffer.left.len().min(self.scratch.left.len());
             let (left, right) = (

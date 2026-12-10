@@ -352,7 +352,7 @@ fn rhythm_display<const RHYTHM: usize>(
         p.step(dt, step, n, hit)
     });
     if step.is_some() || pulses.values.iter().any(|&v| v > 0.0) {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     }
     let head = |painter: &eframe::egui::Painter, alpha: f32| {
         if let Some(step) = step {
@@ -390,7 +390,7 @@ fn rhythm_display<const RHYTHM: usize>(
         (*ring, moving)
     });
     if moving {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     }
     let (painter, px) = (ui.painter(), 1.0 / cx.m.ppp());
     painter.circle_stroke(centre, r0, Stroke::new(0.04 * u, ink.gamma_multiply(LIT)));

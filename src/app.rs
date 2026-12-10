@@ -1903,7 +1903,8 @@ impl HoneydewApp {
         let page = (self.nav.overlays.iter())
             .any(|o| matches!(o, Overlay::MainMenu(views::MenuTab::Project)));
         if page && p.moving() {
-            ctx.request_repaint();
+            // The meter's fall is an animation: paced by the governor, not past it.
+            crate::ui::request_animated_repaint(ctx);
         }
     }
 
@@ -2522,7 +2523,9 @@ impl HoneydewApp {
                 let width = regions.area.width() * metrics.ppp();
                 let open = self.slots.rack.slide(racked, width, ui.ctx());
                 if open > 0.0 && open < 1.0 {
-                    ui.ctx().request_repaint();
+                    // The slide is an animation: paced by the governor, so opening the rack
+                    // mid-play does not force vsync frames against the callback.
+                    crate::ui::request_animated_repaint(ui.ctx());
                 }
                 regions = regions.with_rack(open, &metrics);
                 // The keyboard settings strip takes its height off the top of the keys.
@@ -2586,7 +2589,7 @@ impl HoneydewApp {
                 let step = crate::ui::anim::step(ui.ctx(), crate::ui::anim::PANEL_KEEP);
                 let moving = split.step(editor, view_rect.height() * metrics.ppp(), step);
                 if moving {
-                    ui.ctx().request_repaint();
+                    crate::ui::request_animated_repaint(ui.ctx());
                 }
                 let split = *split;
                 // While the split is still opening on an editor, it draws two full scenes a frame — the
@@ -3129,7 +3132,9 @@ impl HoneydewApp {
             }
             _ => {
                 self.shed.update(self.now, false, 0.0, self.shed.underruns);
-                crate::ui::publish_frame_interval(ctx, std::time::Duration::from_millis(16));
+                // Fully at rest there is no callback to protect: animations (a panel slide)
+                // ask for the next frame at once, as they did before they were paced.
+                crate::ui::publish_frame_interval(ctx, std::time::Duration::ZERO);
             }
         }
         #[cfg(debug_assertions)]

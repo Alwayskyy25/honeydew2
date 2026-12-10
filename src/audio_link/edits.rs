@@ -2,6 +2,8 @@
 //! channel and module by module (`SongAudioEngine::adopting_edit`), so the sound goes on as if the engine were never
 //! rebuilt, and the difference of the songs says whether it re-syncs and which channels get all notes off first.
 
+use std::collections::HashMap;
+
 use crate::song::{Channel, Clip, Event, Lane, LaneKind, Song};
 
 /// How the engine for an edited song takes over the playing one.
@@ -29,21 +31,36 @@ pub(super) struct Edit {
 /// the channels its MIDI sends play into, with no re-sync. `last` is scratch.
 pub(super) fn edit(last: &mut Song, new: &Song, tempo_moved: bool) -> Edit {
     let tempo = tempo_moved || last.tempo_bpm != new.tempo_bpm;
+    // Channels match by id, looked up in maps built once: the linear finds this replaces made
+    // the diff quadratic in channels, paid on every edit of a big song.
+    let in_new: HashMap<i32, usize> = new
+        .channels
+        .iter()
+        .enumerate()
+        .map(|(index, c)| (c.id, index))
+        .collect();
+    let in_last: HashMap<i32, usize> = last
+        .channels
+        .iter()
+        .enumerate()
+        .map(|(index, c)| (c.id, index))
+        .collect();
     let deleted: Vec<i32> = (last.channels.iter().map(|c| c.id))
-        .filter(|id| !new.channels.iter().any(|c| c.id == *id))
+        .filter(|id| !in_new.contains_key(id))
         .collect();
     let mut edit = Edit {
         // A tempo change re-renders the audio clips' samples and re-syncs; without any it does nothing.
         resync: (tempo && sampled(new)) || !deleted.is_empty(),
         silence: Vec::new(),
     };
-    fn midi_sends(song: &Song, id: i32) -> &[crate::song::MidiSend] {
-        let channel = song.channels.iter().find(|c| c.id == id);
-        channel.map_or(&[], |c| &c.file.midi_sends)
+    fn midi_sends(song: &Song, at: Option<usize>) -> &[crate::song::MidiSend] {
+        at.map_or(&[], |index| &song.channels[index].file.midi_sends)
     }
-    if (last.channels.iter()).any(|a| midi_sends(new, a.id) != midi_sends(last, a.id)) {
+    if last.channels.iter().enumerate().any(|(index, a)| {
+        midi_sends(new, in_new.get(&a.id).copied()) != midi_sends(last, Some(index))
+    }) {
         edit.resync = true;
-        let index = |id| new.channels.iter().position(|c| c.id == id);
+        let index = |id| in_new.get(&id).copied();
         let sends = last.channels.iter().flat_map(|a| &a.file.midi_sends);
         let targets = sends
             .filter(|s| s.enabled)
@@ -55,15 +72,16 @@ pub(super) fn edit(last: &mut Song, new: &Song, tempo_moved: bool) -> Edit {
         }
     }
     for a in &mut last.channels {
-        if let Some(b) = new.channels.iter().find(|b| b.id == a.id) {
-            renumber(a, b, &deleted);
+        if let Some(&at) = in_new.get(&a.id) {
+            renumber(a, &new.channels[at], &deleted);
         }
     }
     last.keep_current_clips(new);
     for (index, b) in new.channels.iter().enumerate() {
-        let Some(a) = last.channels.iter().find(|a| a.id == b.id) else {
+        let Some(&at) = in_last.get(&b.id) else {
             continue;
         };
+        let a = &last.channels[at];
         if a.lanes == b.lanes {
             continue;
         }
@@ -85,8 +103,9 @@ pub(super) fn edit(last: &mut Song, new: &Song, tempo_moved: bool) -> Edit {
     // at the new ones. It gets all notes off, and so do the channels its MIDI sends forward them to, down the chain;
     // nothing re-syncs, so the audio clips play on, and the next notes play through the new note effects.
     let changed = |b: &Channel| {
-        let a = last.channels.iter().find(|a| a.id == b.id);
-        a.is_some_and(|a| note_effects_changed(a, b))
+        in_last
+            .get(&b.id)
+            .is_some_and(|&at| note_effects_changed(&last.channels[at], b))
     };
     let mut moved: Vec<usize> = (0..new.channels.len())
         .filter(|&index| changed(&new.channels[index]))
@@ -96,7 +115,7 @@ pub(super) fn edit(last: &mut Song, new: &Song, tempo_moved: bool) -> Edit {
         at += 1;
         let sends = new.channels[channel].file.midi_sends.iter();
         for send in sends.filter(|s| s.enabled) {
-            let target = (new.channels.iter()).position(|c| c.id == send.target_channel_id);
+            let target = in_new.get(&send.target_channel_id).copied();
             if let Some(target) = target.filter(|t| !moved.contains(t)) {
                 moved.push(target);
             }

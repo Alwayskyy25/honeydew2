@@ -422,6 +422,15 @@ impl PadSampler {
         }
     }
 
+    /// Whether any of `pad`'s voices is active: a pad with none renders exact silence, so its caller may
+    /// skip the fill, the process and the add entirely.
+    pub fn pad_sounding(&self, pad: usize) -> bool {
+        self.voices
+            .chunks(VOICES_PER_PAD)
+            .nth(pad)
+            .is_some_and(|v| v.iter().any(|v| v.active))
+    }
+
     /// How many of `pad`'s voices sound.
     pub fn active_voices(&self, pad: usize) -> usize {
         let voices = self.voices.chunks(VOICES_PER_PAD).nth(pad);
@@ -445,10 +454,7 @@ impl PadSampler {
             self.voices[pad * VOICES_PER_PAD..][..VOICES_PER_PAD].fill(Voice::default());
             return;
         };
-        if !self.voices[pad * VOICES_PER_PAD..][..VOICES_PER_PAD]
-            .iter()
-            .any(|v| v.active)
-        {
+        if !self.pad_sounding(pad) {
             return;
         }
         let params = &p.params;

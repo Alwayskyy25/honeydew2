@@ -825,7 +825,7 @@ impl SidePanel {
             false => anim::browser_slide(anim::elapsed(ctx, id)),
         };
         if p < 1.0 {
-            ctx.request_repaint();
+            crate::ui::request_animated_repaint(ctx);
         }
         // Laid out at rest: the touch handlers never check the animation. Only the drawing slides (below).
         let at = layout(screen, 1.0, m);

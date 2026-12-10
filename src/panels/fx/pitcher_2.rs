@@ -231,7 +231,7 @@ fn display(
             p.step(dt, feed.unwrap_or_default(), x)
         });
         if pitch.since <= LIVE || !pitch.trail.entries.is_empty() {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         pitch_marks(ui.painter(), row, ppp, notes, &pitch, channel);
     }

@@ -349,7 +349,7 @@ impl MainMenu {
         let page_dx = if page_n < n { shift(page_n) } else { 0.0 };
         let dx = shift(n);
         if dx > 0.0 || page_dx > 0.0 || ease(n) > 0.0 {
-            ctx.request_repaint();
+            crate::ui::request_animated_repaint(&ctx);
         }
         // Modal: everything left of the panel closes it ([`Self::panel`]), and undo and redo wait.
         crate::ui::modal_shown(&ctx);

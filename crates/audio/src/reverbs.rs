@@ -302,7 +302,12 @@ impl ReverbState {
         let mut feedback = [0.0; 4];
         for i in 0..4 {
             let phase = self.phase + i as f32 * 0.25;
-            let movement = self.modulation_depth * (TAU * phase).sin();
+            // No modulation depth, no movement: the sine is exact waste, four per sample.
+            let movement = if self.modulation_depth == 0.0 {
+                0.0
+            } else {
+                self.modulation_depth * (TAU * phase).sin()
+            };
             let seconds = LATE[i] * self.room_scale;
             tail[i] = self.late[i].read(seconds * self.sample_rate + movement);
             self.damp[i] = flush(self.damp[i] + self.damping * (tail[i] - self.damp[i]));

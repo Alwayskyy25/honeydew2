@@ -129,7 +129,7 @@ pub(super) fn level_meter(
     // While easing, or while there is input or output: a GR held with silence (a Compressor switched off
     // mid-reduction) shows, but is not repainted for.
     if levels != target || target.output > 0.0 || target.input > 0.0 {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     }
     Vec::new()
 }
