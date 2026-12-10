@@ -219,9 +219,20 @@ impl PitcherState {
             if self.grain_countdown <= 0.0 {
                 let period = (self.sample_rate / self.tracked_frequency).round() as usize;
                 let (latency, formant) = (self.latency, self.formant_ratio());
-                (self.grains).emit(&self.history, index, index, latency, period.max(8), formant);
-                self.grain_countdown +=
+                let spacing =
                     (self.sample_rate / (self.tracked_frequency * self.ratio)).clamp(8.0, window);
+                (self.grains).emit(
+                    &self.history,
+                    index,
+                    index,
+                    GrainSpec {
+                        latency,
+                        period: period.max(8),
+                        formant,
+                        spacing,
+                    },
+                );
+                self.grain_countdown += spacing;
             }
         } else {
             self.grain_countdown = 0.0;
@@ -295,13 +306,31 @@ const LOWEST: f32 = 55.0;
 /// about 1, and over 0.25 for corrections up to 6 semitones down.
 const FULL: f32 = 0.25;
 
-/// Both Pitchers' formant-keeping resynthesis (PSOLA): grains two source periods long, centred on the input's peaks,
-/// overlap-added at the corrected period. A grain read `formant` times as fast as it plays has its formants moved by
-/// that factor; its pitch comes from the spacing. Sized off the audio thread.
+/// Both Pitchers' formant-keeping resynthesis (PSOLA): grains centred on the input's peaks, overlap-added at the
+/// corrected period. A grain read `formant` times as fast as it plays has its formants moved by that factor; its
+/// pitch comes from the spacing. The grain's window spans two OUTPUT periods (the caller's `spacing`), not two
+/// source periods: with a source-period window, grains placed closer than a source period (any correction up)
+/// overlap their neighbours half a source period out of phase, and on a near-pure tone the overlap cancels the
+/// signal outright (measured: a 220 Hz sine an octave up came out at RMS 0.003 of 0.495). A window two output
+/// periods wide sums to a constant under the placing, so the grains add in phase at any correction. Sized off the
+/// audio thread.
 pub(crate) struct Grains {
     /// Per output frame, the grains summed (left and right) and their window weights.
     pub(crate) output: [Vec<f32>; 2],
     pub(crate) weights: Vec<f32>,
+}
+
+/// One grain to emit, as the caller's current state describes it.
+#[derive(Clone, Copy)]
+pub(crate) struct GrainSpec {
+    /// The caller's latency: the grain lands that far ahead of the dry path, less its period.
+    pub latency: usize,
+    /// The tracked voice's period, frames.
+    pub period: usize,
+    /// How fast the grain reads its source (1 keeps the formants where the voice has them).
+    pub formant: f32,
+    /// The frames until the next grain: two output periods, the window's width.
+    pub spacing: f32,
 }
 
 impl Grains {
@@ -313,25 +342,26 @@ impl Grains {
         }
     }
 
-    /// Adds a grain of a voice of `period` frames from `history` (left, right, and the reference whose peak marks it;
-    /// the newest frame at `write_index`), read `formant` times as fast, to play from `latency − period − radius` frames
-    /// after output frame `now`, never before the next. None when the latency has no room for 8 frames either side.
+    /// Adds a grain of a voice of `spec.period` frames from `history` (left, right, and the reference whose peak
+    /// marks it; the newest frame at `write_index`), read `spec.formant` times as fast, to play from
+    /// `spec.latency − spec.period − radius` frames after output frame `now`, never before the next. The window's
+    /// radius is the caller's grain `spec.spacing` (two output periods wide; see the type's doc), bounded by the
+    /// room the latency leaves. None when that room is under 8 frames.
     pub(crate) fn emit(
         &mut self,
         history: &[Vec<f32>; 3],
         write_index: usize,
         now: usize,
-        latency: usize,
-        period: usize,
-        formant: f32,
+        spec: GrainSpec,
     ) {
-        let radius = period.min(latency.saturating_sub(period + 1));
+        let (latency, period, formant) = (spec.latency, spec.period, spec.formant);
+        let radius = (spec.spacing.round() as usize).min(latency.saturating_sub(period + 1));
         if radius < 8 {
             return;
         }
         let back = |lag| back(write_index, history[0].len(), lag);
-        // The pitch mark lies far enough back for the faster read.
-        let search_start = (period as f32 * formant.max(1.0)).ceil() as usize;
+        // The pitch mark lies far enough back for the grain's whole read (its radius at the formant's speed).
+        let search_start = ((period as f32).max(radius as f32) * formant.max(1.0)).ceil() as usize;
         let mut lag = search_start;
         let mut peak = f32::NEG_INFINITY;
         for candidate in search_start..=search_start + period {

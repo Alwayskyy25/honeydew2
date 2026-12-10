@@ -218,7 +218,21 @@ impl Pitcher2State {
         let period = period.clamp(8, self.window / 2);
         let (now, formant) = (self.output_index(), self.formant_factor());
         let (index, latency) = (self.write_index, self.latency);
-        (self.grains).emit(&self.history, index, now, latency, period, formant);
+        // The spacing the countdown is about to use (the same vibrato, off the same phase).
+        let vibrato = 2.0_f32.powf(self.params[24] * 0.3 * (TAU * self.vibrato_phase).sin() / 12.0);
+        let spacing = (self.sample_rate / (self.tracked_frequency * self.ratio * vibrato))
+            .clamp(8.0, self.sample_rate / 65.0);
+        (self.grains).emit(
+            &self.history,
+            index,
+            now,
+            crate::pitcher::GrainSpec {
+                latency,
+                period,
+                formant,
+                spacing,
+            },
+        );
     }
 
     /// The grains' frame for this one.

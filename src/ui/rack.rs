@@ -183,8 +183,6 @@ pub fn ui_height(type_id: u16) -> Option<f32> {
         honeydew_audio::modulator::MODULATOR => 8.5,
         honeydew_audio::de_esser::DE_ESSER | honeydew_audio::denoise::DENOISE => 7.5,
         honeydew_audio::half_time::HALF_TIME => 6.0,
-        // Harmor: the GMSynth's card size (its panel has the same 7.49 U of content).
-        honeydew_audio::harmor::HARMOR => 9.5,
         _ => return None,
     })
 }

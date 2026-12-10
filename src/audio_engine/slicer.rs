@@ -183,7 +183,12 @@ pub fn auto_clip(
         slicers(song.channels.get(channel)?, samples).find(|s| s.instance_id == instance_id)?;
     let sample = loaded.sample?;
     let frames = sample.frames();
-    let beats = slicer::auto_clip_beats(frames, sample.meta.tempo, song.tempo_bpm);
+    let beats = slicer::auto_clip_beats(
+        frames,
+        sample.sample_rate,
+        sample.meta.tempo,
+        song.tempo_bpm,
+    );
     let notes = slicer::auto_clip(&loaded.slices, frames, loaded.first, beats);
     let events = notes.iter().map(|note| Event::Note {
         pos: (note.start_beats * f64::from(PPQ)) as u32,
