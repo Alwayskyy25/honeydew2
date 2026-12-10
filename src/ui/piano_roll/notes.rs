@@ -1011,6 +1011,11 @@ pub fn ghost_notes(
 struct ClipGhosts {
     longest: f64,
     plays: Vec<(u64, Ghost)>,
+    /// The clip's density gate as [`Clip::plays_to_draw`] applies it: its loop in ticks and the
+    /// plays-a-pixel factor, so [`GhostPass::at`] can apply the gate at the frame's own pixel
+    /// scale. The pass itself is then zoom-independent: pinch-zooming while playing no longer
+    /// recomputes every clip's plays each frame.
+    gate: Option<(f64, f64)>,
 }
 
 /// The view-independent half of [`ghost_notes`]: every other clip's plays over the edited clip's whole
@@ -1028,13 +1033,14 @@ pub struct GhostPass {
 }
 
 /// The pass for the edited clip (`clip`, of `lane` of `channel`; the first bar without one) in `song`:
-/// each other clip's plays over the pass's whole span, at the pixel scale `px` ([`Clip::plays_to_draw`]).
+/// each other clip's plays over the pass's whole span. The pixel-scale density gate
+/// ([`Clip::plays_to_draw`]) is kept per clip and applied by [`GhostPass::at`], so the pass
+/// does not depend on the zoom it was computed at.
 pub fn ghost_pass(
     song: &Song,
     (channel, lane): (usize, usize),
     clip: Option<&Clip>,
     beats_per_bar: u32,
-    px: f64,
 ) -> GhostPass {
     let bar = BEAT * f64::from(beats_per_bar);
     let (start, lp, visible, offset) = clip.and_then(window).unwrap_or((0.0, bar, bar, 0.0));
@@ -1050,7 +1056,9 @@ pub fn ghost_pass(
                     .map(|(_, len, _)| len)
                     .fold(0.0, f64::max);
                 let mut plays = Vec::new();
-                for (tick, e) in c.plays_to_draw(start.floor() as u64, end.ceil() as u64, px) {
+                // A zero pixel scale opens the density gate for every looping clip; `at`
+                // re-applies it at the frame's scale from the gate kept below.
+                for (tick, e) in c.plays_to_draw(start.floor() as u64, end.ceil() as u64, 0.0) {
                     if let (Some((at, len, key)), &Event::Note { velocity, pan, .. }) = (note(e), e)
                     {
                         plays.push((
@@ -1070,7 +1078,17 @@ pub fn ghost_pass(
                         ));
                     }
                 }
-                clips.push(ClipGhosts { longest, plays });
+                let gate = c.loop_ticks().map(|lp| {
+                    (
+                        lp,
+                        (c.events.len() as f64 / crate::song::MAX_PLAYS_A_PIXEL).max(1.0),
+                    )
+                });
+                clips.push(ClipGhosts {
+                    longest,
+                    plays,
+                    gate,
+                });
             }
         }
     }
@@ -1088,9 +1106,14 @@ impl GhostPass {
     /// from its longest note capped by the view's width, exactly as [`ghost_notes`] builds them, and a span
     /// takes the plays in its tick range ([`Clip::plays_to_draw`]'s own bounds, floored and ceiled as there),
     /// span by span in order — so the result is [`ghost_notes`]' own, in its order, duplicates included.
-    pub fn at(&self, view: std::ops::Range<f64>) -> Vec<Ghost> {
+    pub fn at(&self, view: std::ops::Range<f64>, px: f64) -> Vec<Ghost> {
         let mut ghosts = Vec::new();
         for clip in &self.clips {
+            // The density gate at this frame's pixel scale, exactly as `plays_to_draw` would
+            // have applied it when the pass was computed at that scale.
+            if !clip.gate.is_some_and(|(lp, plays)| lp >= px * plays) {
+                continue;
+            }
             let longest = clip.longest.min(view.end - view.start);
             let from = view.start - longest;
             // u in [from, view.end) or a loop later: two spans, or the whole pass when the view holds a loop.
@@ -1121,8 +1144,8 @@ impl GhostPass {
     }
 }
 
-/// What a kept [`GhostPass`] was computed from: the edited clip's place, the time signature and the pixel
-/// scale, and a fingerprint of everything [`ghost_notes`] reads in the song — every channel's hue, every
+/// What a kept [`GhostPass`] was computed from: the edited clip's place, the time signature,
+/// and a fingerprint of everything [`ghost_notes`] reads in the song — every channel's hue, every
 /// lane's kind and hidden flag, every clip's id, window and source length, and every event. Equal keys mean
 /// the kept pass is still the song's own; a song edit, a channel or lane change, a clip move — anything the
 /// ghost notes are made of — changes the fingerprint. The fold is over the events' own fields, far cheaper
@@ -1133,11 +1156,10 @@ pub struct GhostKey {
     events: usize,
     edited: (usize, usize, Option<u32>),
     bar_beats: u32,
-    px: u64,
 }
 
 impl GhostKey {
-    pub fn of(song: &Song, edited: (usize, usize, Option<u32>), bar_beats: u32, px: f64) -> Self {
+    pub fn of(song: &Song, edited: (usize, usize, Option<u32>), bar_beats: u32) -> Self {
         fn mix(hash: u64, value: u64) -> u64 {
             (hash.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95)
         }
@@ -1225,7 +1247,6 @@ impl GhostKey {
             events,
             edited,
             bar_beats,
-            px: px.to_bits(),
         }
     }
 }

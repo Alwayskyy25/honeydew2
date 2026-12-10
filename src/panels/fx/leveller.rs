@@ -174,7 +174,7 @@ fn live(
     let level = animate(ui, id, SILENCE, |level, dt| level.step(dt, block, target));
     meter(ui.painter(), cx, rect, ink, level);
     if level != SILENCE {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     }
 }
 

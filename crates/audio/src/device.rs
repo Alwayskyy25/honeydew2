@@ -455,6 +455,23 @@ impl MeterBank {
         )
     }
 
+    /// Whether `renderer`'s meters are this bank's, key for key, rest analysis for rest analysis, and its
+    /// modulated params too: a note edit's engine, whose meters never changed. The bank then carries over
+    /// as it is — no fresh bank of `SLOTS` visual frames per meter is allocated and seeded per edit.
+    fn matches<R: AudioRenderer>(&self, renderer: &R) -> bool {
+        self.0.len() == renderer.meter_count()
+            && self.0.iter().enumerate().all(|(index, cell)| {
+                cell.key == renderer.meter_key(index)
+                    && cell.rest.as_ref() == renderer.analysis(index)
+            })
+            && self.3.len() == renderer.modulated().len()
+            && self
+                .3
+                .iter()
+                .zip(renderer.modulated())
+                .all(|((m, _), r)| (m.key, m.index) == (r.key, r.index))
+    }
+
     /// Each meter starting at `old`'s last read under its key (an edit's replace reads no 0 until the new
     /// renderer's first callback). On the app thread, before the bank is shared.
     fn seeded(self, old: &MeterBank) -> Self {
@@ -997,8 +1014,15 @@ impl<R: AudioRenderer> AudioOutput<R> {
     pub fn send(&mut self, command: AudioCommand<R>) -> Result<(), AudioCommand<R>> {
         match command {
             AudioCommand::ReplaceSong(renderer) => {
-                let meters = Arc::new(MeterBank::new(&*renderer).seeded(&self.meters));
+                // An adopting edit that changed no meter (a note tap) keeps the bank it had: its
+                // visuals, reader state and modulated values are already the new engine's. A fresh
+                // renderer starts at rest, sounding keys included, so it always gets its own bank.
                 let adopts = renderer.adopts();
+                let meters = if adopts && self.meters.matches(&*renderer) {
+                    Arc::clone(&self.meters)
+                } else {
+                    Arc::new(MeterBank::new(&*renderer).seeded(&self.meters))
+                };
                 match self
                     .sender
                     .try_send(CallbackCommand::Replace(renderer, meters.clone()))
@@ -1006,8 +1030,9 @@ impl<R: AudioRenderer> AudioOutput<R> {
                     Ok(()) => {
                         self.sent += 1;
                         let old = std::mem::replace(&mut self.meters, meters);
-                        // Several replaces before a render: the last bank published stands.
-                        if !adopts {
+                        // Several replaces before a render: the last bank published stands. A bank kept
+                        // over is its own predecessor: nothing to fall back to.
+                        if !adopts || Arc::ptr_eq(&old, &self.meters) {
                             self.replaced = None;
                         } else if old.published() {
                             self.replaced = Some(old);

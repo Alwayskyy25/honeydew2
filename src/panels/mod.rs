@@ -924,7 +924,7 @@ pub fn show(
         }
         // In case egui declines the extra pass, and for the controls drawn before their edit (buttons): the next
         // frame shows it.
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     }
     ui.set_clip_rect(outer_clip);
     edits

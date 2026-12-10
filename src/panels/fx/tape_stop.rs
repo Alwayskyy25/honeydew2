@@ -112,7 +112,7 @@ fn spools(ui: &Ui, module: &ModuleInstance) -> f32 {
         last != Some(theta)
     });
     if turned && theta != THETA {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     }
     theta
 }

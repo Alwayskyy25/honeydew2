@@ -2782,10 +2782,16 @@ fn the_rack_slides_in_and_out_and_the_playlist_ends_at_its_left_edge() {
     assert_eq!(grid_right(&rig), 1170.0 - 320.0);
     let repaint = |rig: &Rig| rig.out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
     assert_eq!(repaint(&rig), std::time::Duration::ZERO);
-    // The second step asks again: nothing else wants that frame, so this is the slide's own request.
+    // The second step asks again, paced by the playing governor (FIX-RINGAN-3): the slide no
+    // longer forces a vsync frame past the cap while the transport plays, so its request lands
+    // a cap interval out (the 60 Hz cap plus egui's predicted frame time), not at once.
     rig.frame(vec![]);
     assert_eq!(grid_right(&rig), 1170.0 - 480.0);
-    assert_eq!(repaint(&rig), std::time::Duration::ZERO);
+    let delay = repaint(&rig);
+    assert!(
+        delay > std::time::Duration::ZERO && delay <= std::time::Duration::from_millis(34),
+        "the slide asks at the governor's pace: {delay:?}"
+    );
     for _ in 0..11 {
         rig.frame(vec![]);
     }

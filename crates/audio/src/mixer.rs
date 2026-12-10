@@ -73,6 +73,10 @@ pub enum MixError<E = Infallible> {
 /// plain strip.
 pub struct Mixer {
     channels: Vec<ChannelMix>,
+    /// Each channel's strip gains (left, right) from its level and pan, and each send's gain from its
+    /// level: the Level law's two `powf`s, paid when a control moves instead of every segment.
+    strip_gains: Vec<[f32; 2]>,
+    send_gains: Vec<Vec<f32>>,
     order: Vec<usize>,
     stages: Vec<Vec<usize>>,
     stage_of: Vec<usize>,
@@ -146,6 +150,14 @@ impl Mixer {
             stages[stage_of[index]].push(index);
         }
         Ok(Self {
+            strip_gains: channels
+                .iter()
+                .map(|c| strip_gains(c.level, c.pan))
+                .collect(),
+            send_gains: channels
+                .iter()
+                .map(|c| c.sends.iter().map(|send| level_gain(send.level)).collect())
+                .collect(),
             channels: channels.to_vec(),
             order: queue,
             stages,
@@ -191,6 +203,7 @@ impl Mixer {
         }
         self.channels[channel].level = level;
         self.channels[channel].pan = pan;
+        self.strip_gains[channel] = strip_gains(level, pan);
         Ok(())
     }
 
@@ -214,6 +227,14 @@ impl Mixer {
         } else {
             &mut send.enabled
         } = value;
+        if level {
+            let at = self.channels[channel]
+                .sends
+                .iter()
+                .position(|s| s.target == target)
+                .expect("the send just set");
+            self.send_gains[channel][at] = level_gain(value);
+        }
         Ok(())
     }
 
@@ -252,15 +273,27 @@ impl Mixer {
     pub fn route_channel<B: MixBuffer>(&self, buffers: &mut [B], index: usize) {
         let (left, right) = buffers[index].stereo();
         let channel = &self.channels[index];
-        let gain = level_gain(channel.level);
-        let left_gain = gain * (2.0 - 2.0 * channel.pan).min(1.0);
-        let right_gain = gain * (2.0 * channel.pan).min(1.0);
-        for (left, right) in left.iter_mut().zip(right.iter_mut()) {
-            *left *= left_gain;
-            *right *= right_gain;
+        let [left_gain, right_gain] = self.strip_gains[index];
+        if left_gain == 0.0 && right_gain == 0.0 {
+            // The strip silences the channel: fill, and its sends add that silence.
+            left.fill(0.0);
+            right.fill(0.0);
+            return;
         }
-        for send in channel.sends.iter().filter(|send| send.enabled > 0.5) {
-            let gain = level_gain(send.level);
+        if left_gain != 1.0 || right_gain != 1.0 {
+            for (left, right) in left.iter_mut().zip(right.iter_mut()) {
+                *left *= left_gain;
+                *right *= right_gain;
+            }
+        }
+        for (at, send) in channel.sends.iter().enumerate() {
+            if send.enabled <= 0.5 {
+                continue;
+            }
+            let gain = self.send_gains[index][at];
+            if gain == 0.0 {
+                continue;
+            }
             let (source, target) = if index < send.target {
                 let (before, after) = buffers.split_at_mut(send.target);
                 (&mut before[index], &mut after[0])
@@ -292,6 +325,15 @@ fn valid_controls(level: f32, pan: f32) -> bool {
 /// The channel Level law: dB = 66·v^0.6 − 60, so 0.8531 is unity and 1 is +6 dB;
 /// v = 0 is exact silence. Send Level follows it too, `SEND`@20 stores it the same way (0.8531 = 0 dB) and
 /// @8 is derived from it.
+/// A strip's left and right gains from its level and pan.
+fn strip_gains(level: f32, pan: f32) -> [f32; 2] {
+    let gain = level_gain(level);
+    [
+        gain * (2.0 - 2.0 * pan).min(1.0),
+        gain * (2.0 * pan).min(1.0),
+    ]
+}
+
 fn level_gain(level: f32) -> f32 {
     if level == 0.0 {
         return 0.0;

@@ -145,7 +145,7 @@ fn show_styled<T: Copy>(
 ) -> PopupResult<T> {
     let (phase, a) = anim::sweep(anim::elapsed(ctx, id));
     if phase < 3 {
-        ctx.request_repaint();
+        crate::ui::request_animated_repaint(ctx);
     }
     // The dim goes into the popup's own layer before the popup: under it, over everything else.
     let (key, pass) = (Id::new("popup dim pass"), Some(ctx.cumulative_pass_nr()));

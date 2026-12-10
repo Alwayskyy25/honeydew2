@@ -348,9 +348,15 @@ impl Vowel {
                 1 => VOWEL_B[band] * (1.0 - fraction) + VOWEL_C[band] * fraction,
                 _ => VOWEL_C[band] * (1.0 - fraction) + VOWEL_A[band] * fraction,
             } * scale;
-            for channel in 0..2 {
-                self.formants[channel][band].set(frequency, sample_rate);
-            }
+            // Both channels share the frequency, so the coefficients are computed once and copied;
+            // each channel's filter state stays its own.
+            self.formants[0][band].set(frequency, sample_rate);
+            let (b0, a1, a2) = {
+                let f = &self.formants[0][band];
+                (f.b0, f.a1, f.a2)
+            };
+            let f = &mut self.formants[1][band];
+            (f.b0, f.a1, f.a2) = (b0, a1, a2);
         }
     }
 
@@ -615,13 +621,18 @@ impl Bank {
     }
 
     /// The controls for a block of `frames` frames at `tempo_bpm`, starting at song beat `start_beat` (negative:
-    /// none, so the LFO runs on from its stored phase).
+    /// none, so the LFO runs on from its stored phase). Only the `selected` kind and kinds still running
+    /// their tail are configured: configuring all ten every block paid some sixty transcendentals per
+    /// bank whether or not a kind could sound, and a kind that is neither selected nor running returns
+    /// its input untouched, so its stale coefficients are never read. When it is selected again it is
+    /// configured that same block, before it processes a frame.
     pub(crate) fn prepare_block(
         &mut self,
         settings: &Settings,
         tempo_bpm: f32,
         start_beat: f64,
         frames: usize,
+        selected: Option<usize>,
     ) {
         let Settings {
             x: x_raw,
@@ -646,36 +657,57 @@ impl Bank {
         // The block LFO's "one increment" (Saw's φ′) is the block's advance.
         let lfo = amount * lfo_wave(shape, phase, step);
         let x = (x_raw + lfo).clamp(0.0, 1.0);
-        self.delay.configure(MultiFxDelaySettings {
-            x: x_raw,
-            y,
-            rate_beats,
-            lfo_amount: amount,
-            lfo_shape: shape,
-            tempo_bpm,
-            start_beat,
-        });
+        let on = |kind: usize| selected == Some(kind) || self.slots[kind].running;
+        if on(DELAY) {
+            self.delay.configure(MultiFxDelaySettings {
+                x: x_raw,
+                y,
+                rate_beats,
+                lfo_amount: amount,
+                lfo_shape: shape,
+                tempo_bpm,
+                start_beat,
+            });
+        }
         // The reverb ignores the LFO.
-        self.reverb.refresh(x_raw, y, self.sample_rate);
+        if on(REVERB) {
+            self.reverb.refresh(x_raw, y, self.sample_rate);
+        }
         let resonance = 1.0 + 2.0 * y * y;
-        self.low_pass.set(
-            2.0_f32.powf(6.0 + 8.28 * x),
-            resonance,
-            self.sample_rate,
-            false,
-        );
-        self.high_pass.set(
-            2.0_f32.powf(5.0 + 7.424 * x),
-            resonance,
-            self.sample_rate,
-            true,
-        );
-        self.crusher.set(x_raw, y, lfo);
-        self.phaser.set(x_raw, y, lfo, self.sample_rate);
-        self.flanger.set(x_raw, y, lfo);
-        self.panner.set(x_raw, y, lfo);
-        self.ring.set(x_raw, lfo, self.sample_rate);
-        self.vowel.set(x_raw, y, lfo, self.sample_rate);
+        if on(LPF) {
+            self.low_pass.set(
+                2.0_f32.powf(6.0 + 8.28 * x),
+                resonance,
+                self.sample_rate,
+                false,
+            );
+        }
+        if on(HPF) {
+            self.high_pass.set(
+                2.0_f32.powf(5.0 + 7.424 * x),
+                resonance,
+                self.sample_rate,
+                true,
+            );
+        }
+        if on(DIST) {
+            self.crusher.set(x_raw, y, lfo);
+        }
+        if on(PHASER) {
+            self.phaser.set(x_raw, y, lfo, self.sample_rate);
+        }
+        if on(FLANGER) {
+            self.flanger.set(x_raw, y, lfo);
+        }
+        if on(PANNER) {
+            self.panner.set(x_raw, y, lfo);
+        }
+        if on(RING) {
+            self.ring.set(x_raw, lfo, self.sample_rate);
+        }
+        if on(VOX) {
+            self.vowel.set(x_raw, y, lfo, self.sample_rate);
+        }
     }
 
     /// One frame through the bank with `selected` enabled (none: every running processor winds down).
@@ -776,8 +808,10 @@ impl MultiFxState {
     }
 
     pub fn prepare_block(&mut self, tempo_bpm: f32, start_beat: f64, frames: usize) {
+        // Disabled, the bank is never processed: only a running tail's kind is kept configured.
+        let selected = self.enabled.then_some(self.kind);
         self.bank
-            .prepare_block(&self.settings, tempo_bpm, start_beat, frames);
+            .prepare_block(&self.settings, tempo_bpm, start_beat, frames, selected);
     }
 
     pub fn process_frame(&mut self, left: f32, right: f32) -> Result<(f32, f32), MultiFxError> {
@@ -809,7 +843,13 @@ mod tests {
             amount,
             shape,
         };
-        bank.prepare_block(&settings, 120.0, 0.0, 64);
+        // Every kind configured, as a caller selecting each in turn would: the tests process
+        // whichever kind they name. The LFO phase advances once, as one prepare would leave it.
+        let phase = bank.lfo_phase;
+        for kind in 0..KINDS {
+            bank.lfo_phase = phase;
+            bank.prepare_block(&settings, 120.0, 0.0, 64, Some(kind));
+        }
     }
 
     fn bank(x: f32, y: f32, amount: f32, shape: usize) -> Bank {

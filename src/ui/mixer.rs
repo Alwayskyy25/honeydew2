@@ -218,7 +218,7 @@ pub fn show(
     let peak = state.peak.update(left.max(right), ui.input(|i| i.time));
     // Over −60 dB, where the meters' law starts; it falls to there even with no more input to repaint for.
     let peak = (mini_mixer::meter(peak) > 0.0).then(|| {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
         Fmt::new(1, " dB")
             .sign(Sign::Positive)
             .apply(f64::from(20.0 * peak.log10()))

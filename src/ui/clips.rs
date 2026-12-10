@@ -2443,7 +2443,7 @@ fn paint_rendering(painter: &Painter, cx: &UiCtx, b: Rect, t: f64) {
         font,
         c.menu_fill.to_color32(),
     );
-    painter.ctx().request_repaint();
+    crate::ui::request_animated_repaint(painter.ctx());
 }
 
 /// The current clip's frame F around its clip box `b`: grown 1.5t on every side, its corners r + 1.5t, and its α a

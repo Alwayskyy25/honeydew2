@@ -296,7 +296,7 @@ fn glide(ui: &Ui, id: Id, rect: Rect, to: &[Pos2], snap: f32) -> Vec<Pos2> {
         }
     });
     if g.moving {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     }
     g.at.iter().map(|&p| rect.min + p.to_vec2()).collect()
 }

@@ -92,7 +92,7 @@ fn phase(ui: &Ui, cx: &UiCtx, id: Id, rect: Rect, module: &ModuleInstance, ink: 
     let c = if c.is_nan() { REST } else { c.clamp(-1.0, 1.0) };
     let peaks = animate(ui, id, Peaks::default(), |p, dt| p.step(dt, c));
     if peaks.high > c.max(0.0) || peaks.low < c.min(0.0) {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     }
     meter(ui.painter(), cx, rect, ink, c, peaks);
 }

@@ -551,10 +551,10 @@ fn the_ghost_pass_replays_ghost_notes_for_every_view() {
     ];
     for (channel, lane, clip) in cases {
         for px in [0.0, 4.0] {
-            let pass = ghost_pass(&song, (channel, lane), clip, 4, px);
+            let pass = ghost_pass(&song, (channel, lane), clip, 4);
             for view in views.iter().cloned() {
                 assert_eq!(
-                    pass.at(view.clone()),
+                    pass.at(view.clone(), px),
                     ghost_notes(&song, (channel, lane), clip, 4, view, px),
                     "px {px}"
                 );
@@ -563,16 +563,10 @@ fn the_ghost_pass_replays_ghost_notes_for_every_view() {
     }
     // A view narrower than the longest note, where the note starts further before the view than the view
     // is wide: the pass keeps [`ghost_notes`]' own reach, no further.
-    let pass = ghost_pass(
-        &song,
-        (1, 0),
-        Some(&song.channels[1].lanes[0].clips[0]),
-        4,
-        0.0,
-    );
+    let pass = ghost_pass(&song, (1, 0), Some(&song.channels[1].lanes[0].clips[0]), 4);
     for view in [10.0..42.0, 90.0..122.0, 300.0..332.0] {
         assert_eq!(
-            pass.at(view.clone()),
+            pass.at(view.clone(), 0.0),
             ghost_notes(
                 &song,
                 (1, 0),
@@ -590,24 +584,24 @@ fn the_ghost_pass_replays_ghost_notes_for_every_view() {
 #[test]
 fn the_ghost_key_changes_with_the_song_and_only_with_the_song() {
     let song = ghost_song();
-    let key = GhostKey::of(&song, (1, 0, Some(1)), 4, 0.0);
-    assert_eq!(key, GhostKey::of(&song, (1, 0, Some(1)), 4, 0.0));
-    // The pixel scale and the edited clip are inputs, not song.
-    assert_ne!(key, GhostKey::of(&song, (1, 0, Some(1)), 4, 4.0));
-    assert_ne!(key, GhostKey::of(&song, (1, 0, Some(2)), 4, 0.0));
-    assert_ne!(key, GhostKey::of(&song, (2, 0, Some(1)), 4, 0.0));
+    let key = GhostKey::of(&song, (1, 0, Some(1)), 4);
+    assert_eq!(key, GhostKey::of(&song, (1, 0, Some(1)), 4));
+    // The edited clip is an input, not song. The pixel scale is not in the key at all: the
+    // pass applies its density gate per frame, so zooming never recomputes it.
+    assert_ne!(key, GhostKey::of(&song, (1, 0, Some(2)), 4));
+    assert_ne!(key, GhostKey::of(&song, (2, 0, Some(1)), 4));
     let mut edited = ghost_song();
     edited.channels[2].lanes[0].clips[0].events[0] = n(0, 16.0, 63);
-    assert_ne!(key, GhostKey::of(&edited, (1, 0, Some(1)), 4, 0.0));
+    assert_ne!(key, GhostKey::of(&edited, (1, 0, Some(1)), 4));
     let mut moved = ghost_song();
     moved.channels[2].lanes[0].clips[0].start_tick = 999;
-    assert_ne!(key, GhostKey::of(&moved, (1, 0, Some(1)), 4, 0.0));
+    assert_ne!(key, GhostKey::of(&moved, (1, 0, Some(1)), 4));
     let mut hidden = ghost_song();
     hidden.channels[2].lanes[0].hidden = true;
-    assert_ne!(key, GhostKey::of(&hidden, (1, 0, Some(1)), 4, 0.0));
+    assert_ne!(key, GhostKey::of(&hidden, (1, 0, Some(1)), 4));
     let mut hued = ghost_song();
     hued.channels[2].hue = 0.25;
-    assert_ne!(key, GhostKey::of(&hued, (1, 0, Some(1)), 4, 0.0));
+    assert_ne!(key, GhostKey::of(&hued, (1, 0, Some(1)), 4));
 }
 
 #[test]

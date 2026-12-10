@@ -499,7 +499,7 @@ fn tuner(
         p.step(dt, reading, mode, reference)
     });
     if pitch.moving() {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     }
     let mut view = pitch.view(reference);
     // The app octave offset (`Set middle C to C4`) names each note as the one an octave down, as the keyboard does.

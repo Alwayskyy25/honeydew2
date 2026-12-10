@@ -111,7 +111,7 @@ fn output_vu(
     // A level at or under −60 dB draws its track with an empty fill and needs no frames: the engine's residue (its
     // anti-denormal 1e-30) shows so, still.
     if peaks.iter().any(|&p| p > 0.001) {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     }
     Vec::new()
 }

@@ -710,7 +710,7 @@ impl GmSynth {
         for (slot, (bank, kind)) in self.fx.iter_mut().zip(&mut self.fx_kinds).enumerate() {
             let settings;
             (*kind, settings) = fx_slot(&self.params, slot);
-            bank.prepare_block(&settings, context.tempo_bpm, start_beat, BLOCK);
+            bank.prepare_block(&settings, context.tempo_bpm, start_beat, BLOCK, *kind);
         }
         let lfo_shape = ((2.0 * self.params[33]) as u8).min(2);
         let lfo_now = lfo_value(lfo_shape, self.lfo_phase_at(context, frame));

@@ -195,6 +195,11 @@ impl Channel {
     /// Equal to `other` but maybe for what is not an edit: its GUID, view and tracks' current clips (see
     /// [`super::Song::keep_unedited`]). Clones `other` only when the two have the same id and differ there.
     pub fn same_edit(&self, other: &Self) -> bool {
+        // Another channel is never the same edit, however alike: say so before the deep compare
+        // a snapshot's search would otherwise pay for every candidate.
+        if self.id != other.id {
+            return false;
+        }
         if self == other {
             return true;
         }
@@ -205,9 +210,7 @@ impl Channel {
                 .map(|l| l.file.current_clip_id)
                 .collect::<Vec<_>>()
         };
-        if self.id != other.id
-            || (a.guid == b.guid && a.view == b.view && current(self) == current(other))
-        {
+        if a.guid == b.guid && a.view == b.view && current(self) == current(other) {
             return false;
         }
         let mut other = other.clone();

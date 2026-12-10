@@ -200,7 +200,7 @@ fn strip(
     let x = pc.map(|pc| marker_x(rect, pc, cx.m));
     let trail = animate(ui, id, Trail::default(), |t, dt| t.step(dt, x));
     if !trail.entries.is_empty() {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     }
     let painter = ui.painter();
     painter.rect_filled(rect, 0.0, cx.theme.colors.control_fill.to_color32());

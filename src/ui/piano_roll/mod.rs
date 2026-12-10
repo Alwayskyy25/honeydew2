@@ -618,22 +618,16 @@ impl PianoRoll {
             return Vec::new();
         }
         let bar_beats = song.time_sig.bar_beats();
-        let key = GhostKey::of(song, (self.channel, self.lane, self.clip_id), bar_beats, px);
+        let key = GhostKey::of(song, (self.channel, self.lane, self.clip_id), bar_beats);
         if self
             .ghost_cache
             .as_ref()
             .is_none_or(|(kept, _)| *kept != key)
         {
-            let pass = ghost_pass(
-                song,
-                (self.channel, self.lane),
-                self.clip(song),
-                bar_beats,
-                px,
-            );
+            let pass = ghost_pass(song, (self.channel, self.lane), self.clip(song), bar_beats);
             self.ghost_cache = Some((key, pass));
         }
-        self.ghost_cache.as_ref().unwrap().1.at(view)
+        self.ghost_cache.as_ref().unwrap().1.at(view, px)
     }
 
     /// The grid geometry for a grid whose top-left is `grid_min`, with `U` = `u` points.

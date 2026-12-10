@@ -1088,7 +1088,10 @@ impl SongAudioEngine {
                     }
                     out_silent[index] = silent;
                     tap_keys(mixer, processors, buffers, index);
-                    mixer.route_stage(buffers, stage);
+                    // Exact silence through the strip and sends adds exact silence.
+                    if !silent {
+                        mixer.route_stage(buffers, stage);
+                    }
                     continue;
                 }
                 let result: Result<(), PlaybackError> = pool.install(|| {
@@ -1135,8 +1138,10 @@ impl SongAudioEngine {
                 }
                 for &index in &mixer.stages()[stage] {
                     tap_keys(mixer, processors, buffers, index);
+                    if !out_silent[index] {
+                        mixer.route_channel(buffers, index);
+                    }
                 }
-                mixer.route_stage(buffers, stage);
             }
             return true;
         }
@@ -1191,7 +1196,9 @@ impl SongAudioEngine {
             }
             out_silent[index] = silent;
             tap_keys(&self.mixer, audio, buffers, index);
-            self.mixer.route_channel(buffers, index);
+            if !silent {
+                self.mixer.route_channel(buffers, index);
+            }
         }
         true
     }
@@ -2402,12 +2409,29 @@ impl SongAudioEngine {
     /// wrap sets back only what its pass moved, not some 10 000 params. `resync`: re-sync step 1's scope, where a MIDI
     /// CC no automation sets keeps its value.
     fn restore_params(&mut self, frame: u64, resync: bool) {
-        let key = |&(channel, instance_id, index, _): &(usize, i32, i32, f32)| {
-            (channel, instance_id, index)
+        // `initial` and `param_timelines` are both sorted by (channel, instance, index), so one
+        // merge walk finds each param's timeline: no binary search per param on every loop wrap
+        // and re-sync, over a table that runs to some ten thousand params on a big song.
+        let value_at = |timeline: &ParamTimeline| {
+            let count = timeline.changes.partition_point(|(at, _)| *at <= frame);
+            count.checked_sub(1).map(|last| timeline.changes[last].1)
         };
+        let mut at = 0usize;
         for position in 0..self.initial.len() {
             let (channel, instance_id, index, saved) = self.initial[position];
-            let value = self.automated((channel, instance_id, index), frame);
+            let param = (channel, instance_id, index);
+            while at < self.param_timelines.len() {
+                let timeline = &self.param_timelines[at];
+                if (timeline.channel, timeline.instance_id, timeline.index) >= param {
+                    break;
+                }
+                at += 1;
+            }
+            let value = self
+                .param_timelines
+                .get(at)
+                .filter(|t| (t.channel, t.instance_id, t.index) == param)
+                .and_then(value_at);
             if resync && value.is_none() && midi_cc(instance_id, index) {
                 continue;
             }
@@ -2416,12 +2440,29 @@ impl SongAudioEngine {
                 self.apply_param(channel, instance_id, index, value);
             }
         }
-        for position in 0..self.param_timelines.len() {
-            let timeline = &self.param_timelines[position];
+        // Timelines the initial table does not hold: a second merge walk, applying each one's
+        // value at `frame` (the walk above applied the rest).
+        let mut position = 0usize;
+        for at in 0..self.param_timelines.len() {
+            let timeline = &self.param_timelines[at];
             let param = (timeline.channel, timeline.instance_id, timeline.index);
-            if self.initial.binary_search_by_key(&param, key).is_err()
-                && let Some(value) = self.automated(param, frame)
-            {
+            while position < self.initial.len() {
+                let (c, i, x, _) = self.initial[position];
+                if (c, i, x) >= param {
+                    break;
+                }
+                position += 1;
+            }
+            let in_initial = self
+                .initial
+                .get(position)
+                .is_some_and(|&(c, i, x, _)| (c, i, x) == param);
+            let value = if in_initial {
+                None
+            } else {
+                value_at(&self.param_timelines[at])
+            };
+            if let Some(value) = value {
                 self.apply_param(param.0, param.1, param.2, value);
             }
         }

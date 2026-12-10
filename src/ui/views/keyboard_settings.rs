@@ -86,13 +86,36 @@ pub fn set_label(song: &Song) -> String {
 /// The set the chord keyboard plays: the default by the project scale while it is untouched (or the stored one does
 /// not read), else the stored one; transposed to the project key.
 pub fn chord_set(song: &Song) -> ChordSet {
+    // Called every frame for the chord keyboard: a stored set was re-parsed from its JSON and
+    // re-transposed each time. The result only changes with the stored JSON, its state, the
+    // scale's default and the key, so the last one is kept against those.
+    /// (stored JSON, set state, scale default is minor, key, the set they make).
+    type Kept = Option<(String, u32, bool, i32, ChordSet)>;
+    thread_local! {
+        static KEPT: std::cell::RefCell<Kept> = const { std::cell::RefCell::new(None) };
+    }
     let k = &song.file.keyboard;
-    let stored = (k.set_state != SET_DEFAULT)
-        .then(|| ChordSet::parse(&k.chord_json).ok())
-        .flatten();
-    stored
-        .unwrap_or_else(|| ChordSet::default_set(minor(song)))
-        .transposed(song.key_root.rem_euclid(12))
+    let key = song.key_root.rem_euclid(12);
+    let minor = minor(song);
+    KEPT.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if let Some((json, state, was_minor, was_key, set)) = &*kept
+            && *json == k.chord_json
+            && *state == k.set_state
+            && *was_minor == minor
+            && *was_key == key
+        {
+            return set.clone();
+        }
+        let stored = (k.set_state != SET_DEFAULT)
+            .then(|| ChordSet::parse(&k.chord_json).ok())
+            .flatten();
+        let set = stored
+            .unwrap_or_else(|| ChordSet::default_set(minor))
+            .transposed(key);
+        *kept = Some((k.chord_json.clone(), k.set_state, minor, key, set.clone()));
+        set
+    })
 }
 
 /// The strip's chord values, from the song's `KEYB`.

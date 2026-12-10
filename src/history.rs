@@ -1,10 +1,10 @@
 //! App-level undo/redo: snapshots of the [`Song`], one per completed edit, as many as the `Project version size limit`
 //! holds (SETTINGS, #69; [`set_size_limit`]): past it, the oldest steps go.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::size_of;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use eframe::egui::Context;
 
@@ -124,7 +124,7 @@ impl Snapshot {
             .enumerate()
             .map(|(i, c)| {
                 let same = prev.get(i).filter(|p| p.same_edit(c));
-                let same = same.or_else(|| prev.iter().find(|p| p.same_edit(c)));
+                let same = same.or_else(|| prev.iter().find(|p| p.id == c.id && p.same_edit(c)));
                 same.map_or_else(|| Arc::new(c.clone()), Arc::clone)
             })
             .collect();
@@ -136,11 +136,29 @@ impl Snapshot {
     }
 
     /// About the memory it holds: its head, and its channels that `counted` says to count.
-    fn bytes(&self, counted: impl FnMut(&&Arc<Channel>) -> bool) -> usize {
+    /// `cache` memoises each shared channel's size by identity: a channel a step holds is never
+    /// mutated in place (edits clone it), so its size stands while any step holds it.
+    fn bytes(
+        &self,
+        counted: impl FnMut(&&Arc<Channel>) -> bool,
+        cache: &mut HashMap<usize, (Weak<Channel>, usize)>,
+    ) -> usize {
         let channels = self.channels.iter().filter(counted);
         head_bytes(&self.head)
             + self.channels.len() * size_of::<Arc<Channel>>()
-            + channels.map(|c| channel_bytes(c)).sum::<usize>()
+            + channels
+                .map(|c| {
+                    let ptr = Arc::as_ptr(c) as usize;
+                    match cache.get(&ptr) {
+                        Some((weak, bytes)) if weak.ptr_eq(&Arc::downgrade(c)) => *bytes,
+                        _ => {
+                            let bytes = channel_bytes(c);
+                            cache.insert(ptr, (Arc::downgrade(c), bytes));
+                            bytes
+                        }
+                    }
+                })
+                .sum::<usize>()
     }
 
     fn song(&self) -> Song {
@@ -178,6 +196,8 @@ pub struct History {
     open: bool,
     /// The memory the steps may hold, in bytes ([`set_size_limit`]): past it a new step drops the oldest ones.
     pub limit: usize,
+    /// Memoised [`channel_bytes`] per shared channel, for [`Self::trim`]'s count.
+    byte_cache: HashMap<usize, (Weak<Channel>, usize)>,
 }
 
 #[cfg(test)]
@@ -324,28 +344,35 @@ impl History {
             redo: Vec::new(),
             open: false,
             limit: size_limit(),
+            byte_cache: HashMap::new(),
         }
     }
 
     /// About the memory the steps hold: each step's head, and each channel once however many steps share it.
-    fn bytes(&self) -> usize {
+    fn bytes(&mut self) -> usize {
+        // Dead entries go first, so the cache holds only channels some step still holds.
+        self.byte_cache
+            .retain(|_, (weak, _)| weak.strong_count() > 0);
         let mut seen = HashSet::new();
-        let steps = self.undo.iter().chain(&self.redo);
-        (steps.chain(std::iter::once(&self.current)))
-            .map(|s| s.bytes(|c| seen.insert(Arc::as_ptr(c))))
-            .sum()
+        let cache = &mut self.byte_cache;
+        let mut total = 0;
+        for step in self.undo.iter().chain(&self.redo).chain([&self.current]) {
+            total += step.bytes(|c| seen.insert(Arc::as_ptr(c)), cache);
+        }
+        total
     }
 
     /// Drops the oldest undo steps while the steps hold more than [`Self::limit`]; the current step always stays.
-    // ponytail: counts every step's channels each time, O(steps × channels) per edit; keep a running count if long
-    // histories show it.
+    // Counts every step's channels each time, O(steps × channels) of hash lookups per edit, with each
+    // channel's size memoised in `byte_cache`: the walk over a channel's clips is paid once per version.
     fn trim(&mut self) {
         let mut bytes = self.bytes();
         while bytes > self.limit
             && let Some(old) = self.undo.pop_front()
         {
             // What it held alone goes with it.
-            bytes = bytes.saturating_sub(old.bytes(|c| Arc::strong_count(c) == 1));
+            let alone = old.bytes(|c| Arc::strong_count(c) == 1, &mut self.byte_cache);
+            bytes = bytes.saturating_sub(alone);
         }
     }
 
