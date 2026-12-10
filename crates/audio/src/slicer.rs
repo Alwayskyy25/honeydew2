@@ -251,15 +251,21 @@ pub fn first_note(highest: Option<u8>, slices: usize) -> u8 {
     first.min(128 - slices.clamp(1, 128)) as u8
 }
 
-/// AUTO's clip length in beats for a loop of `frames`: frames × tempo/(60·44100) when the file
-/// carries its tempo, else max(4, the next power of 2 ≥ trunc(0.75·b)), b = frames × song BPM/(44100·60). Both
-/// assume 44.1 kHz whatever the file's rate.
-pub fn auto_clip_beats(frames: usize, loop_tempo: Option<f32>, song_bpm: f64) -> f64 {
-    const FRAMES_PER_MINUTE: f64 = 60.0 * 44_100.0;
+/// AUTO's clip length in beats for a loop of `frames` at the file's own `sample_rate`:
+/// frames × tempo/(60·rate) when the file carries its tempo, else max(4, the next power of
+/// 2 ≥ trunc(0.75·b)), b = frames × song BPM/(rate·60). (Before Ronde 4 this hard-coded
+/// 44.1 kHz, so a 48 kHz loop's clip came out 8.84 % long.)
+pub fn auto_clip_beats(
+    frames: usize,
+    sample_rate: u32,
+    loop_tempo: Option<f32>,
+    song_bpm: f64,
+) -> f64 {
+    let frames_per_minute = 60.0 * f64::from(sample_rate);
     match loop_tempo {
-        Some(tempo) => frames as f64 * f64::from(tempo) / FRAMES_PER_MINUTE,
+        Some(tempo) => frames as f64 * f64::from(tempo) / frames_per_minute,
         None => {
-            let b = frames as f64 * song_bpm / FRAMES_PER_MINUTE;
+            let b = frames as f64 * song_bpm / frames_per_minute;
             ((0.75 * b) as u64).next_power_of_two().max(4) as f64
         }
     }

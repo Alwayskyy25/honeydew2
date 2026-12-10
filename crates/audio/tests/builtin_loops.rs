@@ -212,7 +212,12 @@ fn auto_clip_is_the_loops_bars_in_beats() {
         let sample = render(l.name);
         // The song tempo plays no part when the loop carries its own.
         for song_bpm in [60.0, 120.0, 200.0] {
-            let beats = auto_clip_beats(sample.frames(), sample.meta.tempo, song_bpm);
+            let beats = auto_clip_beats(
+                sample.frames(),
+                sample.sample_rate,
+                sample.meta.tempo,
+                song_bpm,
+            );
             assert!(
                 (beats - f64::from(l.bars) * 4.0).abs() < 1e-3,
                 "{}: {beats} beats at song {song_bpm}",

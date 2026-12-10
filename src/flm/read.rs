@@ -216,11 +216,9 @@ pub fn read_rack(
 }
 
 /// `Ok` when module `type_id` may carry the `CSTM` `payload` (the allowed modules, their minimum sizes, DirectWave's
-/// magic and ZONE sizes, Harmor's `hmr 1` patch text). The writer checks the same.
+/// magic and ZONE sizes). The writer checks the same.
 pub(super) fn check_cstm(type_id: u16, payload: &[u8], path: &str) -> Result<(), FlmError> {
-    if !matches!(type_id, 1 | 2 | 16 | 24 | 25 | 26 | 33 | 39 | 45 | 52)
-        && type_id != honeydew_audio::harmor::HARMOR
-    {
+    if !matches!(type_id, 1 | 2 | 16 | 24 | 25 | 26 | 33 | 39 | 45 | 52) {
         return Err(FlmError::new(path, FlmErrorKind::BadValue));
     }
     let minimum = match type_id {
@@ -232,15 +230,6 @@ pub(super) fn check_cstm(type_id: u16, payload: &[u8], path: &str) -> Result<(),
     };
     if payload.len() < minimum {
         return Err(FlmError::new(path, FlmErrorKind::TooShort));
-    }
-    if type_id == honeydew_audio::harmor::HARMOR {
-        // Harmor's `CSTM` is its patch: the model's `hmr 1` drawn-data text.
-        let text = std::str::from_utf8(payload)
-            .map_err(|_| FlmError::new(path, FlmErrorKind::BadValue))?;
-        let mut patch = honeydew_audio::harmor::PatchData::default();
-        if !honeydew_audio::harmor::parse_patch(text, &mut patch) {
-            return Err(FlmError::new(path, FlmErrorKind::BadValue));
-        }
     }
     if type_id == 1 {
         let mut reader = Cursor::new(payload, path);

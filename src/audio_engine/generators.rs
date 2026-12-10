@@ -15,7 +15,6 @@ use crate::song::{Channel, ModuleInstance, TimeSig};
 use honeydew_audio::dw_sampler::{DwSampler, DwZone};
 use honeydew_audio::dwp::Cstm;
 use honeydew_audio::gmsynth::{self, GmSynth};
-use honeydew_audio::harmor_synth::Harmor;
 use honeydew_audio::instrument::{Instrument, InstrumentModule};
 use honeydew_audio::minisynth::MiniSynth;
 use honeydew_audio::soundfont::SoundFontPlayer;
@@ -68,7 +67,6 @@ fn instrument(
             samples,
             origin,
         ))),
-        honeydew_audio::harmor::HARMOR => Some(Box::new(harmor(module, sample_rate, origin))),
         // A hosted plugin (desktop only); its instance outlives engines, so the build is by which plugin it is.
         PLUGIN_INSTRUMENT => {
             module.file.plugin.as_ref().map(|p| p.uid()).hash(origin);
@@ -120,23 +118,6 @@ fn gm_synth(module: &ModuleInstance, sample_rate: f32) -> GmSynth {
         gmsynth::prepare_setting(key, value);
         synth.set_setting(key, value);
     }
-    synth
-}
-
-/// A Harmor with `module`'s `CSTM` patch (the model's `hmr 1` drawn-data text: curves, shapes
-/// and image); a missing or unreadable blob keeps the model's default patch. Its parameters
-/// arrive with the engine's initial state, like every instrument's.
-fn harmor(module: &ModuleInstance, sample_rate: f32, origin: &mut DefaultHasher) -> Harmor {
-    let mut synth = Harmor::new(sample_rate);
-    if let Some(text) = module
-        .file
-        .custom_data
-        .as_deref()
-        .and_then(|blob| std::str::from_utf8(blob).ok())
-    {
-        synth.set_patch_text(text);
-    }
-    module.file.custom_data.hash(origin);
     synth
 }
 
@@ -247,66 +228,6 @@ mod tests {
         for (index, (param, &dsp)) in registry.iter().zip(&gmsynth::DEFAULTS).enumerate() {
             assert_eq!(dsp, param.default, "param {index} ({})", param.name);
         }
-    }
-
-    /// Harmor's registry is the model's parameter catalogue normalised: registry index `i`
-    /// above 0 is model parameter `i - 1`, and each registry default is the model's own default
-    /// (default_params, from harmor_info.cpp) under the model's conversion law.
-    #[test]
-    fn harmor_defaults_match_the_registry() {
-        use honeydew_audio::harmor::{PARAM_COUNT, default_params, param_from_raw};
-        let registry = &module_spec(honeydew_audio::harmor::HARMOR).unwrap().params;
-        assert_eq!(registry.len(), PARAM_COUNT + 1);
-        assert_eq!(
-            (registry[0].name, registry[0].default),
-            ("Enable", 1.0),
-            "param 0 is the host's Enable"
-        );
-        for (index, &raw) in default_params().iter().enumerate() {
-            let param = &registry[index + 1];
-            let want = param_from_raw(index, raw);
-            assert!(
-                (param.default - want).abs() < 1e-5,
-                "param {} ({}): registry {} != model {want}",
-                index + 1,
-                param.name,
-                param.default
-            );
-        }
-    }
-
-    /// A Harmor channel builds through the engine's instrument path and its Init saw sounds:
-    /// the module's registry defaults go on as the initial state, a held A4 renders non-silence
-    /// at the model's pitch, and its patch comes from the module's `CSTM`.
-    #[test]
-    fn harmor_builds_and_plays_its_init_saw() {
-        let mut song = crate::song::Song::default();
-        song.add_channel(crate::song::ChannelKind::Synth(
-            crate::song::SynthKind::Harmor,
-        ));
-        let channel = &song.channels[1];
-        let module = &channel.rack.modules[0];
-        assert_eq!(module.type_id, honeydew_audio::harmor::HARMOR);
-        let samples = SampleCache::default();
-        let mut built = build(channel, 48_000.0, 120.0, 1024, &samples, TimeSig::default());
-        assert_eq!(built.len(), 1);
-        let (_, mut wrapped) = built.pop().unwrap();
-        for (index, &value) in module.params.iter().enumerate() {
-            wrapped.set_parameter(index as i32, value);
-        }
-        wrapped.instrument.note_on(69, 1.0, 0.5);
-        let (mut left, mut right) = (vec![0.0; 4800], vec![0.0; 4800]);
-        let context = ProcessContext {
-            sample_rate: 48_000.0,
-            tempo_bpm: 120.0,
-            start_beat: 0.0,
-            playing: true,
-        };
-        wrapped.process(&mut left, &mut right, context);
-        // The meter holds the instrument's own output, before the common params.
-        let meter = wrapped.meter();
-        let peak = meter.peak_left.max(meter.peak_right);
-        assert!(peak > 0.05, "the Init saw is silent: peak {peak}");
     }
 
     /// A song whose channel 1 is a 3x Osc, its `CSTM` `PATH` naming `path` (none for `None`) as the sample picker writes

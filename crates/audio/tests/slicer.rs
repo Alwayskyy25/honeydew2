@@ -128,17 +128,30 @@ fn the_first_note_is_48_or_above_the_other_slicers_and_clamped() {
 
 #[test]
 fn auto_clip_length_follows_the_loop_tempo_or_the_song_tempo() {
-    // Tagged: frames × tempo / (60 · 44 100), whatever the file's rate.
-    assert_eq!(auto_clip_beats(88_200, Some(120.0), 90.0), 4.0);
+    // Tagged: frames × tempo / (60 · rate) at the file's own rate (44 100 here).
+    assert_eq!(auto_clip_beats(88_200, 44_100, Some(120.0), 90.0), 4.0);
     assert_eq!(
-        auto_clip_beats(88_200, Some(100.0), 90.0),
+        auto_clip_beats(88_200, 44_100, Some(100.0), 90.0),
         88_200.0 * 100.0 / 2_646_000.0
     );
     // Untagged: max(4, next power of 2 ≥ trunc(0.75 b)), b = frames × BPM / (44 100 · 60).
-    assert_eq!(auto_clip_beats(88_200, None, 120.0), 4.0); // b 4 → 3 → 4
-    assert_eq!(auto_clip_beats(211_680, None, 120.0), 8.0); // b 9.6 → 7 → 8
-    assert_eq!(auto_clip_beats(441_000, None, 120.0), 16.0); // b 20 → 15 → 16
-    assert_eq!(auto_clip_beats(44_100, None, 120.0), 4.0); // b 2 → 1 → 1, at least 4
+    assert_eq!(auto_clip_beats(88_200, 44_100, None, 120.0), 4.0); // b 4 → 3 → 4
+    assert_eq!(auto_clip_beats(211_680, 44_100, None, 120.0), 8.0); // b 9.6 → 7 → 8
+    assert_eq!(auto_clip_beats(441_000, 44_100, None, 120.0), 16.0); // b 20 → 15 → 16
+    assert_eq!(auto_clip_beats(44_100, 44_100, None, 120.0), 4.0); // b 2 → 1 → 1, at least 4
+}
+
+/// Ronde 4 regression: the rate is the file's, not a hard-coded 44.1 kHz — at 48 kHz the
+/// old formula stretched every beat count by 48/44.1 (+8.84 %).
+#[test]
+fn auto_clip_length_uses_the_files_own_sample_rate() {
+    // Tagged: 4 s at 48 kHz and 120 BPM is exactly 8 beats (the old code said 8.71).
+    assert_eq!(auto_clip_beats(192_000, 48_000, Some(120.0), 90.0), 8.0);
+    // Untagged: b = 270 000 × 120 / (48 000 · 60) = 11.25 → trunc(0.75 b) = 8 → 8 beats
+    // (the old code read b = 12.24 → 9 → 16 beats).
+    assert_eq!(auto_clip_beats(270_000, 48_000, None, 120.0), 8.0);
+    // The same frame counts at 44.1 kHz keep their old answers.
+    assert_eq!(auto_clip_beats(270_000, 44_100, None, 120.0), 16.0);
 }
 
 #[test]
