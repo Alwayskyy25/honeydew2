@@ -1517,11 +1517,12 @@ fn the_rolls_playhead_is_the_transports_and_its_line_shows_stopped_and_playing()
     rig.click(PLAY);
     rig.frame(vec![]);
     assert_eq!(rig.playhead(roll("grid")), (at, true));
-    // A transport past the clip: folded into its 8-beat loop, its line with it.
+    // A transport past the clip: the knob still folds into its 8-beat loop (the seek control), but the
+    // line does not show — FLM shows no line in a clip the playhead is not in (`region::playhead_shown`).
     rig.rec.0.borrow_mut().tick = 5000;
     rig.frame(vec![]);
     let folded = left + (5000 % 1024) as f32 / 128.0 * 2.0 * U;
-    assert_eq!(rig.playhead(roll("grid")), (folded, true));
+    assert_eq!(rig.playhead(roll("grid")), (folded, false));
 }
 
 /// Every editor's play box fades as the drum editor's (`timeline::knob_shown`): out while playing, so that only the

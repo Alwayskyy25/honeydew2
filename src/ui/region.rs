@@ -73,6 +73,18 @@ pub fn playhead_tick(clip: Option<&Clip>, tick: u64) -> Option<f64> {
     content_tick(clip, tick)
 }
 
+/// Whether a clip editor shows its playhead line at song tick `tick` (FLM's law, Rizky 2026-12-11): only while
+/// the transport is actually inside the edited clip's window in the song, `[start, start + visible)`. Editing a
+/// clip the playhead is not in shows no line, and continuous scrolling does not chase the folded playhead there
+/// either. The ruler knob stays (the seek control) and the folded [`playhead_tick`] still serves the region
+/// menu's copy/move-to-playhead. No clip: no line (the step view's clipless pattern is its host's call).
+pub fn playhead_shown(clip: Option<&Clip>, tick: u64) -> bool {
+    clip.is_some_and(|c| {
+        let start = f64::from(c.start_tick);
+        (start..start + c.visible_ticks()).contains(&(tick as f64))
+    })
+}
+
 /// The song tick a tap on a clip editor's ruler at content tick `tick` seeks to, so that [`playhead_tick`] reads back
 /// there (within the loop): where the clip first plays that content ([`Clip::song_tick`]), and outside the clip's
 /// window its [`clip_origin`] plus `tick`, never before 0 (while Preview is on, outside its loop: the engine wraps a
@@ -562,6 +574,30 @@ mod tests {
         assert_eq!(playhead_tick(Some(clip), 600), Some(344.0));
         assert_eq!(playhead_tick(Some(clip), 700), Some(444.0));
         assert_eq!(playhead_tick(None, 700), None);
+    }
+
+    #[test]
+    fn the_playhead_line_shows_only_inside_the_edited_clip() {
+        // FLM's law (Rizky 2026-12-11): a clip at 512, a 4-beat loop shown 8 beats (the loop repeats inside
+        // the window) — the line shows over the whole window, loop repeats included, and nowhere else.
+        let mut lane = Lane::new(LaneKind::Notes);
+        let clip = lane.add_clip(512, 4.0);
+        clip.visible_len_beats = 8.0;
+        clip.offset_beats = 2.0;
+        assert!(!playhead_shown(Some(clip), 511));
+        assert!(playhead_shown(Some(clip), 512));
+        assert!(playhead_shown(Some(clip), 512 + 512));
+        assert!(playhead_shown(Some(clip), 512 + 1024 - 1));
+        assert!(!playhead_shown(Some(clip), 512 + 1024));
+        // Shown a beat long, the window is that beat, however long the loop.
+        clip.visible_len_beats = 1.0;
+        assert!(playhead_shown(Some(clip), 512 + 127));
+        assert!(!playhead_shown(Some(clip), 512 + 128));
+        // No visible length: the loop length is the window.
+        clip.visible_len_beats = 0.0;
+        assert!(playhead_shown(Some(clip), 512 + 511));
+        assert!(!playhead_shown(Some(clip), 512 + 512));
+        assert!(!playhead_shown(None, 512));
     }
 
     #[test]

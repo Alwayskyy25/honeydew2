@@ -1467,6 +1467,33 @@ mod component {
     }
 
     #[test]
+    fn the_playhead_line_shows_only_while_the_playhead_is_inside_the_edited_clip() {
+        // FLM's law (Rizky 2026-12-11): the one-bar clip at 0 shows its line at tick 128, and none at tick
+        // 640 (past the clip, where the folded line used to turn inside it); continuous scrolling does not
+        // chase it there either. The knob disc stays: it is the seek control.
+        let mut rig = Rig::new(vec![]);
+        rig.song.channels[1].lanes[0].clips[0].loop_len_beats = 32.0;
+        let text = theme_by_id(0).colors.text.to_color32();
+        let line = |rig: &Rig| {
+            (rig.shapes.iter()).any(|s| {
+                matches!(s, egui::Shape::Rect(r) if r.fill == text && r.rect.top() >= TOP && r.rect.width() < U && r.rect.height() > 100.0)
+            })
+        };
+        rig.opts.playhead = 128;
+        rig.frame(vec![]);
+        assert!(line(&rig), "inside the clip");
+        (rig.opts.playing, rig.opts.continuous) = (true, true);
+        rig.opts.playhead = 40 * u64::from(PPQ);
+        rig.frame(vec![]);
+        assert!(!line(&rig), "outside the clip");
+        assert!(rig.handle.is_some(), "the knob stays");
+        let x = rig.roll.scroll.unwrap().x;
+        rig.opts.playhead += 8 * u64::from(PPQ);
+        rig.frame(vec![]);
+        assert_eq!(rig.roll.scroll.unwrap().x, x, "no follow outside the clip");
+    }
+
+    #[test]
     fn while_rec_is_armed_the_play_box_shows_the_record_icon() {
         // The play box: icon 5 while REC is armed, else 3.
         let mut rig = Rig::new(vec![]);
@@ -1898,6 +1925,35 @@ mod component {
         assert!(rig.events().is_empty() && rig.all.is_empty());
     }
 
+    /// BENCH (ignored): editor frames while playing with the playhead OUTSIDE the edited clip (clip 32 beats at
+    /// 0, playhead from beat 40 on), continuous scrolling on. Prints mean frame time, shapes a frame and how far
+    /// the view scrolled — the playhead-line round's before/after rig.
+    #[test]
+    #[ignore]
+    fn bench_editor_playing_outside_the_clip() {
+        let notes: Vec<Event> = (0..128u32)
+            .map(|i| n(i * 32, 32.0, 48 + (i % 24) as u8))
+            .collect();
+        let mut rig = Rig::new(notes);
+        rig.song.channels[1].lanes[0].clips[0].loop_len_beats = 32.0;
+        (rig.opts.playing, rig.opts.continuous) = (true, true);
+        let x0 = rig.roll.scroll.unwrap().x;
+        let frames = 300u64;
+        let start = std::time::Instant::now();
+        let mut shapes = 0usize;
+        for f in 0..frames {
+            rig.opts.playhead = (40 * u64::from(PPQ)) + f * 8;
+            rig.frame(vec![]);
+            shapes += rig.shapes.len();
+        }
+        let mean_us = start.elapsed().as_secs_f64() * 1e6 / frames as f64;
+        println!(
+            "bench_editor_playing_outside_the_clip: {mean_us:.1} us/frame, {:.1} shapes/frame, scroll x {x0} -> {}",
+            shapes as f64 / frames as f64,
+            rig.roll.scroll.unwrap().x
+        );
+    }
+
     #[test]
     fn follow_playhead_keeps_the_folded_playhead_a_quarter_in_and_turns_the_one_finger_time_scroll_off()
      {
@@ -1905,6 +1961,9 @@ mod component {
         // horizontal scrolling off, vertical still on.
         let mut rig = Rig::new(vec![]);
         rig.song.channels[1].lanes[0].clips[0].loop_len_beats = 32.0;
+        // Shown 64 beats, so beat 42 is inside the clip (its second loop pass, content beat 10): outside the
+        // clip there is no line to follow (FLM's law, `region::playhead_shown`).
+        rig.song.channels[1].lanes[0].clips[0].visible_len_beats = 64.0;
         (rig.opts.playing, rig.opts.continuous) = (true, true);
         rig.opts.playhead = 42 * u64::from(PPQ);
         rig.frame(vec![]);

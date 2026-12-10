@@ -393,7 +393,10 @@ impl DrumGridView {
         let follow = (self.follow
             && self.playing
             && loop_beats > axes[X].span()
-            && !self.interacting())
+            && !self.interacting()
+            // FLM's law (`region::playhead_shown`): outside the edited clip there is no line to follow.
+            && (clip.is_none()
+                || region::playhead_shown(clip, self.playhead.saturating_add_signed(self.lead))))
         .then(|| region::playhead_tick(clip, self.playhead.saturating_add_signed(self.lead)))
         .flatten()
         .map(|tick| tick / BEAT);
@@ -607,7 +610,15 @@ impl DrumGridView {
         let drawn = region::playhead_tick(clip, self.playhead.saturating_add_signed(self.lead));
         let end = loop_beats * BEAT;
         let x = (self.knob).line_x(ui, cx.m, &at, end, axis.x(drawn.unwrap_or(0.0)));
-        timeline::playhead_line(&line, l.grid(), x, cx);
+        // FLM's law (`region::playhead_shown`): no line while the song playhead is outside the edited clip;
+        // a dragged/held knob's line follows the finger, and the knob disc stays (the seek control). A lane
+        // with no clip yet keeps its line: there is no clip window to be outside of.
+        if clip.is_none()
+            || region::playhead_shown(clip, self.playhead.saturating_add_signed(self.lead))
+            || self.knob.held(ui, cx.m)
+        {
+            timeline::playhead_line(&line, l.grid(), x, cx);
+        }
         self.knob.armed = self.armed;
         let shown = timeline::knob_shown(self.playing, self.row.showing());
         match (self.knob).show(ui, id().with("knob"), ruler, x, shown, cx) {

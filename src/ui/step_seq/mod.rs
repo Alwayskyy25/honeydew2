@@ -62,7 +62,9 @@
 //! `moduleFill`, past it every cell is `controlFill`, and nothing is a line. An active step sits on its own step's cell
 //! ([`active_rect`], [`dashes`]). While the current row's header is held, that row is drawn last over a `background`
 //! band, grown by the header's press. The playhead line ([`timeline::playhead_line`]) sits at the playhead folded into
-//! the loop (s + ((pos − s) mod L), [`ruler::folded`]), playing or stopped, down to the last row.
+//! the loop (s + ((pos − s) mod L), [`ruler::folded`]), playing or stopped, down to the last row — shown only
+//! while the song playhead is inside the edited clip (FLM's law, [`crate::ui::region::playhead_shown`], as in
+//! every clip editor; a clipless lane keeps it); the ruler knob stays.
 //!
 //! The time axis (step mode): a beat is U·d/(4k) wide, k in [0.1, 0.33]; a clip with no saved view opens at 3 U a beat
 //! clamped (3.03 U at d = 4), from its earliest hit and lowest used row ([`new_view`]); posX scrolls over [0, 2L − the
@@ -905,7 +907,16 @@ impl StepSeqView {
             rows_axis(view.rows, rows, body, u),
         ];
         let was = axes;
-        let follow = self.follow && self.playing && loop_beats > axes[X].span();
+        // FLM's law (`region::playhead_shown`): outside the edited clip there is no line to follow. A lane
+        // with no clip yet keeps following: there is no clip window to be outside of.
+        let follow = self.follow
+            && self.playing
+            && loop_beats > axes[X].span()
+            && (clip.is_none()
+                || crate::ui::region::playhead_shown(
+                    clip,
+                    self.playhead.saturating_add_signed(self.lead),
+                ));
         let opts = scroller::Options {
             covered: self.covered,
             follow,
@@ -1060,7 +1071,18 @@ impl StepSeqView {
         let column = Rect::everything_right_of(l.column_right());
         let line = painter.with_clip_rect(painter.clip_rect().intersect(column));
         let span = Rect::from_x_y_ranges(l.grid().x_range(), l.top..=bottom);
-        timeline::playhead_line(&line, span, line_x, cx);
+        // FLM's law (`region::playhead_shown`): no line while the song playhead is outside the edited clip;
+        // a dragged/held knob's line follows the finger, and the knob disc stays (the seek control). A lane
+        // with no clip yet keeps its line.
+        if clip.is_none()
+            || crate::ui::region::playhead_shown(
+                clip,
+                self.playhead.saturating_add_signed(self.lead),
+            )
+            || self.knob.held(ui, m)
+        {
+            timeline::playhead_line(&line, span, line_x, cx);
+        }
         #[cfg(any(target_arch = "wasm32", test))]
         {
             // A swipe's deleted hits show the others as this person's selection, where they were, until its release
