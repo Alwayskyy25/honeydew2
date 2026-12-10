@@ -4184,7 +4184,11 @@ fn the_time_scrolls_over_0_to_2l_less_the_view() {
 #[test]
 fn follow_puts_the_folded_playhead_at_a_quarter_of_the_view_while_playing_a_longer_loop() {
     let mut channel = drums();
-    channel.lanes[0].add_clip(0, 16.0).events = vec![drum(0, 0)];
+    let clip = channel.lanes[0].add_clip(0, 16.0);
+    clip.events = vec![drum(0, 0)];
+    // Shown 32 beats: beat 26 is inside the clip (its second loop pass). Outside it there is no line to
+    // follow (FLM's law, `region::playhead_shown`).
+    clip.visible_len_beats = 32.0;
     let mut rig = Rig::new(channel);
     let visible = 702.0 / f64::from(32.0f32 / 0.33);
     rig.view.follow = true;
@@ -4289,8 +4293,9 @@ fn the_playhead_line_sits_at_the_folded_playhead_stopped_or_playing_down_to_the_
     // The pattern's 4 rows of 64 from the grid's top: the line ends 256 below it.
     let mut rig = Rig::new(pattern());
     let colors = theme_by_id(0).colors;
-    // Stopped at song tick 512 + 6 steps: folded into the one-bar loop, step 6.
-    rig.view.playhead = 512 + 6 * u64::from(STEP_TICKS);
+    // Stopped at song tick 6 steps, inside the one-bar clip: the line at step 6. Past the clip's window
+    // (512 + 6 steps) there is no line (FLM's law, `region::playhead_shown`).
+    rig.view.playhead = 6 * u64::from(STEP_TICKS);
     rig.frame(vec![]);
     let l = rig.layout();
     // Centred on the device pixel nearest the playhead's x (ppp 1).
@@ -4307,6 +4312,13 @@ fn the_playhead_line_sits_at_the_folded_playhead_stopped_or_playing_down_to_the_
     rig.view.playing = true;
     rig.frame(vec![]);
     assert!(line(&rig));
+    // Past the clip: no line, playing or stopped.
+    rig.view.playhead = 512 + 6 * u64::from(STEP_TICKS);
+    rig.frame(vec![]);
+    assert!(!line(&rig));
+    rig.view.playing = false;
+    rig.frame(vec![]);
+    assert!(!line(&rig));
 }
 
 #[test]

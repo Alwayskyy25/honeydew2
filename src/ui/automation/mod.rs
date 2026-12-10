@@ -38,8 +38,9 @@
 //!   d, byte 0 ([`geom::zoom_limits`]).
 //! - The ruler row is the other editors' (`timeline::ruler`, its range and region menu, the playhead) over the
 //!   `background` rect of draw step 1; its range is the song's play loop, every op but `Duplicate` clears it.
-//! - The playhead is the song tick less the clip's origin, wrapped modulo the loop, so it always shows; `Copy/Move to
-//!   playhead` use it.
+//! - The playhead is the song tick less the clip's origin, wrapped modulo the loop; `Copy/Move to
+//!   playhead` use it. Its line shows only while the song playhead is inside the edited clip (FLM's law,
+//!   [`region::playhead_shown`], as in every clip editor); the ruler knob stays.
 //! - Lines are snapped to whole device pixels; vertical marks span the grid, the five lines and the init line its
 //!   width. The selection guides go under the curve, the marquee (the step view's box) over it.
 //! - The selection box as drawn is the points' box grown by their radius (a lone point's own disc square): it pulses
@@ -424,7 +425,11 @@ impl AutomationEditor {
             geom::value_axis(view, f.value),
         ];
         let was = axes;
-        let follow = opts.continuous && opts.playing && loop_beats > axes[X].span();
+        // FLM's law (`region::playhead_shown`): outside the edited clip there is no line, and nothing to
+        // follow. Read now: `clip`'s borrow ends before the commits below.
+        let line_shown =
+            region::playhead_shown(Some(clip), opts.playhead.saturating_add_signed(opts.lead));
+        let follow = opts.continuous && opts.playing && loop_beats > axes[X].span() && line_shown;
         let options = scroller::Options {
             covered: opts.covered,
             follow,
@@ -674,8 +679,11 @@ impl AutomationEditor {
         let x = (self.knob).line_x(ui, m, &ruler_at, loop_ticks - 1.0, ax.x(drawn));
         self.snap_button(ui, f.snap, color, cx);
         // After the Snap button, which the disc overhangs at beat 0 (the disc on top), and whose touches the knob takes
-        // there while it shows, as the playlist's.
-        timeline::playhead_line(&line, f.grid, x, cx);
+        // there while it shows, as the playlist's. FLM's law (`region::playhead_shown`): no line while the song
+        // playhead is outside the edited clip; a dragged/held knob's line follows the finger, disc stays.
+        if line_shown || self.knob.held(ui, m) {
+            timeline::playhead_line(&line, f.grid, x, cx);
+        }
         self.knob.armed = opts.armed;
         let shown = timeline::knob_shown(opts.playing, self.row.showing());
         match (self.knob).show(ui, id().with("knob"), f.time, x, shown, cx) {

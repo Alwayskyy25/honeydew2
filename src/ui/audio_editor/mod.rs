@@ -658,13 +658,17 @@ impl AudioEditor {
         // Continuous scrolling, the playlist's law: playing with the setting on and the loop longer than
         // the view, the view keeps the playhead a quarter in — held off while a gesture or menu of the
         // editor is live, whose positions are read off the view (`Self::interacting`).
-        let follow =
-            (t.continuous && t.playing && loop_beats > axes[X].span() && !self.interacting())
-                .then(|| {
-                    region::playhead_tick(Some(clip), t.tick.saturating_add_signed(t.lead))
-                        .map(|p| geom::playhead(p, loop_beats * f64::from(PPQ)) / f64::from(PPQ))
-                })
-                .flatten();
+        let follow = (t.continuous
+            && t.playing
+            && loop_beats > axes[X].span()
+            && !self.interacting()
+            // FLM's law (`region::playhead_shown`): outside the edited clip there is no line to follow.
+            && region::playhead_shown(Some(clip), t.tick.saturating_add_signed(t.lead)))
+        .then(|| {
+            region::playhead_tick(Some(clip), t.tick.saturating_add_signed(t.lead))
+                .map(|p| geom::playhead(p, loop_beats * f64::from(PPQ)) / f64::from(PPQ))
+        })
+        .flatten();
         let options = scroller::Options {
             covered: t.covered,
             follow: follow.is_some(),
@@ -898,7 +902,13 @@ impl AudioEditor {
             loop_ticks - 1.0,
             axis.x(drawn.unwrap_or(0.0)),
         );
-        timeline::playhead_line(&line, f.grid, x, cx);
+        // FLM's law (`region::playhead_shown`): no line while the song playhead is outside the edited clip;
+        // a dragged/held knob's line follows the finger, and the knob disc stays (the seek control).
+        if region::playhead_shown(Some(clip), t.tick.saturating_add_signed(t.lead))
+            || self.knob.held(ui, m)
+        {
+            timeline::playhead_line(&line, f.grid, x, cx);
+        }
 
         // Over the grid: the floating row, `Paste`, the Snap button and its menu.
         self.row.covered = t.covered;

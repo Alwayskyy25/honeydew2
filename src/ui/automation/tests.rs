@@ -879,7 +879,16 @@ fn the_playhead_is_the_song_position_wrapped_modulo_the_loop() {
     rig.frame(vec![]);
     let x = timeline::testing::play_box_x(&rig.shapes, 32.0).expect("the play box");
     assert!((x - (GRID_X + 100.0)).abs() < 1e-3, "{x}");
-    // Stopped, its line shows too: `text` down the grid, centred on the playhead.
+    // The knob still wraps (it is the seek control), but the line does not show: tick 612 is past the
+    // 4-beat clip's window, and FLM shows no line in a clip the playhead is not in
+    // (`region::playhead_shown`). Inside the clip, stopped, its line shows: `text` down the grid.
+    assert!(!(rig.rects(text).into_iter()).any(|r| {
+        r.width() < 32.0
+            && crate::ui::timeline::testing::line_x(r, 1.0) == GRID_X + 100.0
+            && r.top() >= RULER_BOTTOM
+    }));
+    rig.opts.playhead = 100;
+    rig.frame(vec![]);
     let line = (rig.rects(text).into_iter())
         .find(|r| {
             r.width() < 32.0

@@ -914,7 +914,23 @@ impl PianoRoll {
         let drawn = self.playhead_at(song, opts.playhead.saturating_add_signed(opts.lead));
         let x = (self.knob).line_x(ui, m, &at, loop_ticks - 1.0, g.x(drawn.unwrap_or(0.0)));
         let line_painter = ui.painter_at(body.with_min_x(keys.right()));
-        line_painter.set(line_slot, timeline::playhead_line_shapes(grid, x, cx));
+        // FLM's law (`region::playhead_shown`): no line while the song playhead is outside the edited clip —
+        // a recording take's line is its own (it grows to the playhead), and a dragged/held knob's follows the
+        // finger. The knob disc on the ruler stays: it is the seek control.
+        let shown = self.recording
+            || region::playhead_shown(
+                self.clip(song),
+                opts.playhead.saturating_add_signed(opts.lead),
+            )
+            || self.knob.held(ui, m);
+        line_painter.set(
+            line_slot,
+            if shown {
+                timeline::playhead_line_shapes(grid, x, cx)
+            } else {
+                Vec::new()
+            },
+        );
 
         // Buttons last, so they sit on top.
         // The ruler row's left cell, 1.5 U × (ruler h − 1 px).
@@ -1167,7 +1183,12 @@ impl PianoRoll {
         let follow = match take {
             Some(beat) => opts.continuous.then_some(beat * BEAT),
             None => {
-                (opts.continuous && opts.playing && loop_ticks / BEAT > axes[X].span()).then(|| {
+                // FLM's law (`region::playhead_shown`): outside the edited clip there is no line to follow.
+                (opts.continuous
+                    && opts.playing
+                    && loop_ticks / BEAT > axes[X].span()
+                    && region::playhead_shown(clip, opts.playhead.saturating_add_signed(opts.lead)))
+                .then(|| {
                     geom::playhead(
                         (opts.playhead.saturating_add_signed(opts.lead)) as f64
                             - region::clip_origin(clip) as f64,

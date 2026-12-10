@@ -735,6 +735,13 @@ impl PlayheadKnob {
         (press.drag || (x - press.origin.x).abs() > m.u(gesture::CALM_U)).then_some(x - press.grab)
     }
 
+    /// The line is the finger's (dragged, or held at a drop until the output reports it, [`Self::line_x`]), not
+    /// the transport's: a clip editor shows it then even while the song playhead is outside its clip
+    /// ([`super::region::playhead_shown`]).
+    pub fn held(&self, ui: &egui::Ui, m: &Metrics) -> bool {
+        self.dragging(ui, m).is_some() || self.dropped.is_some()
+    }
+
     /// The x the host draws its playhead (line and box) at on `at`, `end` being the drop's upper clamp
     /// ([`RangeRuler::knob_tick`]):
     /// - while the box is dragged, the tick its drop would seek to, so that the line and the box follow the finger;
