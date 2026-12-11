@@ -145,6 +145,16 @@ impl MultiFxDelay {
         )
     }
 
+    /// `frames` of exact-zero input into a state that has heard only silence: the wet ramp, the LFO phase
+    /// and the ring cursor, as `process_frame` per frame would leave them. The ring stays 0.
+    pub(crate) fn advance_silent(&mut self, frames: usize, target: f32) {
+        for _ in 0..frames {
+            self.wet = flush(self.wet + 0.005 * (target.clamp(0.0, 1.0) - self.wet));
+            self.lfo_phase = (self.lfo_phase + self.lfo_increment).rem_euclid(1.0);
+        }
+        self.cursor = (self.cursor + frames) % self.capacity();
+    }
+
     /// Clears the echoes and the wet ramp. The LFO phase stays: resets never clear it.
     pub fn reset(&mut self) {
         self.reset_audio();

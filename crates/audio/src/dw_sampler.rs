@@ -342,6 +342,11 @@ struct Voice {
     lfo: Lfo,
     tick: u32,
     filter: Filter,
+    /// The last step and its inputs (octaves, pitch ratio, rate ratio, as bits): a static pitch reuses
+    /// the step instead of its `exp2`.
+    step_cache: Option<(u32, u32, u64, f64)>,
+    /// The last filter tune (kind, cutoff Hz and resonance, as bits): a static cutoff skips the `tan`.
+    tune_cache: Option<(FilterKind, u32, u32)>,
 }
 
 impl Voice {
@@ -445,6 +450,10 @@ pub struct DwSampler {
     rings: Option<Arc<Rings>>,
     params: [f32; PARAMS],
     voices: Box<[Voice]>,
+    /// The sounding voices' indices, ascending (the order they sum into the buffer), and how many:
+    /// `process` and `active` read this instead of scanning all [`VOICES`].
+    active_voices: [u16; VOICES],
+    active_count: usize,
     /// Per key, the zone it last picked.
     picks: [usize; 128],
     /// Keys held, oldest first.
@@ -472,6 +481,8 @@ impl DwSampler {
             zones,
             params: DEFAULTS,
             voices: vec![Voice::default(); VOICES].into_boxed_slice(),
+            active_voices: [0; VOICES],
+            active_count: 0,
             picks: [usize::MAX; 128],
             held: [0; 128],
             held_count: 0,
@@ -687,6 +698,13 @@ impl Instrument for DwSampler {
             },
             ..Voice::default()
         };
+        // Into the active list, ascending: the order voices sum into the buffer.
+        let at = self.active_voices[..self.active_count]
+            .partition_point(|&voice| usize::from(voice) < index);
+        self.active_voices
+            .copy_within(at..self.active_count, at + 1);
+        self.active_voices[at] = index as u16;
+        self.active_count += 1;
     }
 
     fn note_off(&mut self, key: u8) {
@@ -722,23 +740,38 @@ impl Instrument for DwSampler {
     }
 
     fn active(&self) -> bool {
-        self.voices.iter().any(|voice| voice.stage != Stage::Off)
+        self.active_count > 0
+    }
+
+    fn can_advance_silent(&self) -> bool {
+        self.active_count == 0
+    }
+
+    fn advance_silent(&mut self, _frames: usize, _context: ProcessContext) {
+        // No voice sounding: `process` would build its block and scan the voices, changing nothing.
+        debug_assert_eq!(self.active_count, 0);
     }
 
     fn reset(&mut self) {
         self.held_count = 0;
         self.last = None;
         self.voices.fill(Voice::default());
+        self.active_count = 0;
         if let Some(rings) = &self.rings {
             (0..VOICES).for_each(|voice| rings.stop(voice));
         }
     }
 
     fn process(&mut self, left: &mut [f32], right: &mut [f32], context: ProcessContext) {
+        if self.active_count == 0 {
+            return;
+        }
         let block = self.block();
         let Self {
             zones,
             voices,
+            active_voices,
+            active_count,
             rng,
             sample_rate,
             rings,
@@ -746,10 +779,11 @@ impl Instrument for DwSampler {
         } = self;
         let rate = *sample_rate;
         let beats_per_frame = f64::from(context.tempo_bpm) / (60.0 * f64::from(rate));
-        for (index, voice) in voices.iter_mut().enumerate() {
-            if voice.stage == Stage::Off {
-                continue;
-            }
+        // The sounding voices, ascending: the same order the full scan summed them in.
+        for &slot_voice in active_voices[..*active_count].iter() {
+            let index = usize::from(slot_voice);
+            let voice = &mut voices[index];
+            debug_assert!(voice.stage != Stage::Off);
             let zone = &zones[voice.zone];
             let sample = &zone.sample;
             let disk = rings.as_deref().filter(|_| matches!(sample, Pcm::Disk(_)));
@@ -791,7 +825,11 @@ impl Instrument for DwSampler {
                         0.0
                     };
                     let hz = cutoff_hz(&block, voice.velocity, lfo, filter_env, pitch);
-                    voice.filter.tune(block.filter, hz, block.resonance, rate);
+                    let key = (block.filter, hz.to_bits(), block.resonance.to_bits());
+                    if voice.tune_cache != Some(key) {
+                        voice.tune_cache = Some(key);
+                        voice.filter.tune(block.filter, hz, block.resonance, rate);
+                    }
                 }
                 voice.tick = (voice.tick + 1) % TICK;
 
@@ -801,8 +839,13 @@ impl Instrument for DwSampler {
                     LFO_PAN => (1.0, l),
                     _ => (1.0, 0.0),
                 };
-                voice.lfo.level += (level_target - voice.lfo.level) * SMOOTH;
-                voice.lfo.pan = flush(voice.lfo.pan + (pan_target - voice.lfo.pan) * SMOOTH);
+                if voice.lfo.level != level_target
+                    || voice.lfo.pan != pan_target
+                    || flush(voice.lfo.pan) != voice.lfo.pan
+                {
+                    voice.lfo.level += (level_target - voice.lfo.level) * SMOOTH;
+                    voice.lfo.pan = flush(voice.lfo.pan + (pan_target - voice.lfo.pan) * SMOOTH);
+                }
 
                 let (dry_l, dry_r) = match (sample, disk) {
                     (Pcm::Ram(data), _) => read(data, voice.pos, looped),
@@ -866,7 +909,20 @@ impl Instrument for DwSampler {
                 let octaves = ((pitch - root) * track + zone.zone.tune / 100.0) / 12.0
                     + block.pitch_env_octaves * pitch_env.powi(3)
                     + lfo_octaves;
-                let step = rate_ratio * f64::from(octaves.exp2()) * f64::from(block.pitch_ratio);
+                let step_key = (
+                    octaves.to_bits(),
+                    block.pitch_ratio.to_bits(),
+                    rate_ratio.to_bits(),
+                );
+                let step = match voice.step_cache {
+                    Some((o, p, r, step)) if (o, p, r) == step_key => step,
+                    _ => {
+                        let step =
+                            rate_ratio * f64::from(octaves.exp2()) * f64::from(block.pitch_ratio);
+                        voice.step_cache = Some((step_key.0, step_key.1, step_key.2, step));
+                        step
+                    }
+                };
                 if voice.reverse {
                     voice.pos -= step;
                 } else {
@@ -902,6 +958,18 @@ impl Instrument for DwSampler {
                 }
             }
         }
+        // Voices that ended leave the active list; the rest keep their order.
+        let mut kept = 0;
+        let mut slot = 0;
+        while slot < *active_count {
+            let index = active_voices[slot];
+            if voices[usize::from(index)].stage != Stage::Off {
+                active_voices[kept] = index;
+                kept += 1;
+            }
+            slot += 1;
+        }
+        *active_count = kept;
     }
 
     fn set_controller(&mut self, index: usize, value: f32) {

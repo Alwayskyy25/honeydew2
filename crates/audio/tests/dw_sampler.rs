@@ -1042,3 +1042,50 @@ fn an_sfz_region_plays_at_its_key_center_tuned_and_from_its_offset() {
         );
     }
 }
+
+/// The active-voice list and the step/tune caches: a chord of overlapping voices (some retriggered,
+/// some released) renders bit-identically run to run — through a pitch bend and a cutoff change, which
+/// must miss the caches — and `active` falls exactly when the last voice ends.
+#[test]
+fn active_voices_and_caches_hold_through_a_chord() {
+    let run = || {
+        let mut dw = sampler(vec![zone(sine(220.0, 48_000, 2.0), keys(0, 127))]);
+        dw.set_parameter(12, 0.4); // cutoff, so the tune cache is exercised
+        dw.set_parameter(16, 0.3); // a filter type
+        assert!(!dw.active());
+        assert!(dw.can_advance_silent());
+        for key in 48..88u8 {
+            dw.note_on(key, 0.8, 0.5);
+        }
+        assert!(dw.active());
+        assert!(!dw.can_advance_silent());
+        let mut out = Vec::new();
+        for round in 0..24 {
+            if round == 4 {
+                dw.set_controller(4, 0.75); // pitch bend: the step cache must miss
+            }
+            if round == 8 {
+                dw.set_parameter(12, 0.9); // cutoff move: the tune cache must miss
+                for key in (48..88u8).step_by(2) {
+                    dw.note_off(key);
+                }
+            }
+            if round == 12 {
+                for key in (49..88u8).step_by(2) {
+                    dw.note_off(key);
+                }
+            }
+            let (left, _) = render(&mut dw, 4096);
+            out.extend(left);
+        }
+        assert!(!dw.active(), "every voice ended");
+        assert!(dw.can_advance_silent());
+        out
+    };
+    let first = run();
+    assert!(first.iter().any(|s| s.abs() > 0.01), "the chord sounded");
+    assert_eq!(
+        first.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+        run().iter().map(|s| s.to_bits()).collect::<Vec<_>>()
+    );
+}

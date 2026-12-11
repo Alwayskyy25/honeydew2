@@ -573,6 +573,49 @@ impl Instrument for SuperSaw {
         self.voices.iter().any(|voice| !voice.amp.is_idle())
     }
 
+    fn can_advance_silent(&self) -> bool {
+        self.held_count == 0 && !self.active()
+    }
+
+    /// A silent block with nothing held or sounding and a zeroed delay line (the host's pristine rack):
+    /// the tempo, song position, control-tick and arp counters and the global LFO phase move exactly as
+    /// `process` moves them, without rendering the voices' silence or the delay's. The control block
+    /// itself is left stale: a note-on recomputes it (`start_note`), and until one does, nothing reads it
+    /// but the silent delay.
+    fn advance_silent(&mut self, frames: usize, context: ProcessContext) {
+        debug_assert!(self.can_advance_silent());
+        if context.tempo_bpm.is_finite() && context.tempo_bpm > 0.0 {
+            self.tempo_bpm = context.tempo_bpm;
+        }
+        if context.playing {
+            self.song_beat = context.start_beat;
+        }
+        let beats_per_frame = f64::from(self.tempo_bpm) / (60.0 * f64::from(self.sample_rate));
+        // The global LFO step of `update_control`, from the params and mod wheel as they stand.
+        let p = &self.params;
+        let wheel_rate = if WHEEL_TARGETS[((8.0 * p[MW_DEST]) as usize).min(8)] == M_LFO_RATE {
+            (2.0 * p[MW_AMOUNT] - 1.0) * self.wheel
+        } else {
+            0.0
+        };
+        let lfo_step = f64::from(lfo_rate_hz(p[LFO_RATE] + wheel_rate)) * TICK as f64
+            / f64::from(self.sample_rate);
+        let mut done = 0;
+        while done < frames {
+            let arp_wait = self.arp_step();
+            if self.tick_pos == 0 && self.arp_mode() == 0 {
+                self.lfo_phase = (self.lfo_phase + lfo_step).fract();
+            }
+            let n = (TICK - self.tick_pos).min(frames - done).min(arp_wait);
+            self.tick_pos = (self.tick_pos + n) % TICK;
+            self.arp.timer += n as f64;
+            self.song_beat += n as f64 * beats_per_frame;
+            done += n;
+        }
+        let len = self.delay[0].len();
+        self.delay_pos = (self.delay_pos + frames) % len;
+    }
+
     fn reset(&mut self) {
         self.voices = std::array::from_fn(Voice::new);
         self.held = [None; 128];

@@ -61,6 +61,8 @@ impl SongAudioEngine {
         let retime = (old.built_bpm != self.built_bpm).then_some(built);
         for channel in 0..self.instruments.len() {
             if let Some(from) = old.routing.index(self.routing.ids[channel]) {
+                // An adopted channel's modules carry their running state: not pristine, however silent.
+                self.pristine[channel] = false;
                 self.adopt_channel(old, channel, from, retime);
             }
         }

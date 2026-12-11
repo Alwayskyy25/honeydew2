@@ -201,6 +201,13 @@ impl AudioPlayback {
             .process_effects(effects, left, right, context)
     }
 
+    /// Whether channel `channel`'s effects can all advance a silent block without the DSP.
+    pub fn channel_can_advance_silent(&self, channel: usize) -> bool {
+        self.channels
+            .get(channel)
+            .is_some_and(|channel| channel.can_advance_silent())
+    }
+
     /// Independently owned channel processors, for routing-level parallel playback.
     pub fn channels_mut(&mut self) -> &mut [PlaybackChannel] {
         &mut self.channels
@@ -401,6 +408,33 @@ impl PlaybackChannel {
         {
             key_left.copy_from_slice(left);
             key_right.copy_from_slice(right);
+        }
+    }
+
+    /// Whether every effect can advance a silent block without the DSP
+    /// ([`AudioEffect::can_advance_silent`]). A keyed effect's key must be silent too; the caller
+    /// guarantees that (a pristine rack is never keyed).
+    pub fn can_advance_silent(&self) -> bool {
+        self.effects
+            .iter()
+            .all(|entry| entry.effect.can_advance_silent())
+    }
+
+    /// The effects at positions `effects` advanced over `frames` of exact silence, as
+    /// [`Self::process_effects`] on zeros would leave them. Only where [`Self::can_advance_silent`].
+    pub fn advance_silent(
+        &mut self,
+        effects: std::ops::Range<usize>,
+        frames: usize,
+        context: ProcessContext,
+    ) {
+        for entry in self
+            .effects
+            .iter_mut()
+            .take(effects.end)
+            .skip(effects.start)
+        {
+            entry.effect.advance_silent(frames, context);
         }
     }
 

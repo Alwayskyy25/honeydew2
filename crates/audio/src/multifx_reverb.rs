@@ -77,6 +77,12 @@ impl Ring {
         self.samples.fill(0.0);
         self.cursor = 0;
     }
+
+    /// The cursor after `frames` pushes of silence, exactly where pushing would leave it (a read's
+    /// interpolation weight rounds with the cursor's magnitude).
+    fn advance(&mut self, frames: usize) {
+        self.cursor = (self.cursor + frames) % self.samples.len();
+    }
 }
 
 struct Diffuser {
@@ -130,6 +136,13 @@ pub struct MultiFxReverbState {
     /// The wet ramp `w`.
     pub(crate) wet: f32,
     decay_seconds: f32,
+    /// Each late line's feedback gain, from its length and the decay ([`Self::refresh`]): the same `powf`
+    /// `advance_branch` used to recompute per line per sample.
+    feedback: [[f32; 4]; 2],
+    /// The input high-pass decay `exp(−2π·317/rate)`, a constant of the rate.
+    highpass_decay: f32,
+    /// The `(x, y)` the coefficients were last refreshed for: a repeat refresh changes nothing.
+    refreshed: Option<(f32, f32)>,
     /// The late gain and its target, smoothed by 0.001 per sample.
     late_level: f32,
     late_target: f32,
@@ -185,6 +198,9 @@ impl MultiFxReverbState {
             sample_rate,
             wet: 0.0,
             decay_seconds: 1.0,
+            feedback: [[0.0; 4]; 2],
+            highpass_decay: (-TAU * 317.0 / sample_rate).exp(),
+            refreshed: None,
             late_level: 0.0,
             late_target: 0.0,
             damping_alpha: 1.0,
@@ -214,8 +230,18 @@ impl MultiFxReverbState {
         }
         let x = x.clamp(0.0, 1.0);
         let y = y.clamp(0.0, 1.0);
+        if self.refreshed == Some((x, y)) {
+            return;
+        }
+        self.refreshed = Some((x, y));
         let decay_control = (1.0 + 199.0 * (0.75 * x.powi(3)) + 0.5).floor();
         self.decay_seconds = 0.1 * decay_control;
+        for (branch, lines) in [&self.left, &self.right].into_iter().enumerate() {
+            for (index, line) in lines.iter().enumerate() {
+                let seconds = line.frames / self.sample_rate;
+                self.feedback[branch][index] = 10.0_f32.powf(-3.0 * seconds / self.decay_seconds);
+            }
+        }
         let late_db = (-361.0 + 421.0 * (0.5 + 0.15 * x.powi(3)) + 0.5).floor();
         self.late_target = 0.3 * 10.0_f32.powf(late_db * 0.005);
         // The damping low-pass is at 100 × the control in Hz, unclamped; Y = 1 (control 221) turns it off.
@@ -231,9 +257,8 @@ impl MultiFxReverbState {
         self.wet = flush(self.wet + (f32::from(active) - self.wet) * 0.005);
         self.late_level += 0.001 * (self.late_target - self.late_level);
         let input = 0.5 * (left + right) * self.wet;
-        let highpass_decay = (-TAU * 317.0 / self.sample_rate).exp();
         self.input_highpass_state =
-            flush(highpass_decay * (self.input_highpass_state + input - self.input_previous));
+            flush(self.highpass_decay * (self.input_highpass_state + input - self.input_previous));
         self.input_previous = input;
         let mut diffused = self.input_highpass_state;
         for stage in &mut self.diffusion {
@@ -376,6 +401,7 @@ impl MultiFxReverbState {
             (taps[0] + taps[1] - taps[2] - taps[3]) * 0.5,
             (taps[0] - taps[1] - taps[2] + taps[3]) * 0.5,
         ];
+        let feedback = self.feedback[usize::from(!is_left)];
         let lines = if is_left {
             &mut self.left
         } else {
@@ -383,8 +409,7 @@ impl MultiFxReverbState {
         };
         for index in 0..4 {
             let line = &mut lines[index];
-            let seconds = line.frames / self.sample_rate;
-            let feedback = 10.0_f32.powf(-3.0 * seconds / self.decay_seconds);
+            let feedback = feedback[index];
             // The cross-branch coupling enters as a rotation, not a raw sum.
             // Fed in raw (+0.08 × the opposite branch's tap on BOTH branches),
             // the symmetric (in-phase) mode of the two branches sees its
@@ -428,6 +453,46 @@ impl MultiFxReverbState {
             line.delay.push(blocked);
         }
         (taps[0] + taps[1] - taps[2] + taps[3]) * 0.5
+    }
+
+    /// `frames` of exact-zero input into a state that has heard only silence: the wet and late-level ramps
+    /// and the guard's window counters, as `process_frame` per frame would leave them. The lines stay 0.
+    pub(crate) fn advance_silent(&mut self, frames: usize, active: bool) {
+        for _ in 0..frames {
+            self.wet = flush(self.wet + (f32::from(active) - self.wet) * 0.005);
+            self.late_level += 0.001 * (self.late_target - self.late_level);
+            if self.wet == f32::from(active) && self.late_level == self.late_target {
+                break;
+            }
+        }
+        self.guard_watch = self.guard_watch.saturating_sub(frames as u32);
+        let mut remaining = frames as u32;
+        while remaining >= self.guard_win_left {
+            remaining -= self.guard_win_left;
+            let win_len = (GUARD_WINDOW_SECONDS * self.sample_rate).round().max(1.0) as u32;
+            self.guard_win_left = win_len;
+            if self.guard_hist_len == 12 {
+                self.guard_hist_in.copy_within(1..12, 0);
+                self.guard_hist_out.copy_within(1..12, 0);
+                self.guard_hist_len = 11;
+            }
+            let slot = self.guard_hist_len;
+            self.guard_hist_in[slot] = self.guard_win_in;
+            self.guard_hist_out[slot] = (self.guard_win_out_sq / (2.0 * win_len as f32)).sqrt();
+            self.guard_hist_len += 1;
+            self.guard_win_in = 0.0;
+            self.guard_win_out_sq = 0.0;
+        }
+        self.guard_win_left -= remaining;
+        for stage in &mut self.diffusion {
+            stage.delay.advance(frames);
+        }
+        for line in &mut self.left {
+            line.delay.advance(frames);
+        }
+        for line in &mut self.right {
+            line.delay.advance(frames);
+        }
     }
 
     pub fn reset(&mut self) {

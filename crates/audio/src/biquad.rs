@@ -163,6 +163,16 @@ impl Biquad {
     }
 
     pub fn process(&mut self, input: f32) -> f32 {
+        // An identity band (0 dB): the output is the flushed input; the history still shifts, so a later
+        // gain change hears the same state the arithmetic would have left.
+        if self.b0 == 1.0 && self.b1 == 0.0 && self.b2 == 0.0 && self.a1 == 0.0 && self.a2 == 0.0 {
+            let output = flush(input);
+            self.x2 = self.x1;
+            self.x1 = input;
+            self.y2 = self.y1;
+            self.y1 = output;
+            return output;
+        }
         let output = flush(
             self.b0 * input + self.b1 * self.x1 + self.b2 * self.x2
                 - self.a1 * self.y1

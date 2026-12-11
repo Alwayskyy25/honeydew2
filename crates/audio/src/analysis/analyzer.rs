@@ -422,6 +422,80 @@ impl Analyzer {
         }
     }
 
+    /// `frames` of exact-zero input, as `frame` per frame would leave the analysis (the caller guarantees
+    /// only silence since the reset, so every accumulator and ring already holds 0): the loudness entries
+    /// complete with floor values, and shown, the views' counters advance and their slabs smooth toward
+    /// silence, without the FFT, the detector's correlation or the per-frame loudness work.
+    pub(super) fn advance_silent(&mut self, slab: &mut [f32], frames: usize, shown: bool) {
+        if shown {
+            self.views_silent(slab, frames);
+        } else {
+            self.pitch = 0.0;
+        }
+        let total = self.in_entry + frames;
+        for _ in 0..total / self.entry {
+            self.entry_done(slab);
+        }
+        self.in_entry = total % self.entry;
+    }
+
+    /// The shown views over exact silence: the spectrum, scope, vectorscope, interferometer and pitch
+    /// counters of `views`, in bulk.
+    fn views_silent(&mut self, slab: &mut [f32], frames: usize) {
+        // Spectrum: the ring of zeros, an FFT of silence smoothing every bin toward the floor.
+        let mut remaining = frames;
+        while remaining > 0 {
+            let to_fft = if self.since_fft >= FFT / 2 && !self.filled {
+                usize::MAX
+            } else {
+                (FFT / 2).saturating_sub(self.since_fft).max(1)
+            };
+            let to_fill = if self.filled {
+                usize::MAX
+            } else {
+                FFT - self.written
+            };
+            let chunk = remaining.min(to_fft).min(to_fill);
+            self.written = (self.written + chunk) % FFT;
+            self.filled |= chunk >= to_fill;
+            self.since_fft += chunk;
+            remaining -= chunk;
+            if self.since_fft >= FFT / 2 && self.filled {
+                self.since_fft = 0;
+                for shown in &mut slab[SPECTRUM_AT..SPECTRUM_AT + BINS] {
+                    let weight = if FLOOR > *shown { 0.7 } else { self.falling };
+                    *shown = flush(weight * *shown + (1.0 - weight) * FLOOR);
+                }
+            }
+        }
+        // Oscilloscope: buckets of zeros.
+        let total = self.in_bucket + frames;
+        for _ in 0..total / self.bucket {
+            let next = slab[SCOPE_AT] as usize % SCOPE;
+            slab[SCOPE_AT + 1 + 3 * next] = 0.0;
+            slab[SCOPE_AT + 2 + 3 * next] = 0.0;
+            slab[SCOPE_AT + 3 + 3 * next] = 0.0;
+            slab[SCOPE_AT] = ((next + 1) % SCOPE) as f32;
+        }
+        self.in_bucket = total % self.bucket;
+        (self.low, self.high) = if self.in_bucket > 0 {
+            (0.0, 0.0)
+        } else {
+            (f32::INFINITY, f32::NEG_INFINITY)
+        };
+        // Vectorscope, interferometer, pitch.
+        self.petal
+            .advance_silent(&mut slab[PETAL_AT..CORRELATION_AT], frames);
+        for _ in 0..self.correlation.advance_silent(frames) {
+            let next = slab[CORRELATION_AT] as usize % CORRELATIONS;
+            slab[CORRELATION_AT + 1 + next] = 0.0;
+            slab[CORRELATION_AT] = ((next + 1) % CORRELATIONS) as f32;
+        }
+        if self.detector.advance_silent(frames) > 0 {
+            self.pitch = 0.0;
+        }
+    }
+
     /// What a panel draws alone: the spectrum, the scope, the vectorscope, the interferometer and the pitch.
     fn views(&mut self, slab: &mut [f32], (l, r): (f32, f32), mono: f32) {
         // Spectrum.
