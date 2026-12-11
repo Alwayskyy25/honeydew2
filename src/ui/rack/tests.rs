@@ -4917,3 +4917,39 @@ fn a_level_dialog_sliders_menu_is_above_the_dialog_and_a_tap_on_the_dialog_close
         assert!(rig.drawn("Wet Pan"), "{label}: and left the dialog open");
     }
 }
+
+#[test]
+fn lemon_and_plugin_cards_follow_their_channel_and_go_with_it() {
+    // A shown Lemon/plugin module's card (its editor texture) is keyed by channel index: it
+    // follows the channel when channels move, goes when the channel goes, and a clone's index
+    // starts without the cards the channel that held it before left there.
+    let mut rack = RackPanel {
+        channel: 1,
+        ..Default::default()
+    };
+    rack.lemon_cards.insert((1, 2), Default::default());
+    rack.lemon_cards.insert((2, 2), Default::default());
+    rack.plugin_cards.insert((1, 3), Default::default());
+    rack.plugin_cards.insert((2, 3), Default::default());
+    let swap = |c: usize| {
+        Some(if c == 1 {
+            2
+        } else if c == 2 {
+            1
+        } else {
+            c
+        })
+    };
+    rack.rekey(&swap);
+    assert_eq!(rack.channel, 2);
+    assert!(rack.lemon_cards.contains_key(&(2, 2)) && rack.lemon_cards.contains_key(&(1, 2)));
+    assert!(rack.plugin_cards.contains_key(&(2, 3)) && rack.plugin_cards.contains_key(&(1, 3)));
+    // Channel 1 goes: its cards go, the other's stay.
+    rack.rekey(&|c| (c != 1).then_some(c));
+    assert!(!rack.lemon_cards.contains_key(&(1, 2)));
+    assert!(!rack.plugin_cards.contains_key(&(1, 3)));
+    assert!(rack.lemon_cards.contains_key(&(2, 2)));
+    // A clone onto channel 2 replaces its cards with fresh ones (none), not the old channel's.
+    rack.copy_panels(0, 2);
+    assert!(rack.lemon_cards.is_empty() && rack.plugin_cards.is_empty());
+}
