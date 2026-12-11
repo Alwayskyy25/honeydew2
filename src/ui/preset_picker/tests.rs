@@ -2153,11 +2153,11 @@ fn instruments() -> PresetPicker {
 
 /// The names and places of the search rows of `picker` for `query`.
 fn found(picker: &PresetPicker, lib: &dyn SongLibrary, query: &str) -> Vec<(String, String)> {
-    let rows = picker.found_rows(query, picker.found(lib));
+    let rows = picker.search_rows(query, lib);
     (rows.into_iter())
-        .map(|i| match i {
-            Item::Found(f) => (f.entry.name.clone(), f.place.clone()),
-            other => panic!("{other:?}"),
+        .filter_map(|i| match i {
+            Item::Found(f) => Some((f.entry.name.clone(), f.place.clone())),
+            _ => None,
         })
         .collect()
 }
@@ -2710,4 +2710,175 @@ fn the_audition_strip_keeps_the_focus_while_its_row_is_scrolled_out_of_view() {
     rig.settle();
     assert!(!rig.shows("P 00"), "scrolled out of view");
     assert_eq!(crate::ui::focus::focused(&rig.ctx), Some(strip));
+}
+
+/// Retained-UI round bench (ignored): a folder of 2000 presets, the rows a frame asks for with no
+/// query (filter + natural sort) and with one. Prints mean µs a call.
+#[test]
+#[ignore = "bench: run with --ignored --nocapture"]
+fn bench_picker_rows() {
+    use std::time::Instant;
+    let mut picker = reverb();
+    picker.folders.push(SongEntry {
+        name: MY_FILES.into(),
+        path: REVERB.into(),
+        is_folder: true,
+        recency: 0,
+    });
+    picker.listing = Some(
+        (0..2000)
+            .map(|i| {
+                let n = (i * 7919) % 2000;
+                SongEntry {
+                    name: format!("Preset {n}"),
+                    path: format!("{REVERB}/Preset {n}.flmpst").into(),
+                    is_folder: false,
+                    recency: 0,
+                }
+            })
+            .collect(),
+    );
+    for query in ["", "preset 199"] {
+        let mut sink = 0usize;
+        for _ in 0..20 {
+            sink += std::hint::black_box(picker.rows(query).len());
+        }
+        let at = Instant::now();
+        for _ in 0..300 {
+            sink += std::hint::black_box(picker.rows(query).len());
+        }
+        println!(
+            "BENCH picker_rows({query:?}): {:.1} us/call (sink {sink})",
+            at.elapsed().as_secs_f64() * 1e6 / 300.0
+        );
+    }
+    // The build itself, as every frame paid before the retained list (the sort included for "").
+    for query in ["", "preset 199"] {
+        let mut sink = 0usize;
+        let at = Instant::now();
+        for _ in 0..300 {
+            sink += std::hint::black_box(picker.build_row_refs(false, query).len());
+        }
+        println!(
+            "BENCH picker_build_rows({query:?}): {:.1} us/call (sink {sink})",
+            at.elapsed().as_secs_f64() * 1e6 / 300.0
+        );
+    }
+    // Alternating queries miss
+    // every call, so each call filters and sorts all 2000 names again.
+    let mut sink = 0usize;
+    let at = Instant::now();
+    for i in 0..300 {
+        let query = if i % 2 == 0 {
+            "preset 199"
+        } else {
+            "preset 198"
+        };
+        sink += std::hint::black_box(picker.rows(query).len());
+    }
+    println!(
+        "BENCH picker_rows_uncached: {:.1} us/call (sink {sink}, hits {}, misses {})",
+        at.elapsed().as_secs_f64() * 1e6 / 300.0,
+        picker.rows_hits.get(),
+        picker.rows_misses.get()
+    );
+}
+
+#[test]
+fn the_row_list_is_retained_until_folder_query_or_listing_changes() {
+    let lib = reverb_lib();
+    let mut picker = reverb();
+    open(&mut picker, &lib, MY_FILES);
+    // Built once, then retained: the same rows, a hit, no rebuild.
+    assert_eq!(
+        names(&picker, ""),
+        ["Archive", "Vocal", "A Room", "b Hall", "Long"]
+    );
+    let (hits, misses) = (picker.rows_hits.get(), picker.rows_misses.get());
+    assert_eq!(
+        names(&picker, ""),
+        ["Archive", "Vocal", "A Room", "b Hall", "Long"]
+    );
+    assert_eq!(
+        (picker.rows_hits.get(), picker.rows_misses.get()),
+        (hits + 1, misses)
+    );
+    // A query rebuilds (and filters); the same query again is retained.
+    assert_eq!(names(&picker, "hall"), ["b Hall"]);
+    assert_eq!(
+        (picker.rows_hits.get(), picker.rows_misses.get()),
+        (hits + 1, misses + 1)
+    );
+    assert_eq!(names(&picker, "hall"), ["b Hall"]);
+    assert_eq!(
+        (picker.rows_hits.get(), picker.rows_misses.get()),
+        (hits + 2, misses + 1)
+    );
+    // Into a folder and back out: the folder is part of the key.
+    open(&mut picker, &lib, "Vocal");
+    assert_eq!(names(&picker, ""), ["Plate"]);
+    picker.folders.pop();
+    picker.reload();
+    picker.listing = Some(picker.read_open(&lib, Path::new(REVERB)));
+    assert_eq!(
+        names(&picker, ""),
+        ["Archive", "Vocal", "A Room", "b Hall", "Long"]
+    );
+    // A listing re-read after a change outside the picker shows the new file, not the retained rows.
+    let mut lib = reverb_lib();
+    assert_eq!(names(&picker, "new"), Vec::<String>::new());
+    lib.store("x.flm", b"x").unwrap();
+    lib.move_to(
+        Path::new("x.flm"),
+        Path::new("My Presets/Reverb/New Room.flmpst"),
+    )
+    .unwrap();
+    picker.reload();
+    picker.listing = Some(picker.read_open(&lib, Path::new(REVERB)));
+    assert_eq!(names(&picker, "new"), ["New Room"]);
+}
+
+#[test]
+fn the_search_rows_are_retained_until_the_query_changes() {
+    let lib = reverb_lib();
+    let picker = reverb();
+    let found = |query: &str| -> Vec<String> {
+        picker
+            .search_rows(query, &lib)
+            .into_iter()
+            .map(|i| i.name().to_owned())
+            .collect()
+    };
+    assert_eq!(found("plate"), ["Plate"]);
+    let (hits, misses) = (picker.rows_hits.get(), picker.rows_misses.get());
+    assert_eq!(found("plate"), ["Plate"]);
+    assert_eq!(
+        (picker.rows_hits.get(), picker.rows_misses.get()),
+        (hits + 1, misses)
+    );
+    assert_eq!(found("hall"), ["b Hall"]);
+    assert_eq!(picker.rows_misses.get(), misses + 1);
+    // `Default` at the root is a search row of its own, retained with the rest.
+    assert_eq!(found("def"), [DEFAULT]);
+}
+
+#[test]
+fn the_root_rows_are_retained_and_a_factory_re_read_rebuilds_them() {
+    let mut picker =
+        PresetPicker::new("Samples", None, "wav", false).with_factory([PathBuf::from("Bank")]);
+    let entry = |name: &str, is_folder: bool| SongEntry {
+        name: name.into(),
+        path: format!("Bank/{name}").into(),
+        is_folder,
+        recency: 0,
+    };
+    picker.factory_listing = Some(vec![vec![entry("Kick", false), entry("Loops", true)]]);
+    assert_eq!(names(&picker, ""), [MY_FILES, "Loops", "Kick"]);
+    assert_eq!(names(&picker, ""), [MY_FILES, "Loops", "Kick"]);
+    assert_eq!((picker.rows_hits.get(), picker.rows_misses.get()), (1, 1));
+    // The factory rows re-read with another bank: the new rows, not the retained ones.
+    picker.factory_listing = Some(vec![vec![entry("Snare", false)]]);
+    picker.rows_gen += 1;
+    assert_eq!(names(&picker, ""), [MY_FILES, "Snare"]);
+    assert_eq!(picker.rows_misses.get(), 2);
 }

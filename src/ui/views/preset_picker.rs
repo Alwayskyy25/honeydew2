@@ -548,7 +548,7 @@ pub fn show(
             block(ui.ctx());
             return None;
         } else {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
     }
     // The automatic Close Grand's download pulses too.
@@ -1055,7 +1055,7 @@ pub(crate) fn land_close_grands(
         }
     }
     if !state.close_grands.is_empty() || !state.steps.is_empty() {
-        ctx.request_repaint();
+        crate::ui::request_animated_repaint(ctx);
     }
 }
 
@@ -1266,7 +1266,7 @@ pub(super) fn block(ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.allocate_exact_size(screen.size(), egui::Sense::hover())
         });
-    ctx.request_repaint();
+    crate::ui::request_animated_repaint(ctx);
 }
 
 /// Where a load leaves the picker: closed, or a message in its place (skipped modules, or the load error).

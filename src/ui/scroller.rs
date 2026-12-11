@@ -455,7 +455,7 @@ impl Scroller {
             }
         }
         if self.v != [0.0; 2] || self.spring.contains(&true) {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         out
     }

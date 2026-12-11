@@ -301,7 +301,7 @@ impl PanelGrab {
                 self.fling = 0.0;
             }
             out.scroll = self.fling;
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         out
     }

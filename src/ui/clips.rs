@@ -32,6 +32,7 @@
 //!   reaches over the track above and comes before the clip's body and handles, [`fades`]).
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use eframe::egui::{
     self, Align2, Color32, FontId, Id, Mesh, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
@@ -39,6 +40,7 @@ use eframe::egui::{
 };
 use honeydew_audio::analysis::key;
 use honeydew_audio::drums::SPEED;
+use honeydew_audio::sample::SampleData;
 use honeydew_audio::sample_edit::speed_ratio;
 use honeydew_audio::slicer;
 
@@ -370,6 +372,10 @@ pub struct Clips {
     pub(crate) marked: Vec<ClipRef>,
     /// A fade handle's drag ([`fades`]).
     fade: Option<fades::FadeDrag>,
+    /// The retained waveform miniatures ([`WaveCache`]): what a clip's miniature drew last frame, kept
+    /// while nothing it depends on changed, as FL Studio Mobile's retained controls keep their draw
+    /// buffers. It lives here, with the playlist's other persistent state, not in a frame.
+    wave_cache: WaveCache,
 }
 
 /// The channels and tracks a playlist `Delete` left with no clip, by index: the app asks whether they go too.
@@ -539,6 +545,7 @@ impl Clips {
         takes: &[LiveTake],
         snap: Snap,
     ) -> Option<Nav> {
+        self.wave_cache.begin_frame();
         let (m, sig) = (app.cx.m, app.song.time_sig);
         let auto = grid_ticks(axis, sig, m);
         let (snap, drag_unit) = (snap.grid(auto, sig), snap.active(auto, sig).unwrap_or(1.0));
@@ -685,7 +692,8 @@ impl Clips {
                 if look.current {
                     outline = Some((clip_box(rect, m), look.dimmed));
                 }
-                let draw = |painter: &Painter| {
+                let marked = self.marked.contains(&r);
+                let draw = |painter: &Painter, cache: &mut WaveCache| {
                     let wave = wave.as_ref().map(|(source, wave)| (source, *wave));
                     let lane = &channel.lanes[r.lane];
                     paint_clip(
@@ -698,9 +706,10 @@ impl Clips {
                         look,
                         clip_box(rect, m),
                         axis,
+                        cache,
                     );
                 };
-                draw(&painter);
+                draw(&painter, &mut self.wave_cache);
                 if !channel.lanes[r.lane].collapsed {
                     fades::paint(&painter, &app.cx, clip, clip_box(rect, m), axis);
                 }
@@ -710,9 +719,9 @@ impl Clips {
                     paint_rendering(&painter, &app.cx, clip_box(rect, m), ui.input(|i| i.time));
                 }
                 // A marked clip again over the message's dim, outlined in `text` 2 px wide.
-                if self.marked.contains(&r) {
+                if marked {
                     let lifted = painter.clone().with_layer_id(message::lift_layer());
-                    draw(&lifted);
+                    draw(&lifted, &mut self.wave_cache);
                     let text = app.cx.theme.colors.text.to_color32();
                     let stroke = Stroke::new(2.0 / m.ppp(), text);
                     lifted.rect_stroke(clip_box(rect, m), m.u(CORNER), stroke, StrokeKind::Inside);
@@ -912,7 +921,7 @@ impl Clips {
             }
             if let Some(t) = self.touch.filter(|t| matches!(t.on, Target::Lane(..))) {
                 // A held touch on empty space grows the marquee's square.
-                ui.ctx().request_repaint();
+                crate::ui::request_animated_repaint(ui.ctx());
                 if let Some(square) = hold_square(t.origin, m.u(1.0), now - t.since) {
                     paint_marquee(&painter, square, &app.cx);
                 }
@@ -2106,7 +2115,7 @@ impl HandlePress {
         let released = self.released.filter(|r| r.0 == part).map(|r| (r.1, r.2));
         let (growth, moving) = press_growth(pressed, released, now);
         if moving {
-            ctx.request_repaint();
+            crate::ui::request_animated_repaint(ctx);
         }
         growth
     }
@@ -2332,6 +2341,7 @@ fn paint_clip(
     look: Look,
     b: Rect,
     axis: TimeAxis,
+    cache: &mut WaveCache,
 ) {
     let UiCtx { theme, m } = *cx;
     let (px, t) = (1.0 / m.ppp(), m.t());
@@ -2422,7 +2432,7 @@ fn paint_clip(
         let ink = sample(&stops, if dim { 0.0 } else { CURVE_TINT }).to_color32();
         automation(&painter, clip, area, axis, ink, m);
         if let Some(wave) = wave {
-            waveform(&painter, clip, wave, area, axis, ink, m);
+            waveform(&painter, clip, wave, area, axis, ink, m, cache);
         }
     }
 }
@@ -2624,13 +2634,166 @@ fn audio_wave(
     (wave.per_beat > 0.0 && wave.per_beat.is_finite()).then_some((source, wave))
 }
 
+/// Everything [`wave_meshes`] reads, as a cache key: two miniatures with the same key are the same
+/// meshes, vertex for vertex. The sample is its three `Arc`s by identity ([`Arc::ptr_eq`]): the
+/// sample cache hands out clones of one [`Waveform`] while the sample stands, and a replaced or
+/// re-decoded sample (a new file, an editor save, `forget`) is a new `Arc`, so it misses. `wave`
+/// carries tempo, Speed, stretch (a Scale drag's preview included) and REV in `per_beat`/`reversed`;
+/// the clip carries its start, offset, loop and end; `axis` the scroll and zoom; `seen` the painter's
+/// clip rect the passes are culled to (the grid, and a dimmed run's span); `area_y`, `px` and `ink`
+/// the rows, the device pixel and the tint. Nothing else reaches the meshes.
+#[derive(Clone)]
+struct WaveKey {
+    data: Arc<SampleData>,
+    summary: Arc<[Vec<(f32, f32)>]>,
+    fine: Arc<[Vec<(f32, f32)>]>,
+    frames: usize,
+    per_beat: u64,
+    reversed: bool,
+    start_tick: u32,
+    offset: u64,
+    loop_ticks: Option<u64>,
+    end: u64,
+    area_y: (u32, u32),
+    axis: (u32, u32),
+    px: u32,
+    ink: Color32,
+    seen: [u32; 4],
+}
+
+impl WaveKey {
+    #[allow(clippy::too_many_arguments)]
+    fn of(
+        clip: &Clip,
+        source: &Waveform,
+        wave: Wave,
+        area: Rect,
+        axis: TimeAxis,
+        ink: Color32,
+        px: f32,
+        seen: Rect,
+    ) -> Self {
+        Self {
+            data: source.data.clone(),
+            summary: source.summary.clone(),
+            fine: source.fine.clone(),
+            frames: wave.frames,
+            per_beat: wave.per_beat.to_bits(),
+            reversed: wave.reversed,
+            start_tick: clip.start_tick,
+            offset: clip.offset_beats.to_bits(),
+            loop_ticks: clip.loop_ticks().map(f64::to_bits),
+            end: end_tick(clip).to_bits(),
+            area_y: (area.top().to_bits(), area.height().to_bits()),
+            axis: (axis.origin.to_bits(), axis.beat_w.to_bits()),
+            px: px.to_bits(),
+            ink,
+            seen: [
+                seen.left().to_bits(),
+                seen.top().to_bits(),
+                seen.right().to_bits(),
+                seen.bottom().to_bits(),
+            ],
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data)
+            && Arc::ptr_eq(&self.summary, &other.summary)
+            && Arc::ptr_eq(&self.fine, &other.fine)
+            && self.frames == other.frames
+            && self.per_beat == other.per_beat
+            && self.reversed == other.reversed
+            && self.start_tick == other.start_tick
+            && self.offset == other.offset
+            && self.loop_ticks == other.loop_ticks
+            && self.end == other.end
+            && self.area_y == other.area_y
+            && self.axis == other.axis
+            && self.px == other.px
+            && self.ink == other.ink
+            && self.seen == other.seen
+    }
+}
+
+/// One retained miniature: its meshes (one a loop pass) under the key they were built for, and the
+/// frame generation that last drew it.
+struct WaveEntry {
+    key: WaveKey,
+    meshes: Vec<Mesh>,
+    frame: u64,
+}
+
+/// The playlist's retained waveform miniatures, in the retained spirit of FL Studio Mobile's controls
+/// keeping their draw buffers: a miniature is scanned and meshed once, then the same meshes are
+/// handed to the painter again while its [`WaveKey`] stands — through playback over a still playlist,
+/// panel opens, note adds and meter repaints, none of which change the key. Scrolling, zooming,
+/// dragging, a tempo/Speed/stretch/REV change, a new sample or a new tint change the key and rebuild
+/// exactly that miniature, as the uncached drawing did; a miss costs the old scan plus one mesh clone
+/// (egui's `Mesh` is owned, so a hit pays that clone instead of the scan).
+///
+/// Entries live while they are drawn: [`Self::begin_frame`] drops what the last frame did not draw,
+/// so a scroll's trail of stale keys and a hidden playlist's miniatures do not pile up, and the total
+/// is capped ([`Self::MAX_VERTICES`], oldest first) as FLM's atlas evicts. Holding the key's `Arc`s
+/// keeps a drawn sample's summaries alive with its miniature, no longer than the entry lives.
+#[derive(Default)]
+pub(crate) struct WaveCache {
+    entries: Vec<WaveEntry>,
+    frame: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl WaveCache {
+    /// The most vertices retained at once: a full screen of stereo miniatures is a few hundred
+    /// thousand; this bounds the cache near 10 MB of vertices whatever the song holds.
+    const MAX_VERTICES: usize = 1 << 19;
+
+    /// A new playlist frame: what the frame before did not draw goes, and the cap is enforced.
+    fn begin_frame(&mut self) {
+        self.frame += 1;
+        let frame = self.frame;
+        self.entries.retain(|e| e.frame + 1 >= frame);
+        let mut total: usize = self
+            .entries
+            .iter()
+            .flat_map(|e| &e.meshes)
+            .map(|m| m.vertices.len())
+            .sum();
+        while total > Self::MAX_VERTICES && !self.entries.is_empty() {
+            let oldest = (0..self.entries.len())
+                .min_by_key(|&i| self.entries[i].frame)
+                .unwrap_or(0);
+            let gone = self.entries.remove(oldest);
+            total -= gone.meshes.iter().map(|m| m.vertices.len()).sum::<usize>();
+        }
+    }
+
+    /// The meshes for `key`, retained from before or built now by `build` and kept.
+    fn meshes(&mut self, key: &WaveKey, build: impl FnOnce() -> Vec<Mesh>) -> Vec<Mesh> {
+        if let Some(at) = self.entries.iter().position(|e| e.key.same(key)) {
+            self.hits += 1;
+            self.entries[at].frame = self.frame;
+            return self.entries[at].meshes.clone();
+        }
+        self.misses += 1;
+        let meshes = build();
+        self.entries.push(WaveEntry {
+            key: key.clone(),
+            meshes: meshes.clone(),
+            frame: self.frame,
+        });
+        meshes
+    }
+}
+
 /// An audio clip's waveform in `area` in `ink`, by the audio editor's laws (a column a device pixel from min/max peaks,
 /// mono centred at h/2 with scale h/2, stereo in halves, a column under a pixel a pixel line, a reversed sample
 /// mirrored, Speed and a SYNC stretch in the scale): each loop pass from its start, up to the sample's end or the
 /// loop's, as the notes repeat. A loop narrower than a pixel draws nothing.
-/// A column reads the sample's summary where it covers whole blocks ([`columns`]), so it costs at most 2·256 frames.
-// ponytail: each frame re-scans every column's two partial ends, about 1 ms per channel per visible track; a per-clip
-// column cache (keyed by zoom and scroll) or a 16-frame second summary level if that shows up in a profile.
+/// A column reads the sample's summary where it covers whole blocks ([`columns`]), so it costs at most 2·256 frames;
+/// the retained [`WaveCache`] pays that scan only when the miniature's key changed.
+#[allow(clippy::too_many_arguments)]
 fn waveform(
     painter: &Painter,
     clip: &Clip,
@@ -2639,22 +2802,47 @@ fn waveform(
     axis: TimeAxis,
     ink: Color32,
     m: &Metrics,
+    cache: &mut WaveCache,
 ) {
-    let (ppq, px) = (f64::from(PPQ), 1.0 / m.ppp());
+    let px = 1.0 / m.ppp();
+    let seen = painter.clip_rect();
+    let key = WaveKey::of(clip, source, wave, area, axis, ink, px, seen);
+    let meshes = cache.meshes(&key, || {
+        wave_meshes(clip, source, wave, area, axis, ink, px, seen)
+    });
+    for mesh in meshes {
+        painter.add(mesh);
+    }
+}
+
+/// [`waveform`]'s meshes, built: one a loop pass that reaches `seen`. A pure function of its
+/// arguments, which is what makes [`WaveKey`] a complete key for it.
+#[allow(clippy::too_many_arguments)]
+fn wave_meshes(
+    clip: &Clip,
+    source: &Waveform,
+    wave: Wave,
+    area: Rect,
+    axis: TimeAxis,
+    ink: Color32,
+    px: f32,
+    seen: Rect,
+) -> Vec<Mesh> {
+    let ppq = f64::from(PPQ);
     let beats_per_px = f64::from(px / axis.beat_w);
     let Some(lp) = clip.loop_ticks().filter(|&lp| lp >= beats_per_px * ppq) else {
-        return;
+        return Vec::new();
     };
     // Pass k's content starts at base + k·loop; pass 0 is the one the clip starts in (at its offset).
     let start = f64::from(clip.start_tick);
     let base = start - (clip.offset_beats * ppq).rem_euclid(lp);
-    let seen = painter.clip_rect();
     let from = axis.tick(seen.left()).max(start);
     let to = axis.tick(seen.right()).min(end_tick(clip));
     let sound = (wave.end() * ppq).min(lp);
     let rows = wave_rows(area, source.summary.len() > 1);
     let passes =
         ((from - base) / lp).floor().max(0.0) as u64..((to - base) / lp).ceil().max(0.0) as u64;
+    let mut meshes = Vec::new();
     for k in passes {
         let at = base + k as f64 * lp;
         let (a, b) = (at.max(from), (at + sound).min(to));
@@ -2665,8 +2853,9 @@ fn waveform(
         let width = ((axis.x(b) - x0) / px).ceil() as usize;
         let left = (axis.tick(x0) - at) / ppq;
         let span = ((left, beats_per_px), (x0, width));
-        painter.add(wave_mesh(source, wave, &rows, span, px, ink));
+        meshes.push(wave_mesh(source, wave, &rows, span, px, ink));
     }
+    meshes
 }
 
 /// The waveform's columns: `width` device-pixel columns (`px` wide) from `x0`, the first at content beat `left` and
@@ -3738,7 +3927,7 @@ impl FloatingRow {
         }
         let a = pop_in(ROW_POP, now - self.shown_at);
         if a > 0.0 {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         let (d, scale) = (m.u(BUTTON_D), row_pop_scale(a));
         let font = label_font(ui.ctx(), m, d, labels);
@@ -4942,6 +5131,31 @@ mod tests {
         axis: TimeAxis,
         m: &Metrics,
     ) -> (Vec<egui::Shape>, Rect) {
+        paint_cached(
+            lane,
+            wave,
+            look,
+            theme,
+            grid,
+            axis,
+            m,
+            &mut WaveCache::default(),
+        )
+    }
+
+    /// [`paint_at`] drawing through a retained `cache` the caller keeps between paints, as the
+    /// playlist keeps its own between frames.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_cached(
+        lane: &Lane,
+        wave: Option<(&Waveform, Wave)>,
+        look: Look,
+        theme: &Theme,
+        grid: Rect,
+        axis: TimeAxis,
+        m: &Metrics,
+        cache: &mut WaveCache,
+    ) -> (Vec<egui::Shape>, Rect) {
         let (clip, song) = (&lane.clips[0], synth());
         let cx = UiCtx { theme, m };
         let b = clip_box(clip_rect(clip, TRACK, axis), m);
@@ -4950,7 +5164,9 @@ mod tests {
             panel.show(ctx, |ui| {
                 let painter = ui.painter().with_clip_rect(grid);
                 let channel = &song.channels[1];
-                paint_clip(&painter, &cx, channel, lane, clip, wave, look, b, axis);
+                paint_clip(
+                    &painter, &cx, channel, lane, clip, wave, look, b, axis, cache,
+                );
                 if look.current {
                     paint_outline(&painter, &cx, b, look.dimmed);
                 }
@@ -5624,6 +5840,241 @@ mod tests {
         assert_eq!((fills.len(), texts.len()), (1, 1));
         lane.clips[0].file.sample = None;
         assert_eq!(painted(&lane).1[0].0, synth().channels[1].name);
+    }
+
+    /// Retained-UI round bench (ignored): one visible stereo audio track's miniature, 1200 device px
+    /// wide at 64 px a beat, 120 BPM, an 8 s sample. Prints mean µs a frame for the whole mesh, the
+    /// column scan alone, and cloning the finished mesh (what a retained cache pays on a hit).
+    #[test]
+    #[ignore = "bench: run with --ignored --nocapture"]
+    fn bench_waveform_miniature() {
+        use std::time::Instant;
+        let frames = 44_100 * 8;
+        let chan = |seed: u32| -> Arc<[f32]> {
+            let mut s = seed;
+            (0..frames)
+                .map(|_| {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (s >> 9) as f32 / (1 << 23) as f32 - 1.0
+                })
+                .collect::<Vec<_>>()
+                .into()
+        };
+        let source = Waveform::new(Arc::new(SampleData {
+            sample_rate: 44_100,
+            left: chan(1),
+            right: Some(chan(2)),
+            ..Default::default()
+        }));
+        let wave = Wave {
+            frames,
+            per_beat: 22_050.0,
+            reversed: false,
+        };
+        let rows = wave_rows(Rect::from_x_y_ranges(0.0..=600.0, 0.0..=48.0), true);
+        let span = ((0.37, 1.0 / 64.0), (100.0, 1200));
+        fn bench(name: &str, mut f: impl FnMut() -> usize) {
+            let mut sink = 0usize;
+            for _ in 0..20 {
+                sink += std::hint::black_box(f());
+            }
+            let at = Instant::now();
+            for _ in 0..300 {
+                sink += std::hint::black_box(f());
+            }
+            println!(
+                "BENCH {name}: {:.1} us/frame (sink {sink})",
+                at.elapsed().as_secs_f64() * 1e6 / 300.0
+            );
+        }
+        bench("wave_mesh", || {
+            wave_mesh(&source, wave, &rows, span, 0.5, Color32::WHITE)
+                .vertices
+                .len()
+        });
+        bench("columns_only", || {
+            source
+                .channels_fine()
+                .map(|(s, sum, fine)| columns(s, sum, fine, wave, 0.37, 1.0 / 64.0, 1200).len())
+                .sum()
+        });
+        let mesh = wave_mesh(&source, wave, &rows, span, 0.5, Color32::WHITE);
+        bench("mesh_clone", || mesh.clone().vertices.len());
+        // A retained hit: the key check and the clone the painter is handed.
+        let mut lane = Lane::new(LaneKind::Audio);
+        lane.add_clip(0, 16.0);
+        let area = Rect::from_x_y_ranges(100.0..=700.0, 0.0..=48.0);
+        let axis = TimeAxis {
+            origin: 100.0,
+            beat_w: 32.0,
+        };
+        let key = WaveKey::of(
+            &lane.clips[0],
+            &source,
+            wave,
+            area,
+            axis,
+            Color32::WHITE,
+            0.5,
+            Rect::EVERYTHING,
+        );
+        let mut cache = WaveCache::default();
+        cache.meshes(&key, || vec![mesh.clone()]);
+        bench("cache_hit", || {
+            cache
+                .meshes(&key, || panic!("a hit builds nothing"))
+                .iter()
+                .map(|m| m.vertices.len())
+                .sum()
+        });
+    }
+
+    #[test]
+    fn a_retained_waveform_miniature_is_reused_until_its_key_changes() {
+        // The audio clip of the waveform test above: 128 frames, 64 a beat, shown twice over.
+        let mut lane = Lane::new(LaneKind::Audio);
+        let clip = lane.add_clip(0, 2.0);
+        clip.visible_len_beats = 4.0;
+        clip.file.sample = Some(Box::default());
+        let left: Vec<f32> = (0..128)
+            .map(|i| if i < 64 { 0.5 } else { 0.25 } * if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let data = || {
+            Waveform::new(Arc::new(SampleData {
+                sample_rate: 8000,
+                left: left.clone().into(),
+                right: None,
+                ..Default::default()
+            }))
+        };
+        let source = data();
+        let wave = Wave {
+            frames: 128,
+            per_beat: 64.0,
+            reversed: false,
+        };
+        let theme = theme_by_id(0);
+        let quads = |shapes: &[egui::Shape]| audio_editor::mesh_quads(shapes);
+        let mut cache = WaveCache::default();
+        let paint = |lane: &Lane,
+                     source: &Waveform,
+                     wave: Wave,
+                     look: Look,
+                     axis: TimeAxis,
+                     cache: &mut WaveCache| {
+            paint_cached(
+                lane,
+                Some((source, wave)),
+                look,
+                &theme,
+                ALL,
+                axis,
+                &m1(),
+                cache,
+            )
+            .0
+        };
+        // First paint builds, the second is the retained miniature: same quads, one hit, no rebuild.
+        let first = paint(&lane, &source, wave, Look::default(), AXIS, &mut cache);
+        assert_eq!((cache.hits, cache.misses), (0, 1));
+        let again = paint(&lane, &source, wave, Look::default(), AXIS, &mut cache);
+        assert_eq!((cache.hits, cache.misses), (1, 1));
+        assert_eq!(quads(&again), quads(&first));
+        // A frame that draws it again keeps it; two frames without it drop it.
+        cache.begin_frame();
+        let _ = paint(&lane, &source, wave, Look::default(), AXIS, &mut cache);
+        assert_eq!((cache.hits, cache.misses), (2, 1));
+        cache.begin_frame();
+        cache.begin_frame();
+        assert!(cache.entries.is_empty(), "undrawn entries are dropped");
+        let _ = paint(&lane, &source, wave, Look::default(), AXIS, &mut cache);
+        assert_eq!((cache.hits, cache.misses), (2, 2));
+        // Every change the key names rebuilds, and each rebuild draws what a fresh cache draws.
+        let fresh = |lane: &Lane, source: &Waveform, wave: Wave, look: Look, axis: TimeAxis| {
+            quads(&paint(
+                lane,
+                source,
+                wave,
+                look,
+                axis,
+                &mut WaveCache::default(),
+            ))
+        };
+        let mut check = |lane: &Lane, source: &Waveform, wave: Wave, look: Look, axis: TimeAxis| {
+            let (hits, misses) = (cache.hits, cache.misses);
+            let shapes = paint(lane, source, wave, look, axis, &mut cache);
+            assert_eq!(
+                (cache.hits, cache.misses),
+                (hits, misses + 1),
+                "a changed key misses"
+            );
+            assert_eq!(quads(&shapes), fresh(lane, source, wave, look, axis));
+        };
+        // Scroll and zoom.
+        check(
+            &lane,
+            &source,
+            wave,
+            Look::default(),
+            TimeAxis {
+                origin: 99.0,
+                ..AXIS
+            },
+        );
+        check(
+            &lane,
+            &source,
+            wave,
+            Look::default(),
+            TimeAxis {
+                beat_w: 64.0,
+                ..AXIS
+            },
+        );
+        // Dimmed: another ink.
+        check(
+            &lane,
+            &source,
+            wave,
+            Look {
+                dimmed: true,
+                ..Look::default()
+            },
+            AXIS,
+        );
+        // Tempo, Speed or stretch: another frames-a-beat. REV: mirrored.
+        check(
+            &lane,
+            &source,
+            Wave {
+                per_beat: 32.0,
+                ..wave
+            },
+            Look::default(),
+            AXIS,
+        );
+        check(
+            &lane,
+            &source,
+            Wave {
+                reversed: true,
+                ..wave
+            },
+            Look::default(),
+            AXIS,
+        );
+        // The same samples decoded again: a new Arc is a new sample to the key.
+        check(&lane, &data(), wave, Look::default(), AXIS);
+        // The clip moved, and its offset into the content.
+        let mut moved = lane.clone();
+        moved.clips[0].start_tick = 128;
+        check(&moved, &source, wave, Look::default(), AXIS);
+        let mut offset = lane.clone();
+        offset.clips[0].offset_beats = 1.0;
+        check(&offset, &source, wave, Look::default(), AXIS);
+        let mut longer = lane.clone();
+        longer.clips[0].visible_len_beats = 6.0;
+        check(&longer, &source, wave, Look::default(), AXIS);
     }
 
     #[test]

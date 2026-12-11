@@ -132,8 +132,34 @@ pub fn header_rect(kind: RowKind, row: Rect, expanded: bool, m: &Metrics) -> Rec
         .map_or(row, |p| p.1)
 }
 
+/// Test-only count of meter-law evaluations and `meter_peaks` scans on this
+/// thread, for the frame bench (`app::tests::bench_frame::bench_icon_meter_census`).
+#[cfg(test)]
+pub(crate) mod meter_census {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// `meter()` evaluations.
+        pub(crate) static LAW: Cell<usize> = const { Cell::new(0) };
+        /// `meter_peaks()` calls, and entries scanned across them.
+        pub(crate) static LOOKUPS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static SCANNED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The counts since the last take, draining them: (law, lookups, scanned).
+    pub(crate) fn take() -> (usize, usize, usize) {
+        (
+            LAW.with(|c| c.take()),
+            LOOKUPS.with(|c| c.take()),
+            SCANNED.with(|c| c.take()),
+        )
+    }
+}
+
 /// A level meter's value for peak `p`: clamp(((20·log10 p + 60)/66)^1.6667, 0, 1), and 0 at or below 0.001.
 pub fn meter(p: f32) -> f32 {
+    #[cfg(test)]
+    meter_census::LAW.with(|c| c.set(c.get() + 1));
     if p.is_nan() || p <= 0.001 {
         return 0.0;
     }
@@ -307,6 +333,11 @@ fn display_name(name: &str, kind: ChannelKind) -> &str {
 
 /// The channel strip's (instance 0) left and right peaks this frame: none without meters.
 pub(crate) fn meter_peaks(meters: Option<&[ModuleMeter]>, channel: usize) -> [f32; 2] {
+    #[cfg(test)]
+    {
+        meter_census::LOOKUPS.with(|c| c.set(c.get() + 1));
+        meter_census::SCANNED.with(|c| c.set(c.get() + meters.map_or(0, |m| m.len())));
+    }
     let found = (meters.into_iter().flatten())
         .find(|mm| mm.key.channel == channel && mm.key.instance_id == 0);
     found.map_or([0.0; 2], |mm| [mm.value.peak_left, mm.value.peak_right])
@@ -323,11 +354,13 @@ fn collapsed_meters(cell: Rect, peaks: [f32; 2], m: &Metrics) -> Vec<Rect> {
 pub(crate) fn vertical_meters(span: Rect, peaks: [f32; 2], t: f32) -> Vec<Rect> {
     let (top, bottom) = (span.top(), span.bottom());
     (peaks.into_iter().enumerate())
-        .filter(|&(_, p)| meter(p) > 0.0)
-        .map(|(i, p)| {
-            let x = span.right() - (3.0 - i as f32) * t;
-            let y = bottom - (bottom - top).max(0.0) * meter(p);
-            Rect::from_x_y_ranges(x..=x + t, y..=bottom)
+        .filter_map(|(i, p)| {
+            let level = meter(p);
+            (level > 0.0).then(|| {
+                let x = span.right() - (3.0 - i as f32) * t;
+                let y = bottom - (bottom - top).max(0.0) * level;
+                Rect::from_x_y_ranges(x..=x + t, y..=bottom)
+            })
         })
         .collect()
 }

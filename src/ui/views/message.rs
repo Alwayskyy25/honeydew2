@@ -96,7 +96,7 @@ pub fn show_wrapped(
     // replay it, so the unwrapped `lines` are hashed.
     let a = anim::message_open(anim::elapsed(&ctx, id.with((tag, lines))));
     if a > 0.0 {
-        ctx.request_repaint();
+        crate::ui::request_animated_repaint(&ctx);
     }
     // In the panel's layer, before its area: under the text and buttons, over everything else.
     let painter = ctx.layer_painter(LayerId::new(Order::Foreground, id));

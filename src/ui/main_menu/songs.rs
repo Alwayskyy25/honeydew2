@@ -428,7 +428,7 @@ impl Swipe {
         if self.dx < 0.5 / ctx.pixels_per_point() {
             self.dx = 0.0;
         } else {
-            ctx.request_repaint();
+            crate::ui::request_animated_repaint(ctx);
         }
         released && swiped
     }

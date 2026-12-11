@@ -181,7 +181,7 @@ pub fn show(ctx: &Context, cx: &UiCtx) {
     if s.shown {
         s.alpha = (s.alpha + FADE_PER_S * dt).min(1.0);
         if s.alpha < 1.0 {
-            ctx.request_repaint();
+            crate::ui::request_animated_repaint(ctx);
         }
         if let Some((t, _, _)) = &s.resting {
             draw(ctx, cx, t, s.alpha);

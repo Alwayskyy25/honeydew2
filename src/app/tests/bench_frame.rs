@@ -256,3 +256,306 @@ fn bench_full_frame_perf_block_open() {
         true,
     );
 }
+
+/// UI-retained round (FLM audit B2+B5): what the vector icons and the level
+/// meters actually cost per frame on real screens, before deciding on an icon
+/// texture atlas / cheaper meters. The census counters are test-only
+/// (`icons::census`, `mini_mixer::meter_census`); a screen's icon set is then
+/// rebuilt and tessellated standalone, against one textured quad per icon
+/// (a filled rect as the quad proxy), to price the atlas saving directly.
+/// Run: `cargo test --release --lib bench_icon_meter -- --ignored --nocapture`.
+fn census_screen(label: &str, rig: &mut Rig) {
+    use std::collections::HashSet;
+    for _ in 0..30 {
+        rig.frame(vec![]);
+    }
+    let _ = crate::icons::census::take();
+    let _ = crate::ui::mini_mixer::meter_census::take();
+    let frames = 120usize;
+    let (mut shows, mut tess) = (Vec::new(), Vec::new());
+    let (mut icons, mut icon_shapes, mut all_shapes, mut all_verts) = (0, 0, 0, 0);
+    let mut combos: HashSet<(u8, u32, [u8; 4])> = HashSet::new();
+    let mut sizes: HashSet<u32> = HashSet::new();
+    let mut last_set = Vec::new();
+    for _ in 0..frames {
+        let t0 = Instant::now();
+        rig.frame(vec![]);
+        shows.push(t0.elapsed());
+        let painted = crate::icons::census::take();
+        icons += painted.len();
+        icon_shapes += painted.iter().map(|e| e.3).sum::<usize>();
+        for e in &painted {
+            combos.insert((e.0 as u8, e.1.to_bits(), e.2.to_array()));
+            sizes.insert(e.1.to_bits());
+        }
+        last_set = painted;
+        let shapes = std::mem::take(&mut rig.out.shapes);
+        all_shapes += shapes.len();
+        let t1 = Instant::now();
+        let prims = rig.ctx.tessellate(shapes, 1.0);
+        tess.push(t1.elapsed());
+        all_verts += prims
+            .iter()
+            .map(|p| match &p.primitive {
+                eframe::egui::epaint::Primitive::Callback(_) => 0,
+                eframe::egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+            })
+            .sum::<usize>();
+    }
+    let (law, lookups, offered) = crate::ui::mini_mixer::meter_census::take();
+    let (sm, _) = stats(shows);
+    let (tm, _) = stats(tess);
+    println!(
+        "CENSUS {label}: show med {sm:.3} ms tess med {tm:.3} ms | icons/frame {:.1} icon-shapes/frame {:.1} \
+         distinct(id,edge,tint) {} distinct-edges {} | all shapes/frame {} verts/frame {} | \
+         meter-law/frame {:.1} meter-lookups/frame {:.1} meter-entries-offered/frame {:.1}",
+        icons as f64 / frames as f64,
+        icon_shapes as f64 / frames as f64,
+        combos.len(),
+        sizes.len(),
+        all_shapes / frames,
+        all_verts / frames,
+        law as f64 / frames as f64,
+        lookups as f64 / frames as f64,
+        offered as f64 / frames as f64,
+    );
+    price_icon_set(label, &rig.ctx, &last_set);
+}
+
+/// Times building + tessellating one frame's exact icon set (vector, as now)
+/// against one quad per icon (the atlas draw), at ppp 1 and a phone-like 2.625.
+/// The quad set is a filled rect per icon at the same square: same vertex
+/// count as a textured quad, feathering included.
+fn price_icon_set(label: &str, ctx: &egui::Context, set: &[crate::icons::census::Entry]) {
+    use eframe::egui::epaint::ClippedShape;
+    use eframe::egui::{Pos2, Rect, Shape, pos2, vec2};
+    if set.is_empty() {
+        println!("ICONSET {label}: no icons");
+        return;
+    }
+    let clip = Rect::from_min_size(Pos2::ZERO, vec2(4000.0, 4000.0));
+    let square = |i: usize, edge: f32| {
+        Rect::from_min_size(
+            pos2((i % 40) as f32 * 48.0, (i / 40) as f32 * 48.0),
+            vec2(edge, edge),
+        )
+    };
+    let build_vector = |set: &[crate::icons::census::Entry]| -> Vec<ClippedShape> {
+        let mut out = Vec::new();
+        for (i, &(id, edge, color, _)) in set.iter().enumerate() {
+            // The logo is already a textured quad; price it as one.
+            if id == crate::icons::IconId::AppLogo {
+                out.push(ClippedShape {
+                    clip_rect: clip,
+                    shape: Shape::rect_filled(square(i, edge), 0.0, color),
+                });
+            } else {
+                for shape in crate::icons::icon_shapes(id, square(i, edge), color) {
+                    out.push(ClippedShape {
+                        clip_rect: clip,
+                        shape,
+                    });
+                }
+            }
+        }
+        out
+    };
+    let build_quads = |set: &[crate::icons::census::Entry]| -> Vec<ClippedShape> {
+        set.iter()
+            .enumerate()
+            .map(|(i, &(_, edge, color, _))| ClippedShape {
+                clip_rect: clip,
+                shape: Shape::rect_filled(square(i, edge), 0.0, color),
+            })
+            .collect()
+    };
+    let verts = |prims: &[eframe::egui::epaint::ClippedPrimitive]| {
+        prims
+            .iter()
+            .map(|p| match &p.primitive {
+                eframe::egui::epaint::Primitive::Callback(_) => 0,
+                eframe::egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+            })
+            .sum::<usize>()
+    };
+    for ppp in [1.0f32, 2.625] {
+        for (name, build) in [
+            ("vector", &build_vector as &dyn Fn(&_) -> _),
+            ("quad", &build_quads),
+        ] {
+            let shapes = build(set);
+            let n_shapes = shapes.len();
+            let n_verts = verts(&ctx.tessellate(shapes, ppp));
+            // Median of 9 batches of 200 build+tessellate rounds.
+            let mut batch = Vec::new();
+            for _ in 0..9 {
+                let t0 = Instant::now();
+                let mut sink = 0usize;
+                for _ in 0..200 {
+                    let prims = ctx.tessellate(build(set), ppp);
+                    sink += verts(&prims);
+                }
+                std::hint::black_box(sink);
+                batch.push(t0.elapsed() / 200);
+            }
+            let (med, _) = stats(batch);
+            println!(
+                "ICONSET {label} ppp {ppp} {name}: {} icons, {n_shapes} shapes, {n_verts} verts, \
+                 build+tess med {med:.4} ms/frame-set",
+                set.len()
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "a benchmark"]
+fn bench_icon_meter_census() {
+    // Playlist + transport toolbar, portrait, playing.
+    let mut rig = base_rig();
+    start_playing(&mut rig);
+    portrait(&mut rig);
+    census_screen("playlist+toolbar portrait playing", &mut rig);
+    // The mixer view.
+    rig.app.navigate(Nav::Show(View::Mixer));
+    rig.frame(vec![]);
+    census_screen("mixer portrait playing", &mut rig);
+    // Back to the playlist with channel 1's rack (panel) open.
+    rig.app.navigate(Nav::Show(View::Playlist));
+    rig.frame(vec![]);
+    rig.open_rack(1);
+    census_screen("playlist+rack panel portrait playing", &mut rig);
+}
+
+/// Every icon's shape/vertex weight and build+tessellate time at the standard
+/// edge (4/3 U, U = 32 pt), plus the meter law and `meter_peaks` scan priced
+/// at loud peaks and a large module-meter list.
+#[test]
+#[ignore = "a benchmark"]
+fn bench_icon_meter_micro() {
+    use eframe::egui::epaint::ClippedShape;
+    use eframe::egui::{Color32, Pos2, Rect, vec2};
+    let ctx = egui::Context::default();
+    crate::fonts::install(&ctx);
+    // `tessellate` needs a loaded font atlas: one empty frame loads it.
+    let _ = ctx.run(Default::default(), |_| {});
+    let clip = Rect::from_min_size(Pos2::ZERO, vec2(4000.0, 4000.0));
+    let square = Rect::from_min_size(Pos2::ZERO, vec2(128.0 / 3.0, 128.0 / 3.0));
+    let mut rows: Vec<(String, usize, usize)> = Vec::new();
+    for id in crate::icons::IconId::ALL {
+        if id == crate::icons::IconId::AppLogo {
+            continue; // already a textured quad
+        }
+        let shapes = crate::icons::icon_shapes(id, square, Color32::WHITE);
+        let clipped: Vec<ClippedShape> = shapes
+            .iter()
+            .cloned()
+            .map(|shape| ClippedShape {
+                clip_rect: clip,
+                shape,
+            })
+            .collect();
+        let verts: usize = ctx
+            .tessellate(clipped, 2.625)
+            .iter()
+            .map(|p| match &p.primitive {
+                eframe::egui::epaint::Primitive::Callback(_) => 0,
+                eframe::egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+            })
+            .sum();
+        rows.push((format!("{id:?}"), shapes.len(), verts));
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.2));
+    let (tot_s, tot_v): (usize, usize) = rows.iter().fold((0, 0), |(s, v), r| (s + r.1, v + r.2));
+    println!(
+        "ICONMICRO {} vector icons at 42.7pt: shapes avg {:.1} max {} | verts@ppp2.625 avg {:.0} max {} | heaviest {:?}",
+        rows.len(),
+        tot_s as f64 / rows.len() as f64,
+        rows.iter().map(|r| r.1).max().unwrap_or(0),
+        tot_v as f64 / rows.len() as f64,
+        rows.first().map_or(0, |r| r.2),
+        &rows[..rows.len().min(8)],
+    );
+    // Build-only and build+tessellate for the whole 89-icon catalog.
+    for (name, tess) in [("build", false), ("build+tess@2.625", true)] {
+        let mut batch = Vec::new();
+        for _ in 0..9 {
+            let t0 = Instant::now();
+            let mut sink = 0usize;
+            for _ in 0..100 {
+                let mut clipped = Vec::new();
+                for id in crate::icons::IconId::ALL {
+                    if id == crate::icons::IconId::AppLogo {
+                        continue;
+                    }
+                    for shape in crate::icons::icon_shapes(id, square, Color32::WHITE) {
+                        sink += 1;
+                        if tess {
+                            clipped.push(ClippedShape {
+                                clip_rect: clip,
+                                shape,
+                            });
+                        }
+                    }
+                }
+                if tess {
+                    sink += ctx.tessellate(clipped, 2.625).len();
+                }
+            }
+            std::hint::black_box(sink);
+            batch.push(t0.elapsed() / 100);
+        }
+        let (med, _) = stats(batch);
+        println!(
+            "ICONMICRO catalog {name}: med {med:.4} ms per 89 icons ({:.2} us/icon)",
+            med * 1000.0 / 89.0
+        );
+    }
+    // Meter law at loud, varying peaks (the log10+powf path, never the early-out).
+    let peaks: Vec<f32> = (0..1024)
+        .map(|i| 0.002 + (i as f32 / 1024.0) * 1.2)
+        .collect();
+    let mut batch = Vec::new();
+    for _ in 0..9 {
+        let t0 = Instant::now();
+        let mut sink = 0.0f32;
+        for _ in 0..2000 {
+            for &p in &peaks {
+                sink += crate::ui::mini_mixer::meter(p);
+            }
+        }
+        std::hint::black_box(sink);
+        batch.push(t0.elapsed() / (2000 * 1024));
+    }
+    let (med, _) = stats(batch);
+    println!("METERMICRO meter() loud: med {:.1} ns/eval", med * 1.0e6);
+    // meter_peaks: a 240-entry module-meter list (heavy song), channel at the end.
+    use honeydew_audio::device::{ModuleKey, ModuleMeter};
+    let meters: Vec<ModuleMeter> = (0..240)
+        .map(|i| ModuleMeter {
+            key: ModuleKey {
+                channel: i / 4,
+                instance_id: (i % 4) as i32,
+            },
+            value: Default::default(),
+            analysis: Vec::new(),
+        })
+        .collect();
+    for channel in [0usize, 30, 59] {
+        let mut batch = Vec::new();
+        for _ in 0..9 {
+            let t0 = Instant::now();
+            let mut sink = 0.0f32;
+            for _ in 0..20_000 {
+                sink += crate::ui::mini_mixer::meter_peaks(Some(&meters), channel)[0];
+            }
+            std::hint::black_box(sink);
+            batch.push(t0.elapsed() / 20_000);
+        }
+        let (med, _) = stats(batch);
+        println!(
+            "METERMICRO meter_peaks 240 entries channel {channel}: med {:.0} ns/lookup",
+            med * 1.0e6
+        );
+    }
+}

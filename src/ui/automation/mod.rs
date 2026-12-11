@@ -801,7 +801,7 @@ impl AutomationEditor {
         self.quiet &= self.sel.contains(&true);
         if grid.is_pointer_button_down_on() {
             // A long press needs a frame once its time has passed.
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
 
         if pressed
@@ -886,7 +886,7 @@ impl AutomationEditor {
                     Gesture::Idle
                 } else {
                     // Its square grows while held.
-                    ui.ctx().request_repaint();
+                    crate::ui::request_animated_repaint(ui.ctx());
                     Gesture::Press { origin, since }
                 };
             }
@@ -1144,7 +1144,7 @@ impl AutomationEditor {
             moving |= pop_in(ANIM_RATE, now - d.since) > DRAG_FLOOR;
         }
         if moving {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         // The selection box pulsing over the selected points as drawn, a marquee's catch too.
         clips::paint_pulse(&gp, cx, sbox.map(|b| b.expand(r)), 0.0, &mut self.pulse);

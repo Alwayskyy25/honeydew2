@@ -440,7 +440,9 @@ fn the_slider_paints_its_parts_in_their_theme_roles_and_the_close_icon_at_0_75()
     let square = crate::icons::icon_square(close, 0.75, &m);
     assert_eq!(square.size(), vec2(32.0, 32.0));
     assert_eq!(square.center(), close.center());
-    let icon = crate::icons::icon_shapes(
+    // Painted in the rig's own context, so the quad's mask texture is the very one the dialog used.
+    let icon = crate::icons::painted_shapes(
+        &rig.screen.ctx,
         crate::icons::IconId::Close,
         square,
         colors.text.to_color32(),

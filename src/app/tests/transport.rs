@@ -1050,3 +1050,40 @@ fn an_animation_poll_cannot_outshout_the_shedding_governor() {
     let ms = pass(Shed::Deep).as_secs_f64() * 1e3;
     assert!((47.0..50.0).contains(&ms), "deep {ms}");
 }
+
+/// The repaint audit's pacing contract, the other half of
+/// `an_animation_poll_cannot_outshout_the_shedding_governor`: an animation, poll or progress request
+/// (the sites moved to `ui::request_animated_repaint`) asks at once while the app publishes no
+/// interval or a zero one — fully at rest, animations run exactly as they did with a bare
+/// `request_repaint()` — and at the published interval while it publishes one (the 50 ms poll while
+/// audio stirs at rest, a governor cap while playing).
+#[test]
+fn an_animation_poll_at_rest_asks_at_once_and_at_the_published_interval_otherwise() {
+    let ctx = egui::Context::default();
+    let pass = |interval: Option<std::time::Duration>| {
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            if let Some(interval) = interval {
+                crate::ui::publish_frame_interval(ctx, interval);
+            }
+            crate::ui::request_animated_repaint(ctx);
+        });
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    // Warmups: a fresh context's first passes ask for repaints of their own.
+    pass(None);
+    pass(None);
+    assert_eq!(pass(None), std::time::Duration::ZERO);
+    assert_eq!(
+        pass(Some(std::time::Duration::ZERO)),
+        std::time::Duration::ZERO
+    );
+    // A change of delay takes a pass to settle in egui's own repaint bookkeeping.
+    pass(Some(std::time::Duration::from_millis(50)));
+    let ms = pass(Some(std::time::Duration::from_millis(50))).as_secs_f64() * 1e3;
+    assert!((49.0..51.0).contains(&ms), "stirs {ms}");
+    pass(Some(std::time::Duration::ZERO));
+    assert_eq!(
+        pass(Some(std::time::Duration::ZERO)),
+        std::time::Duration::ZERO
+    );
+}

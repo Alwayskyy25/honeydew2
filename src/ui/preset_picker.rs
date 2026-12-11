@@ -44,7 +44,9 @@
 //!   and a failure shows its message, each in a popup over the panel, which stays open.
 //!
 //! The caller keeps a [`PresetPicker`] while it is open and loads what [`PresetPicker::show`] returns. A folder is
-//! read when it opens, not every frame.
+//! read when it opens, not every frame, and its filtered, sorted row list is retained between frames
+//! ([`PresetPicker::row_refs`]): rebuilt when the folder, the query or a listing changes, kept while
+//! they stand, as FL Studio Mobile's browser keeps its item list.
 //!
 //! **The Instruments picker** ([`PresetPicker::instruments`]) is this picker over the whole user folder and the
 //! instrument categories ([`categories`]):
@@ -64,7 +66,7 @@
 //! ([`crate::ui::main_menu::library::library_folders`]), after its own rows: places, never selected, and read-only
 //! inside, as a factory folder is. The search leaves them out.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::io;
 use std::iter::Peekable;
@@ -87,7 +89,7 @@ use crate::ui::modules_browser::{
 };
 use crate::ui::picker_preview::{KeyStrip, Play, SampleStrip, Sound};
 use crate::ui::popup::{self, PopupItem, PopupResult};
-use crate::ui::search_bar::{Found, Mark, Walk, matching};
+use crate::ui::search_bar::{Found, Mark, Walk};
 use crate::ui::{UiCtx, views};
 
 /// The root row that opens the user's folder for the scope.
@@ -191,6 +193,46 @@ impl<'a> Item<'a> {
     }
 }
 
+/// A row of the list, owned: an [`Item`] as indices into the listings it came from, so the filtered,
+/// sorted list can be retained between frames ([`PresetPicker::row_refs`]) and resolved back to items
+/// each frame without sorting or filtering again. The retained list is FL Studio Mobile's browser
+/// item list in spirit: built when its inputs change, kept while they stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowRef {
+    MyFiles,
+    Extra,
+    Default,
+    Bin,
+    /// An entry of the open folder's listing.
+    Listing(usize),
+    /// An entry of a factory folder's root listing: (folder, entry).
+    Factory(usize, usize),
+    /// A category's folder row, by category.
+    Category(usize),
+    /// A library folder row at `My Files`' end.
+    Root(usize),
+    /// A search result, by its place in the walked list.
+    Found(usize),
+}
+
+/// What a retained row list was built from: everything [`PresetPicker::build_row_refs`] reads that can
+/// change while the picker is open. The rest it reads — the scope's roots, types, categories and
+/// library folders — is fixed when the picker is built, before any list is retained. `rows_gen` is bumped
+/// whenever a listing is forgotten or the factory rows are re-read ([`PresetPicker::forget_listing`],
+/// [`PresetPicker::read_factory`]); the listings' identities and lengths, the open folders and the bin
+/// are compared outright, so a change no bump covered still misses.
+#[derive(PartialEq, Eq)]
+struct RowsKey {
+    rows_gen: u64,
+    searching: bool,
+    query: String,
+    folders: Vec<PathBuf>,
+    bin: Option<PathBuf>,
+    listing: Option<(usize, usize)>,
+    factory: Option<(usize, usize, usize)>,
+    found: Option<(usize, usize)>,
+}
+
 /// What a click asks of the picker.
 enum Go {
     Done(PickerAction),
@@ -282,6 +324,14 @@ pub struct PresetPicker {
     /// The library folders, which `My Files` lists after its own rows, read-only (Honeydew change, #144, #155, #165:
     /// [`crate::ui::main_menu::library::library_folders`]).
     roots: Vec<SongEntry>,
+    /// The retained row list and the key it was built under ([`Self::row_refs`]): the sort and filter
+    /// run once per (folder, query, listing), not once a frame while the picker is open.
+    rows_cache: RefCell<Option<(RowsKey, Vec<RowRef>)>>,
+    /// Bumped when a listing is forgotten or the factory rows re-read: part of [`RowsKey`].
+    rows_gen: u64,
+    /// How often the retained list served a frame, and how often it was rebuilt.
+    rows_hits: Cell<u64>,
+    rows_misses: Cell<u64>,
 }
 
 /// Where a picker was left: its folders open and its scroll.
@@ -330,6 +380,10 @@ impl PresetPicker {
             download: None,
             place: None,
             roots: crate::ui::main_menu::library::library_rows(),
+            rows_cache: RefCell::new(None),
+            rows_gen: 0,
+            rows_hits: Cell::new(0),
+            rows_misses: Cell::new(0),
         }
     }
 
@@ -448,7 +502,8 @@ impl PresetPicker {
         };
         // A folder of a merged factory category lists from its sources.
         self.read_factory(library);
-        (self.folders, self.listing, self.panel.scroll_y) = (folders, None, scroll_y);
+        (self.folders, self.panel.scroll_y) = (folders, scroll_y);
+        self.forget_listing();
         true
     }
 
@@ -514,7 +569,13 @@ impl PresetPicker {
 
     /// Reads the open folder again: a file came into it from outside the picker (`Import`).
     pub fn reload(&mut self) {
+        self.forget_listing();
+    }
+
+    /// The open folder's listing is stale: read it again next frame, and rebuild the retained rows.
+    fn forget_listing(&mut self) {
         self.listing = None;
+        self.rows_gen += 1;
     }
 
     /// `My Files` is the open folder.
@@ -904,7 +965,7 @@ impl PresetPicker {
             }
         }
         // The open folder changed: read it, from the top, with nothing selected.
-        self.listing = None;
+        self.forget_listing();
         self.panel.scroll_y = 0.0;
         self.panel.refreshed();
         if let Some(selection) = &mut self.selection {
@@ -970,7 +1031,7 @@ impl PresetPicker {
             Step::Changed(done) => self.changed(done),
             // An export may write into the folder; the selection stays.
             Step::Kept(done) => {
-                self.listing = None;
+                self.forget_listing();
                 self.failed(done);
             }
         }
@@ -978,7 +1039,7 @@ impl PresetPicker {
 
     /// An action ran that may have changed the folder: read it again and select nothing; a failure shows its message.
     fn changed(&mut self, done: Result<(), String>) {
-        self.listing = None;
+        self.forget_listing();
         if let Some(selection) = &mut self.selection {
             selection.clear();
         }
@@ -1000,16 +1061,14 @@ impl PresetPicker {
     /// The files and folders the list shows: the open folder's for the query, or the search's results.
     fn shown(&self) -> Vec<&SongEntry> {
         let query = self.panel.query();
-        let found = self.found.get().map(|found| matching(found, query));
-        match found.filter(|_| !query.is_empty()) {
-            Some(found) => found.into_iter().map(|f| &f.entry).collect(),
-            None => (self.rows(query).into_iter())
-                .filter_map(|item| match item {
-                    Item::Entry(e) => Some(e),
-                    _ => None,
-                })
-                .collect(),
-        }
+        let searching = !query.is_empty() && self.found.get().is_some();
+        (self.row_refs(searching, query).into_iter())
+            .filter_map(|row| match self.resolve(row) {
+                Some(Item::Entry(e)) => Some(e),
+                Some(Item::Found(f)) => Some(&f.entry),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The selected rows in the list's order, by their file names (the rows show a preset's stem).
@@ -1146,7 +1205,7 @@ impl PresetPicker {
     }
 
     /// `rows` of `folder` in the order the picker lists them: a category's as they are, a factory folder's by index
-    /// ([`indexed`]), the user's folders first, then files, each `A-Z`.
+    /// ([`indexed_idx`]), the user's folders first, then files, each `A-Z`.
     fn ordered(&self, folder: &Path, mut rows: Vec<SongEntry>) -> Vec<SongEntry> {
         if self.category(folder).is_some() {
             return rows;
@@ -1164,21 +1223,8 @@ impl PresetPicker {
     /// The search rows for `query`: at the root `Default` if its name holds it, then the found folders and presets that
     /// do.
     fn search_rows<'a>(&'a self, query: &str, library: &dyn SongLibrary) -> Vec<Item<'a>> {
-        let default = self.folders.is_empty() && self.default_row;
-        let default = default && DEFAULT.to_lowercase().contains(&query.to_lowercase());
-        let default = default.then_some(Item::Default);
-        default
-            .into_iter()
-            .chain(self.found_rows(query, self.found(library)))
-            .collect()
-    }
-
-    /// The search rows of `found` whose name holds `query`, ignoring case.
-    fn found_rows<'a>(&self, query: &str, found: &'a [Found]) -> Vec<Item<'a>> {
-        matching(found, query)
-            .into_iter()
-            .map(Item::Found)
-            .collect()
+        self.found(library);
+        self.items(true, query)
     }
 
     /// Reads the root's factory rows: the folders and presets of every factory folder. A row of our own bank gives way
@@ -1221,6 +1267,7 @@ impl PresetPicker {
             listing.retain(|e| !content::is_factory(&e.path) || !clash(e));
         }
         self.factory_listing = Some(listings);
+        self.rows_gen += 1;
     }
 
     /// The rows for `query`: at the root `My Files`, then `Default` in a module scope, then `Recently Deleted` once it
@@ -1229,48 +1276,154 @@ impl PresetPicker {
     /// in a folder its folders, then its presets, each `A-Z` in the user's files and in index order in a factory
     /// folder. Only those whose name holds `query`, ignoring case.
     fn rows(&self, query: &str) -> Vec<Item<'_>> {
+        self.items(false, query)
+    }
+
+    /// The retained rows for `query` (`searching`: the search's, else the open folder's), resolved to
+    /// items for this frame.
+    fn items(&self, searching: bool, query: &str) -> Vec<Item<'_>> {
+        (self.row_refs(searching, query).into_iter())
+            .filter_map(|row| self.resolve(row))
+            .collect()
+    }
+
+    /// The key the retained rows would be built under now.
+    fn rows_key(&self, searching: bool, query: &str) -> RowsKey {
+        let listing = self
+            .listing
+            .as_ref()
+            .map(|v| (v.as_ptr() as usize, v.len()));
+        let factory = self.factory_listing.as_ref().map(|v| {
+            (
+                v.as_ptr() as usize,
+                v.len(),
+                v.iter().map(Vec::len).sum::<usize>(),
+            )
+        });
+        let found = self.found.get().map(|v| (v.as_ptr() as usize, v.len()));
+        RowsKey {
+            rows_gen: self.rows_gen,
+            searching,
+            query: query.to_owned(),
+            folders: self.folders.iter().map(|f| f.path.clone()).collect(),
+            bin: self.bin.clone(),
+            listing,
+            factory,
+            found,
+        }
+    }
+
+    /// The filtered, sorted row list for `query`, retained: built by [`Self::build_row_refs`] when
+    /// its [`RowsKey`] changed — a folder opened or left, the query typed in, a listing re-read — and
+    /// handed back as it stands on every other frame the picker is open, so the per-frame cost is
+    /// resolving indices, not lower-casing and sorting every name again.
+    fn row_refs(&self, searching: bool, query: &str) -> Vec<RowRef> {
+        let key = self.rows_key(searching, query);
+        if let Some((kept, rows)) = &*self.rows_cache.borrow()
+            && *kept == key
+        {
+            self.rows_hits.set(self.rows_hits.get() + 1);
+            return rows.clone();
+        }
+        self.rows_misses.set(self.rows_misses.get() + 1);
+        let rows = self.build_row_refs(searching, query);
+        *self.rows_cache.borrow_mut() = Some((key, rows.clone()));
+        rows
+    }
+
+    /// A retained row as this frame's item; `None` only if its listing went away under it, which the
+    /// key's invalidation rules out — a row is dropped rather than the picker crashing if it ever did.
+    fn resolve(&self, row: RowRef) -> Option<Item<'_>> {
+        Some(match row {
+            RowRef::MyFiles => Item::MyFiles(self.my_files.as_deref()),
+            RowRef::Extra => Item::Extra(self.extra.as_ref()?),
+            RowRef::Default => Item::Default,
+            RowRef::Bin => Item::Bin(self.bin.as_deref()?),
+            RowRef::Listing(i) => Item::Entry(self.listing.as_ref()?.get(i)?),
+            RowRef::Factory(f, i) => Item::Entry(self.factory_listing.as_ref()?.get(f)?.get(i)?),
+            RowRef::Category(i) => Item::Entry(&self.categories.as_ref()?.get(i)?.folder),
+            RowRef::Root(i) => Item::Entry(self.roots.get(i)?),
+            RowRef::Found(i) => Item::Found(self.found.get()?.get(i)?),
+        })
+    }
+
+    /// [`Self::rows`]' and the search's list, built: the sort and filter themselves, as indices
+    /// ([`RowRef`]). The same order and the same names held as the uncached list gave.
+    fn build_row_refs(&self, searching: bool, query: &str) -> Vec<RowRef> {
+        let lower = query.to_lowercase();
+        let holds = |name: &str| name.to_lowercase().contains(&lower);
+        if searching {
+            let default = self.folders.is_empty()
+                && self.default_row
+                && DEFAULT.to_lowercase().contains(&lower);
+            let found = self.found.get().map_or(&[][..], Vec::as_slice);
+            let rows = (found.iter().enumerate())
+                .filter(|(_, f)| holds(&f.entry.name))
+                .map(|(i, _)| RowRef::Found(i));
+            return default
+                .then_some(RowRef::Default)
+                .into_iter()
+                .chain(rows)
+                .collect();
+        }
         if self.folders.is_empty() {
-            let lower = query.to_lowercase();
-            let my_files = Item::MyFiles(self.my_files.as_deref());
-            let root = std::iter::once(my_files)
-                .chain(self.extra.as_ref().map(Item::Extra))
-                .chain(self.default_row.then_some(Item::Default))
-                .chain(self.bin.as_deref().map(Item::Bin));
-            let root = root.filter(|item| item.name().to_lowercase().contains(&lower));
+            let mut rows: Vec<RowRef> = Vec::new();
+            if holds(MY_FILES) {
+                rows.push(RowRef::MyFiles);
+            }
+            if let Some(extra) = &self.extra
+                && holds(extra.name)
+            {
+                rows.push(RowRef::Extra);
+            }
+            if self.default_row && holds(DEFAULT) {
+                rows.push(RowRef::Default);
+            }
+            if self.bin.is_some() && holds(RECENTLY_DELETED) {
+                rows.push(RowRef::Bin);
+            }
             let factory = self.factory_listing.as_deref().unwrap_or_default();
-            let mut factory: Vec<_> = factory.iter().flat_map(|f| indexed(f, query)).collect();
+            let mut bank: Vec<(usize, usize)> = (factory.iter().enumerate())
+                .flat_map(|(f, entries)| {
+                    indexed_idx(entries, query).into_iter().map(move |i| (f, i))
+                })
+                .collect();
             // At the root: every folder before every preset; the sort is stable, so each kind keeps the folders' order.
-            factory.sort_by_key(|e| !e.is_folder);
+            bank.sort_by_key(|&(f, i)| !factory[f][i].is_folder);
+            rows.extend(bank.into_iter().map(|(f, i)| RowRef::Factory(f, i)));
             let categories = self.categories.as_deref().unwrap_or_default();
-            let categories = (categories.iter().map(|c| &c.folder))
-                .filter(|e| e.name.to_lowercase().contains(&lower));
-            let rows = root.chain(factory.into_iter().chain(categories).map(Item::Entry));
-            return rows.collect();
+            rows.extend(
+                (categories.iter().enumerate())
+                    .filter(|(_, c)| holds(&c.folder.name))
+                    .map(|(i, _)| RowRef::Category(i)),
+            );
+            return rows;
         }
         let listing = self.listing.as_deref().unwrap_or_default();
         // A category keeps its index order.
         if self.in_category() {
-            let lower = query.to_lowercase();
-            let rows = listing
-                .iter()
-                .filter(|e| e.name.to_lowercase().contains(&lower));
-            return rows.map(Item::Entry).collect();
+            return (listing.iter().enumerate())
+                .filter(|(_, e)| holds(&e.name))
+                .map(|(i, _)| RowRef::Listing(i))
+                .collect();
         }
-        let mut rows = indexed(listing, query);
+        let mut rows = indexed_idx(listing, query);
         if !self.in_factory() {
-            rows.sort_by(|a, b| {
+            rows.sort_by(|&a, &b| {
+                let (a, b) = (&listing[a], &listing[b]);
                 (b.is_folder.cmp(&a.is_folder)).then_with(|| natural(&a.name, &b.name))
             });
         }
+        let mut rows: Vec<RowRef> = rows.into_iter().map(RowRef::Listing).collect();
         // `My Files` ends in the library folders.
-        let lower = query.to_lowercase();
-        let roots = (self
-            .in_my_files()
-            .then_some(&self.roots)
-            .into_iter()
-            .flatten())
-        .filter(|e| e.name.to_lowercase().contains(&lower));
-        rows.into_iter().chain(roots).map(Item::Entry).collect()
+        if self.in_my_files() {
+            rows.extend(
+                (self.roots.iter().enumerate())
+                    .filter(|(_, e)| holds(&e.name))
+                    .map(|(i, _)| RowRef::Root(i)),
+            );
+        }
+        rows
     }
 
     /// The rows' names, for `query`, once the folders `path` are opened from the root one by one, as clicks would.
@@ -1373,14 +1526,19 @@ impl PresetPicker {
     }
 }
 
-/// A factory folder's rows for `query` (a factory bank keeps the index order): those whose name holds `query`, ignoring
-/// case; folders first, then files, each by the bytes of their paths.
-fn indexed<'a>(entries: &'a [SongEntry], query: &str) -> Vec<&'a SongEntry> {
+/// A factory folder's rows for `query` (a factory bank keeps the index order), as indices into
+/// `entries`: those whose name holds `query`, ignoring case; folders first, then files, each by the
+/// bytes of their paths.
+fn indexed_idx(entries: &[SongEntry], query: &str) -> Vec<usize> {
     let query = query.to_lowercase();
-    let mut rows: Vec<_> = (entries.iter())
-        .filter(|e| e.name.to_lowercase().contains(&query))
+    let mut rows: Vec<usize> = (entries.iter().enumerate())
+        .filter(|(_, e)| e.name.to_lowercase().contains(&query))
+        .map(|(i, _)| i)
         .collect();
-    rows.sort_by(|a, b| (b.is_folder.cmp(&a.is_folder)).then_with(|| a.path.cmp(&b.path)));
+    rows.sort_by(|&a, &b| {
+        let (a, b) = (&entries[a], &entries[b]);
+        (b.is_folder.cmp(&a.is_folder)).then_with(|| a.path.cmp(&b.path))
+    });
     rows
 }
 

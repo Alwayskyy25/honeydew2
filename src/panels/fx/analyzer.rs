@@ -1915,6 +1915,12 @@ mod live {
         )
     }
 
+    /// An analysis mesh (a spectrum fill, the vectorscope's petal, …): untextured, unlike the
+    /// Freeze/Zoom button icons, which paint as one textured quad over their cached mask each.
+    fn analysis_mesh(shape: &Shape) -> bool {
+        matches!(shape, Shape::Mesh(m) if m.texture_id == eframe::egui::TextureId::default())
+    }
+
     fn texts(shapes: &[Shape]) -> Vec<String> {
         (shapes.iter())
             .filter_map(|s| match s {
@@ -1986,7 +1992,7 @@ mod live {
             // Spectrum: the frame, then a fill mesh and the curve, whose highest point is at 1 kHz.
             let shapes = drawn(1, 0, &[], &data, ppp);
             let curve = longest_path(&shapes);
-            assert!(shapes.iter().any(|s| matches!(s, Shape::Mesh(_))));
+            assert!(shapes.iter().any(analysis_mesh));
             let Shape::Rect(fill) = &shapes[0] else {
                 panic!()
             };
@@ -2027,13 +2033,7 @@ mod live {
             assert!(!texts.iter().any(|t| t.starts_with("Integrated")));
             // Vectorscope: a mono petal, and the interferometer's two lines.
             let shapes = drawn(10, 3, &[], &data, ppp);
-            assert_eq!(
-                shapes
-                    .iter()
-                    .filter(|s| matches!(s, Shape::Mesh(_)))
-                    .count(),
-                2
-            );
+            assert_eq!(shapes.iter().filter(|s| analysis_mesh(s)).count(), 2);
             // Scope: a trace inside P.
             let shapes = drawn(5, 1, &[], &data, ppp);
             assert!(
@@ -2118,10 +2118,7 @@ mod live {
             state.seed(crate::panels::panel_for(26).unwrap());
             let shapes =
                 crate::panels::tests::display_shapes(26, leaf, &[], &state, content(), 1.0);
-            assert!(
-                !shapes.iter().any(|s| matches!(s, Shape::Mesh(_))),
-                "#{leaf}"
-            );
+            assert!(!shapes.iter().any(analysis_mesh), "#{leaf}");
         }
     }
 

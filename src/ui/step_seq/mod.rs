@@ -870,7 +870,7 @@ impl StepSeqView {
         // The drum mixer's fold: the header column is 3 U + c·12 U, and the layout follows it every frame.
         let (now, dt) = ui.input(|i| (i.time, i.stable_dt));
         if self.fold.step(now, dt) {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         self.mixer_w = self.fold.c * m.u(MIXER_W);
 
@@ -1005,7 +1005,7 @@ impl StepSeqView {
         self.pops
             .retain_mut(|(_, at)| pop_in(STEP_POP, now - *at.get_or_insert(now)) > 0.0);
         if !self.pops.is_empty() {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         let look = RowLook {
             hits: &hits,
@@ -1035,7 +1035,7 @@ impl StepSeqView {
             let grid = l.grid();
             cells.rect_filled(Rect::from_x_y_ranges(grid.x_range(), band), 0.0, bg);
             self.paint_row(&cells, &l, self.selected, grow, &look);
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         // The selected steps' box pulses over them (a box's live catch and a drag's hits too), as in the other editors.
         let frame = (self.selection.iter())
@@ -1115,7 +1115,7 @@ impl StepSeqView {
         let marquee = match (self.boxing, self.touch) {
             (Some(marquee), _) if marquee.dragged => Some(marquee.drawn(l.u)),
             (None, Some(t)) if t.on.is_none() => {
-                ui.ctx().request_repaint();
+                crate::ui::request_animated_repaint(ui.ctx());
                 hold_square(t.origin, l.u, now - t.since)
             }
             _ => None,

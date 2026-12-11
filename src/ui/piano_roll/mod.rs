@@ -821,7 +821,7 @@ impl PianoRoll {
         let now = ui.input(|i| i.time);
         let marquee = match self.gesture {
             Gesture::Press { origin, since, .. } => {
-                ui.ctx().request_repaint();
+                crate::ui::request_animated_repaint(ui.ctx());
                 clips::hold_square(origin, u, now - since)
             }
             Gesture::Box(marquee) if marquee.dragged => Some(marquee.drawn(u)),

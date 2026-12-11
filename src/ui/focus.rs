@@ -664,7 +664,7 @@ pub fn end_frame(ctx: &Context, theme: &Theme) {
         return;
     };
     // The pulse moves every frame.
-    ctx.request_repaint();
+    crate::ui::request_animated_repaint(ctx);
     let c = &theme.colors;
     let text = c.text.to_color32();
     let outer_color = c.best_contrasting(c.text, &c.contrast_candidates());

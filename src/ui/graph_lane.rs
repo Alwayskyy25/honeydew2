@@ -469,7 +469,7 @@ impl GraphLane {
             };
             self.moving = (s != target).then_some(s);
             if self.moving.is_some() {
-                ctx.request_repaint();
+                crate::ui::request_animated_repaint(ctx);
             }
         }
 

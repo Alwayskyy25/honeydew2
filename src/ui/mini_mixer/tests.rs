@@ -356,6 +356,13 @@ fn only_the_current_channels_cell_is_filled_with_its_colour_and_its_icon_drawn_i
                         rr.fill
                     })
                 }
+                // The icon as one quad over its cached mask, tinted moduleFill.
+                Shape::Mesh(mesh)
+                    if mesh.calc_bounds().width() < 1.5 * U
+                        && cell(1).contains(mesh.calc_bounds().center()) =>
+                {
+                    mesh.vertices.first().map(|v| v.color)
+                }
                 _ => None,
             })
             .collect();
@@ -371,6 +378,11 @@ fn only_the_current_channels_cell_is_filled_with_its_colour_and_its_icon_drawn_i
                 cell(4).contains(rr.rect.center())
                     && rr.fill == rig.ink(2)
                     && rr.rect.width() < 1.5 * U
+            }
+            Shape::Mesh(mesh) => {
+                cell(4).contains(mesh.calc_bounds().center())
+                    && mesh.calc_bounds().width() < 1.5 * U
+                    && mesh.vertices.iter().all(|v| v.color == rig.ink(2))
             }
             _ => false,
         });

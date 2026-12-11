@@ -177,7 +177,7 @@ impl Audition {
         let ink = c.menu_fill.to_color32().gamma_multiply(self.text_alpha);
         let font = m.font_id(FontSize::Pt10);
         painter.text(fill.center(), Align2::CENTER_CENTER, LOADING, font, ink);
-        painter.ctx().request_repaint();
+        crate::ui::request_animated_repaint(painter.ctx());
     }
 }
 
@@ -536,7 +536,7 @@ impl SampleStrip {
             self.playing = self.whole.map(|_| (Some(now), frames));
         }
         if self.playing.is_some() {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
 
         let button = ui.interact(play, id.with("sample play"), Sense::click());

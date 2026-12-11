@@ -1189,7 +1189,7 @@ impl SidePanel {
                                 let fill = text.gamma_multiply(FLASH_ALPHA * left);
                                 painter.rect_filled(rect, 0.0, fill);
                             }
-                            ui.ctx().request_repaint();
+                            crate::ui::request_animated_repaint(ui.ctx());
                         }
                         false => self.flash = None,
                     }

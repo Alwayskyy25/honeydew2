@@ -858,7 +858,7 @@ impl PlayheadKnob {
             next
         };
         if self.alpha != target {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         if self.alpha > 0.0 && on {
             let hovered = response.is_some_and(|r| r.hovered());
@@ -938,15 +938,21 @@ pub(crate) mod testing {
         play_boxes(shapes).next().map(|r| playhead_x(r.rect, u))
     }
 
-    /// The first play box shows the REC icon (a `recordColor` disc on it), not the play icon.
+    /// The first play box shows the REC icon (a `recordColor` disc on it, drawn as one tinted quad over its
+    /// cached mask), not the play icon.
     pub(crate) fn play_box_armed(shapes: &[ClippedShape]) -> bool {
         let Some(rect) = play_boxes(shapes).next().map(|r| r.rect) else {
             return false;
         };
         let rec = RECORD_COLOR.to_color32();
-        (shapes.iter()).any(
-            |s| matches!(&s.shape, Shape::Circle(c) if c.fill == rec && rect.contains(c.center)),
-        )
+        (shapes.iter()).any(|s| match &s.shape {
+            Shape::Circle(c) => c.fill == rec && rect.contains(c.center),
+            Shape::Mesh(mesh) => {
+                rect.contains(mesh.calc_bounds().center())
+                    && mesh.vertices.iter().all(|v| v.color == rec)
+            }
+            _ => false,
+        })
     }
 }
 

@@ -935,7 +935,7 @@ impl AudioEditor {
         }
         self.snap_menu(ui, id, f.snap, cx);
         if self.anim.is_some() {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         out
     }
@@ -1086,7 +1086,7 @@ impl AudioEditor {
             }
         }
         if !matches!(self.gesture, Gesture::Idle) {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         let u = m.u(1.0);
         if down && let Some(p) = pos {
@@ -1251,7 +1251,7 @@ impl AudioEditor {
     fn paint_stretch(&mut self, ui: &Ui, cx: &UiCtx, f: &Frame, end_x: f32, now: f64) {
         let (growth, moving) = press_growth(self.stretch.pressed, self.stretch.released, now);
         if moving {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         let handle = stretch_handle(f, end_x, cx.m);
         crate::ui::clips::paint_handle(&ui.painter_at(f.grid), cx, handle, (1.0, growth), false);

@@ -149,7 +149,7 @@ pub(crate) fn pulse_growth(ui: &Ui, id: Id, touched: bool) -> f32 {
     };
     let q = PULSE_DECAY.powf(((now - since) * 60.0) as f32 + 1.0);
     if q >= PULSE_FLOOR {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     }
     swell(touched, q) * PULSE_PX
 }

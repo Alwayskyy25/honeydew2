@@ -154,7 +154,7 @@ impl HoneydewApp {
                 ctx.request_repaint();
             }
             Some(Calibrating::Running(Some(id))) => {
-                ctx.request_repaint();
+                crate::ui::request_animated_repaint(ctx);
                 let rate = self.audio.sample_rate();
                 match (report, rate) {
                     (Some((at, Some(result))), Some(rate)) if at == *id => {

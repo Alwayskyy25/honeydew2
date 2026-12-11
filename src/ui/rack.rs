@@ -1760,7 +1760,7 @@ impl RackPanel {
         self.learn(index, channel, &mut actions);
         self.settle(ui, &mut actions);
         if !self.slides.is_empty() {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         actions
     }
@@ -2892,7 +2892,7 @@ impl RackPanel {
             // Shown once the host has listed the devices, after the frame that opened it.
             let close = match &self.inputs {
                 None => {
-                    ctx.request_repaint();
+                    crate::ui::request_animated_repaint(ctx);
                     false
                 }
                 Some((devices, current)) => {

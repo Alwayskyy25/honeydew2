@@ -107,7 +107,7 @@ impl HoneydewApp {
                         progress: None,
                     }));
                 }
-                ctx.request_repaint();
+                crate::ui::request_animated_repaint(ctx);
                 return;
             }
             done => done.unwrap_or_default(),
