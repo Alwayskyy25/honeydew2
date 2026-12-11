@@ -1426,11 +1426,29 @@ impl RackPanel {
         let panels = (panels.into_iter())
             .filter_map(|((c, id, ty), state)| Some(((channel(c)?, id, ty), state)))
             .collect();
+        // The Lemon and plugin cards follow their channel too: left behind, a deleted module's
+        // editor texture lived on, and a channel index reused by another channel could meet a
+        // stale card of the same instance id.
+        let lemon_cards = std::mem::take(&mut self.lemon_cards);
+        let lemon_cards = (lemon_cards.into_iter())
+            .filter_map(|((c, id), card)| Some(((channel(c)?, id), card)))
+            .collect();
+        let plugin_cards = std::mem::take(&mut self.plugin_cards);
+        let plugin_cards = (plugin_cards.into_iter())
+            .filter_map(|((c, id), card)| Some(((channel(c)?, id), card)))
+            .collect();
         match channel(self.channel) {
-            Some(index) => (self.channel, self.panels) = (index, panels),
+            Some(index) => {
+                self.channel = index;
+                self.panels = panels;
+                self.lemon_cards = lemon_cards;
+                self.plugin_cards = plugin_cards;
+            }
             None => {
                 *self = Self {
                     panels,
+                    lemon_cards,
+                    plugin_cards,
                     ..Self::default()
                 }
             }
@@ -1468,6 +1486,10 @@ impl RackPanel {
     /// clone's card works it out and sends it on its first pass.
     pub fn copy_panels(&mut self, from: usize, to: usize) {
         self.panels.retain(|&(c, ..), _| c != to);
+        // The clone's Lemon/plugin cards start afresh: a card left at its index by the channel
+        // that held it before would show that channel's editor texture on the clone's module.
+        self.lemon_cards.retain(|&(c, _), _| c != to);
+        self.plugin_cards.retain(|&(c, _), _| c != to);
         let copies: Vec<_> = (self.panels.iter())
             .filter(|&(&(c, ..), _)| c == from)
             .map(|(&(_, id, ty), card)| {
@@ -1553,6 +1575,22 @@ impl RackPanel {
         }
         self.panels.retain(|&(ch, id, ty), _| {
             ch != index || channel.rack.get(id).is_some_and(|m| m.type_id == ty)
+        });
+        // A deleted module's Lemon/plugin card goes with it, editor texture and all, as its panel
+        // state does: kept, every module ever shown and deleted held its texture for the song.
+        self.lemon_cards.retain(|&(ch, id), _| {
+            ch != index
+                || channel
+                    .rack
+                    .get(id)
+                    .is_some_and(|m| lemon_plugin(m).is_some())
+        });
+        self.plugin_cards.retain(|&(ch, id), _| {
+            ch != index
+                || channel
+                    .rack
+                    .get(id)
+                    .is_some_and(|m| crate::song::plugin::is_plugin(m.type_id))
         });
 
         // Scrolling first: the content is placed from the new offset, by the editors' law: the controls get the touch
@@ -3152,7 +3190,7 @@ impl RackPanel {
             crate::ui::request_animated_repaint(&ctx);
         }
         if row.peaks.is_some() {
-            ctx.request_repaint_after(METER_REPAINT);
+            crate::ui::request_repaint_after_paced(&ctx, METER_REPAINT);
         }
         let opacity = ui.opacity();
         ui.multiply_opacity(appear);

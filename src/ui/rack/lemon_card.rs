@@ -227,7 +227,7 @@ pub(crate) fn show(
     let now = ctx.input(|i| i.time);
     let busy =
         now - card.painted < BUSY_S || over(card) || card.menu.is_some() || card.typed.is_some();
-    ctx.request_repaint_after(if busy { TICK } else { REST });
+    crate::ui::request_repaint_after_paced(&ctx, if busy { TICK } else { REST });
     true
 }
 

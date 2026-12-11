@@ -109,6 +109,32 @@ pub(crate) fn request_animated_repaint(ctx: &egui::Context) {
     }
 }
 
+/// Ask for the next frame after `delay` on a polling timer's behalf (a meter, an editor's tick),
+/// never sooner than the pacing the app published with [`publish_frame_interval`]: a 25 ms meter
+/// timer must not defeat the governor's 20 fps shed, which is exactly when the audio needs the
+/// frame rate held down. The delay is padded by egui's predicted frame time, as
+/// [`request_animated_repaint`] pads its own: egui takes that much off a requested delay, so an
+/// unpadded 25 ms request lands a frame early (~8 ms at a predicted 60 fps) and beats even the
+/// 60 fps cap. With nothing published (at rest, or the unthrottled desktop) the timer keeps its
+/// own period, truly: a stopped rack's meter polls at its 25 ms, not at vsync.
+#[track_caller]
+pub(crate) fn request_repaint_after_paced(ctx: &egui::Context, delay: std::time::Duration) {
+    let interval = ctx
+        .data(|d| d.get_temp::<std::time::Duration>(frame_interval_id()))
+        .unwrap_or_default();
+    ctx.request_repaint_after(paced_delay(delay, interval, ctx.input(|i| i.predicted_dt)));
+}
+
+/// The delay to hand egui so the frame lands `max(delay, interval)` from now: egui subtracts its
+/// predicted frame time from a requested delay, so it is added back here.
+fn paced_delay(
+    delay: std::time::Duration,
+    interval: std::time::Duration,
+    predicted_dt: f32,
+) -> std::time::Duration {
+    delay.max(interval) + std::time::Duration::from_secs_f32(predicted_dt.max(0.0))
+}
+
 /// The window lost the focus this frame; on the web also when the page is hidden.
 pub fn focus_lost(input: &egui::InputState) -> bool {
     (input.events.iter()).any(|e| matches!(e, egui::Event::WindowFocused(false)))
@@ -367,3 +393,35 @@ pub mod file_drag;
 pub mod insert;
 // The playlist's song sections (#80).
 pub mod sections;
+
+#[cfg(test)]
+mod tests {
+    use super::paced_delay;
+    use std::time::Duration;
+
+    #[test]
+    fn a_polling_timer_never_beats_the_governors_cap() {
+        let ms = Duration::from_millis;
+        // egui subtracts the predicted frame time (1/60 here) from the delay it is handed, so the
+        // frame lands at handed − predicted: the meter's 25 ms under a 20 fps shed (50 ms) lands
+        // at 50 ms, under the 60 fps cap at its own 25 ms, and at rest (no interval) at 25 ms —
+        // never at the ~8 ms an unpadded request lands at.
+        let predicted = 1.0 / 60.0;
+        let lands = |delay, interval| {
+            (paced_delay(delay, interval, predicted)
+                - std::time::Duration::from_secs_f32(predicted))
+            .as_secs_f32()
+        };
+        assert!((lands(ms(25), ms(50)) - 0.050).abs() < 1e-6);
+        assert!(
+            (lands(ms(30), ms(50)) - 0.050).abs() < 1e-6,
+            "the Lemon tick too"
+        );
+        assert!((lands(ms(25), Duration::from_secs_f32(1.0 / 60.0)) - 0.025).abs() < 1e-6);
+        assert!((lands(ms(25), Duration::ZERO) - 0.025).abs() < 1e-6);
+        assert!(
+            (lands(ms(250), ms(50)) - 0.250).abs() < 1e-6,
+            "a resting poll keeps its period"
+        );
+    }
+}
