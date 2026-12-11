@@ -1255,9 +1255,14 @@ fn the_rows_file_items_ask_the_host_and_change_nothing_here() {
 /// The `+` add-drum button's ring (icon `AddLarge`), in `color`.
 fn add_ring(rig: &Rig, color: Color32) -> bool {
     let center = rig.layout().add_button().center();
-    rig.shapes.iter().any(|s| {
-        matches!(&s.shape, egui::Shape::Circle(c)
-            if c.center.distance(center) < 0.5 && c.stroke.color == color)
+    // The AddLarge icon: its ring, or the one tinted quad over its cached mask.
+    rig.shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Circle(c) => c.center.distance(center) < 0.5 && c.stroke.color == color,
+        egui::Shape::Mesh(mesh) => {
+            mesh.calc_bounds().center().distance(center) < 0.5
+                && mesh.vertices.iter().all(|v| v.color == color)
+        }
+        _ => false,
     })
 }
 

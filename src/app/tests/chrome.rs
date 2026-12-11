@@ -72,11 +72,19 @@ fn the_close_x_on_the_playlist_hides_the_panel_and_the_corner_button_brings_it_b
     // The `↖`: a floating 1.5 U `moduleFill` disc with icon 11 in `text` over it.
     let disc = rig.show_button().expect("the ↖");
     let icon = (rig.out.shapes[disc + 1..].iter()).any(|s| match &s.shape {
-        Shape::Circle(c) => c.fill == ink(),
+        Shape::Circle(c) => c.fill == ink() && SHOW_DISC.contains(c.center),
         Shape::Path(p) => {
-            p.fill == ink() || p.stroke.color == egui::epaint::ColorMode::Solid(ink())
+            p.points.first().is_some_and(|q| SHOW_DISC.contains(*q))
+                && (p.fill == ink() || p.stroke.color == egui::epaint::ColorMode::Solid(ink()))
         }
-        Shape::LineSegment { stroke, .. } => stroke.color == ink(),
+        Shape::LineSegment { points, stroke } => {
+            stroke.color == ink() && SHOW_DISC.contains(points[0])
+        }
+        // The icon as one quad over its cached mask, tinted `text`, on the disc.
+        Shape::Mesh(mesh) => {
+            SHOW_DISC.contains_rect(mesh.calc_bounds())
+                && mesh.vertices.iter().all(|v| v.color == ink())
+        }
         _ => false,
     });
     assert!(icon, "no icon in text over the disc");

@@ -137,11 +137,13 @@ fn strip_meters(fader: Rect, peaks: [f32; 2], m: &Metrics) -> Vec<Rect> {
     let (t, track) = (m.t(), widgets::fader_track(fader, m));
     let left = track.center().x + m.u(widgets::FADER_CAP_W / 2.0) + t;
     (peaks.into_iter().enumerate())
-        .filter(|&(_, p)| mini_mixer::meter(p) > 0.0)
-        .map(|(i, p)| {
-            let x = left + 4.0 * t * i as f32;
-            let top = track.bottom() - track.height() * mini_mixer::meter(p);
-            Rect::from_x_y_ranges(x..=x + 3.0 * t, top..=track.bottom())
+        .filter_map(|(i, p)| {
+            let level = mini_mixer::meter(p);
+            (level > 0.0).then(|| {
+                let x = left + 4.0 * t * i as f32;
+                let top = track.bottom() - track.height() * level;
+                Rect::from_x_y_ranges(x..=x + 3.0 * t, top..=track.bottom())
+            })
         })
         .collect()
 }

@@ -212,7 +212,7 @@ pub fn playlist(
     s.target = Some((ctx.cumulative_frame_nr(), place, shapes));
     keep(ctx, s);
     // The pulse runs.
-    ctx.request_repaint();
+    crate::ui::request_animated_repaint(ctx);
 }
 
 /// `row` filled `edge` at its ends, rising linearly to `peak` at `x`.
@@ -327,7 +327,7 @@ pub fn end_frame(ctx: &Context, cx: &UiCtx) -> Option<Dropped> {
     if (goal - s.p).abs() < 1e-3 {
         s.p = goal;
     } else {
-        ctx.request_repaint();
+        crate::ui::request_animated_repaint(ctx);
     }
     let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, id()));
     let (c, m) = (&cx.theme.colors, cx.m);

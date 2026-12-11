@@ -422,7 +422,7 @@ fn pick(
         Some(Err(TryRecvError::Empty)) => {
             match state.closing {
                 true => block(ctx),
-                false => ctx.request_repaint(),
+                false => crate::ui::request_animated_repaint(ctx),
             }
             None
         }

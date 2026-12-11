@@ -117,7 +117,7 @@ impl State {
         }
         match self.decoding.as_ref().map(|(_, decoding)| decoding.done()) {
             None => {}
-            Some(Err(TryRecvError::Empty)) => ctx.request_repaint(),
+            Some(Err(TryRecvError::Empty)) => crate::ui::request_animated_repaint(ctx),
             Some(done) => {
                 let (path, _) = self.decoding.take().expect("decoding");
                 let wave = done.ok().and_then(|d| d.wave);

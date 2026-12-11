@@ -334,7 +334,7 @@ impl DrumGridView {
         let (rect, graph_rect) = lane_split(ui.max_rect(), m, &self.graph);
         let (now, dt) = ui.input(|i| (i.time, i.stable_dt));
         if self.fold.step(now, dt) {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         self.mixer_w = self.fold.c * m.u(MIXER_W);
 
@@ -364,7 +364,7 @@ impl DrumGridView {
             Some(t) => pop_in(POP_RATE, now - *t) > 0.0,
         });
         if !self.pops.is_empty() {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
 
         // The clip's zoom and scroll, by the scroller: one finger scrolls the rows below the ruler and the time over
@@ -493,7 +493,7 @@ impl DrumGridView {
         // The marquee: a square growing while a touch is held on empty grid, then the box.
         let marquee = match self.gesture {
             Gesture::Press { origin, since, .. } => {
-                ui.ctx().request_repaint();
+                crate::ui::request_animated_repaint(ui.ctx());
                 hold_square(origin, u, now - since)
             }
             Gesture::Box(marquee) if marquee.dragged => Some(marquee.drawn(u)),

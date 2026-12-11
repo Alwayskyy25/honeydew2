@@ -537,7 +537,7 @@ pub fn show_pads(
     };
     if state.fingers.iter().any(|f| f.lifted.is_some()) || state.rings.iter().any(|&h| h > RING_MIN)
     {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     }
 
     // Neither the pads nor the names are clipped to the area (text is never clipped, and the pads go with it): a grid

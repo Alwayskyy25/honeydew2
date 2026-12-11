@@ -393,7 +393,7 @@ impl SearchBar {
         let caret = typing && self.blink % BLINK_FRAMES < BLINK_FRAMES / 2;
         if typing {
             self.blink += 1;
-            ctx.request_repaint();
+            crate::ui::request_animated_repaint(&ctx);
         }
         let hint = RichText::new("Search").color(text.gamma_multiply(HINT_ALPHA));
         let edit = TextEdit::singleline(&mut self.text)

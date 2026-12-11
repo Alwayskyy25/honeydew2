@@ -7,6 +7,7 @@ use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, p
 use crate::metrics::FontSize;
 use crate::metrics::Metrics;
 
+mod atlas;
 mod logo;
 
 /// Icon IDs. Names follow each icon's role.
@@ -167,12 +168,44 @@ pub fn draw_icon(
 }
 
 /// What icon `id` paints on `square` in `ctx`, tinted `color`: for [`IconId::AppLogo`] our logo glyph's image
-/// ([`logo`]), else our own glyph ([`icon_shapes`]).
+/// ([`logo`]), else one quad over the glyph's cached mask ([`atlas`]), or the glyph itself ([`icon_shapes`])
+/// when the square is not pixel-snapped.
 pub fn painted_shapes(ctx: &egui::Context, id: IconId, square: Rect, color: Color32) -> Vec<Shape> {
-    if id == IconId::AppLogo {
-        return vec![logo::logo_shape(ctx, square, color)];
+    let shapes = if id == IconId::AppLogo {
+        vec![logo::logo_shape(ctx, square, color)]
+    } else if let Some(quad) = atlas::icon_shape(ctx, id, square, color) {
+        vec![quad]
+    } else {
+        icon_shapes(id, square, color)
+    };
+    #[cfg(test)]
+    census::record(id, square.width(), color, shapes.len());
+    shapes
+}
+
+/// Test-only census of every icon painted on this thread, for the frame bench
+/// (`app::tests::bench_frame::bench_icon_meter_census`): which icons a real screen
+/// paints per frame, at what edge and tint, and how many shapes each builds.
+#[cfg(test)]
+pub(crate) mod census {
+    use super::{Color32, IconId};
+    use std::cell::RefCell;
+
+    /// One painted icon: its id, edge (points), tint and shape count.
+    pub(crate) type Entry = (IconId, f32, Color32, usize);
+
+    thread_local! {
+        static PAINTED: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
     }
-    icon_shapes(id, square, color)
+
+    pub(super) fn record(id: IconId, edge: f32, color: Color32, shapes: usize) {
+        PAINTED.with(|p| p.borrow_mut().push((id, edge, color, shapes)));
+    }
+
+    /// Everything painted since the last take, draining the census.
+    pub(crate) fn take() -> Vec<Entry> {
+        PAINTED.with(|p| std::mem::take(&mut *p.borrow_mut()))
+    }
 }
 
 /// The shapes of icon `id`, with its 48 × 48 design box mapped onto `square`.

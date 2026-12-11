@@ -698,7 +698,7 @@ pub(crate) fn playlist(
         }
         paint(&ui.painter_at(grid), cx.m, &all);
         if moving {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
     });
 }
@@ -845,7 +845,7 @@ fn notes(
         }
         paint(&ui.painter_at(grid), cx.m, &all);
         if moving {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
     });
 }
@@ -1121,7 +1121,7 @@ pub(crate) fn points(
         }
         paint(&ui.painter_at(f.grid), cx.m, &all);
         if moving {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
     });
 }
@@ -1222,7 +1222,7 @@ pub(crate) fn mixer(
         }
         paint(&ui.painter_at(rect), cx.m, &all);
         if moving {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
     });
 }

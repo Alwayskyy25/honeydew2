@@ -4023,11 +4023,17 @@ fn rec_armed_gives_the_step_knob_its_record_icon_and_a_tap_on_the_knob_plays() {
             .find(|b| ruler.contains(&b.rect.center().y))
             .map(|b| b.rect)
     };
-    // The REC icon: a `recordColor` disc on the box.
+    // The REC icon: a `recordColor` disc on the box, drawn as one tinted quad over its cached mask.
     let rec = crate::theme::RECORD_COLOR.to_color32();
     let armed = |rig: &Rig, on: Rect| {
-        (rig.out.shapes.iter())
-            .any(|s| matches!(&s.shape, Shape::Circle(c) if c.fill == rec && on.contains(c.center)))
+        (rig.out.shapes.iter()).any(|s| match &s.shape {
+            Shape::Circle(c) => c.fill == rec && on.contains(c.center),
+            Shape::Mesh(mesh) => {
+                on.contains(mesh.calc_bounds().center())
+                    && mesh.vertices.iter().all(|v| v.color == rec)
+            }
+            _ => false,
+        })
     };
     let knob = play_box(&rig).expect("the stopped box");
     assert!(!armed(&rig, knob));

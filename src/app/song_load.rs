@@ -121,7 +121,7 @@ impl HoneydewApp {
                         }),
                     }));
                 }
-                ctx.request_repaint();
+                crate::ui::request_animated_repaint(ctx);
             }
         }
     }

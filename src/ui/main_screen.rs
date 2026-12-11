@@ -587,7 +587,7 @@ impl MainScreen {
             editor.split_top_bottom_at_y(editor.top() + timeline::ruler_h(m));
         self.column.0 = column_step(self.column.0, self.column.1);
         if self.column.0 != self.column.1 {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         // The header column, then a t gap: the time ruler and the grid start after it.
         let column = track_area.with_max_x(track_area.left() + self.header_w(m));
@@ -1321,7 +1321,7 @@ impl MainScreen {
         let k = crate::ui::anim::step(ctx, crate::ui::anim::PANEL_KEEP);
         let h = self.panel.map_or(target, |h| panel_tick(h, target, k, m));
         if h != target {
-            ctx.request_repaint();
+            crate::ui::request_animated_repaint(ctx);
         }
         *self.panel.insert(h)
     }
@@ -1545,7 +1545,7 @@ impl MainScreen {
             self.notice_at = None;
             return;
         };
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
         let a = (2.0 - t).min(1.0).sqrt();
         let (c, m, theme) = (&cx.theme.colors, cx.m, cx.theme);
         let text = "Select a channel with notes to use the keyboard";
@@ -3144,8 +3144,19 @@ mod tests {
                     }
                     _ => None,
                 });
+                // The icon's ink: its disc, or the one tinted quad over its cached mask.
                 let disc = shapes.iter().find_map(|s| match &s.shape {
                     egui::Shape::Circle(c) if rec.contains(c.center) => Some(c.fill),
+                    egui::Shape::Mesh(mesh)
+                        if !mesh.vertices.is_empty()
+                            && rec.contains(mesh.calc_bounds().center())
+                            && mesh
+                                .vertices
+                                .iter()
+                                .all(|v| v.color == mesh.vertices[0].color) =>
+                    {
+                        Some(mesh.vertices[0].color)
+                    }
                     _ => None,
                 });
                 (caption, disc)
@@ -3153,7 +3164,7 @@ mod tests {
             let idle = rig.frame(vec![], paint);
             assert_eq!(ink(&idle), (Some(text), Some(text)));
             assert!(!armed.get());
-            // A tap arms: the icon (a filled circle) turns the record colour from that frame on; the caption stays. The
+            // A tap arms: the icon turns the record colour from that frame on; the caption stays. The
             // hovering pointer brightens both ×1.25.
             let text = brighter(text, HOVER_GAIN);
             let at = rec.center();

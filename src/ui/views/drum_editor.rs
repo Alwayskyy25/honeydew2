@@ -876,7 +876,7 @@ fn restretched(state: &mut State, ui: &egui::Ui, app: &mut AppCtx) {
         }
     });
     if !state.stretches.is_empty() {
-        ui.ctx().request_repaint();
+        crate::ui::request_animated_repaint(ui.ctx());
     } else if std::mem::take(&mut state.stretch_ready) {
         app.rack_state_rebuilt();
     }

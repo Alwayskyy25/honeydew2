@@ -321,7 +321,7 @@ impl TempoEditor {
         if (self.ring - target).abs() < 0.05 {
             self.ring = target;
         } else {
-            ui.ctx().request_repaint();
+            crate::ui::request_animated_repaint(ui.ctx());
         }
         let painter = ui.painter();
         let (width, inner) = (self.ring / m.ppp(), m.u(RING_R) - RING_PX / m.ppp());

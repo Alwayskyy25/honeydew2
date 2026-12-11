@@ -1260,7 +1260,7 @@ impl SettingsTab {
         };
         // `Audio input:` shows once the app has listed the inputs, after the frame that opened it.
         let inputs = match (menu, &self.audio_inputs) {
-            (Menu::AudioInput, None) => return ctx.request_repaint(),
+            (Menu::AudioInput, None) => return crate::ui::request_animated_repaint(ctx),
             (_, inputs) => inputs.as_deref().unwrap_or_default(),
         };
         let mut items = popup_items(menu, s, &self.midi_ports, inputs);

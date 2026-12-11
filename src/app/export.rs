@@ -103,7 +103,7 @@ impl HoneydewApp {
             let done = job.poll(ctx);
             // Away, the worker asks for the frames.
             if !job.away() {
-                ctx.request_repaint();
+                crate::ui::request_animated_repaint(ctx);
             }
             let (export, title) = (job.export().clone(), job.title().to_owned());
             let busy = Overlay::Busy {
