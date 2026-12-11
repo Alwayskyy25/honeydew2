@@ -234,9 +234,21 @@ struct Voice {
     age: u64,
 }
 
+/// A pad's derived per-block values (level gain, speed ratio, decay and release coefficients), cached
+/// against the params they derive from (Level, Speed, D, R, as bits).
+#[derive(Clone, Copy)]
+struct PadCache {
+    key: (u32, u32, u32, u32),
+    level: f32,
+    speed: f64,
+    decay: f32,
+    release: f32,
+}
+
 /// A kit's pads and their voices.
 pub struct PadSampler {
     pads: Vec<Pad>,
+    caches: Vec<Option<PadCache>>,
     voices: Vec<Voice>,
     /// The channel Pitch Bend ratio 2^w.
     bend: f64,
@@ -250,6 +262,7 @@ impl PadSampler {
     pub fn new(pads: Vec<Pad>, sample_rate: f32) -> Self {
         Self {
             voices: vec![Voice::default(); pads.len() * VOICES_PER_PAD],
+            caches: vec![None; pads.len()],
             soloed: pads.iter().any(|p| p.params[SOLO] > 0.5),
             pads,
             bend: 1.0,
@@ -448,7 +461,7 @@ impl PadSampler {
     pub fn process_at(&mut self, pad: usize, left: &mut [f32], right: &mut [f32], rate: f64) {
         let soloed = self.soloed;
         let Some(p) = self.pads.get(pad) else { return };
-        let Some(sample) = &p.sample else {
+        let Some(_) = &p.sample else {
             // Nothing to play: the voices it has (taken over from a pad that had a sample) end rather than wait,
             // frozen, for a later edit to give it one back.
             self.voices[pad * VOICES_PER_PAD..][..VOICES_PER_PAD].fill(Voice::default());
@@ -457,23 +470,36 @@ impl PadSampler {
         if !self.pad_sounding(pad) {
             return;
         }
-        let params = &p.params;
-        let audible = params[MUTE] <= 0.5 && (!soloed || params[SOLO] > 0.5);
-        let level = if audible {
-            level_gain(params[LEVEL])
-        } else {
-            0.0
+        let params = p.params;
+        let key = (
+            params[LEVEL].to_bits(),
+            params[SPEED].to_bits(),
+            params[EG_D].to_bits(),
+            params[EG_R].to_bits(),
+        );
+        let cache = match self.caches[pad] {
+            Some(cache) if cache.key == key => cache,
+            _ => {
+                let cache = PadCache {
+                    key,
+                    level: level_gain(params[LEVEL]),
+                    speed: speed_ratio(params[SPEED]),
+                    decay: coefficient(params[EG_D], 50.0),
+                    release: coefficient(params[EG_R], 50.0),
+                };
+                self.caches[pad] = Some(cache);
+                cache
+            }
         };
+        let sample = self.pads[pad].sample.as_ref().expect("checked above");
+        let audible = params[MUTE] <= 0.5 && (!soloed || params[SOLO] > 0.5);
+        let level = if audible { cache.level } else { 0.0 };
         let pan = 2.0 * params[PAN] - 1.0;
         let out = [level * (1.0 - pan.max(0.0)), level * (1.0 + pan.min(0.0))];
         // Speed: exp2f(s/12), s = trunc(fma_f32(v, 48, −24)) whole semitones.
-        let step = speed_ratio(params[SPEED]) * self.bend * rate * f64::from(sample.sample_rate())
+        let step = cache.speed * self.bend * rate * f64::from(sample.sample_rate())
             / f64::from(self.sample_rate);
-        let (decay, sustain, release) = (
-            coefficient(params[EG_D], 50.0),
-            params[EG_S],
-            coefficient(params[EG_R], 50.0),
-        );
+        let (decay, sustain, release) = (cache.decay, params[EG_S], cache.release);
         let frames = sample.frames();
         let gate =
             (params[LENGTH] > 0.0).then(|| (frames as f64 * f64::from(params[LENGTH])) as u64);

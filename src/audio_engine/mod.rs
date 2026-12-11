@@ -130,6 +130,35 @@ fn process_rack(
     audio.process_effects(done..usize::MAX, left, right, context)
 }
 
+/// Whether a pristine channel's whole rack can advance a silent segment without the DSP: every effect
+/// and instrument replicates its silent state (`honeydew_audio::AudioEffect::can_advance_silent`,
+/// [`InstrumentModule::can_advance_silent`]).
+fn rack_can_advance_silent(
+    audio: &PlaybackChannel,
+    instruments: &[(i32, InstrumentModule)],
+) -> bool {
+    audio.can_advance_silent()
+        && instruments
+            .iter()
+            .all(|(_, module)| module.can_advance_silent())
+}
+
+/// A pristine rack advanced over a silent segment, in rack order as [`process_rack`] runs it.
+fn advance_rack(
+    audio: &mut PlaybackChannel,
+    instruments: &mut [(i32, InstrumentModule)],
+    frames: usize,
+    context: ProcessContext,
+) {
+    let mut done = 0;
+    for (_, module) in instruments {
+        audio.advance_silent(done..module.effects_above, frames, context);
+        module.advance_silent(frames, context);
+        done = module.effects_above;
+    }
+    audio.advance_silent(done..usize::MAX, frames, context);
+}
+
 /// Channel param 4: Pitch Bend.
 const PITCH_BEND: usize = 4;
 /// Channel param 7 + 64: MIDI CC #64, the sustain pedal.
@@ -239,6 +268,16 @@ pub struct SongAudioEngine {
     /// in and out. At two seconds of it the channel's rack sleeps until sound returns
     /// ([`rack_rests`]); the count resets the moment anything on the channel sounds.
     quiet: Vec<u64>,
+    /// Per channel, whether it has never sounded since the build: its rack's state is the silent
+    /// evolution of its initial state, so while its input is exact silence and nothing on it is held or
+    /// sounding, the rack advances that state without the DSP ([`advance_rack`]) instead of processing
+    /// zeros for the whole two-second hold — the burst every play from a fresh engine used to pay. The
+    /// advance stops at the hold, where the rack rests frozen exactly as it always has; the first sound
+    /// (a note, a send, a clip, the live input) clears it and the rack runs as before. A channel another
+    /// channel keys from never rests this way: its key may sound while its input is silent.
+    pristine: Vec<bool>,
+    /// Per channel, whether an effect on it reads a sidechain key from another channel.
+    keyed_from: Vec<bool>,
     /// Scratch for the parallel rack pass: per channel, whether it can sound and whether its
     /// rack stands still this segment. Kept on the engine, rebuilt every segment, so the audio
     /// thread never allocates them (lightening round 2, lever 4).
@@ -528,6 +567,12 @@ impl SongAudioEngine {
         // Its room, so the audio thread's saves never allocate.
         let mut kept_cover = Checkpoints::default();
         kept_cover.save(&held, &held_pads, &vec![0; count], &cover_vels);
+        let mut keyed_from = vec![false; count];
+        for &(channel, _, _) in &routing.keyed {
+            if let Some(keyed) = keyed_from.get_mut(channel) {
+                *keyed = true;
+            }
+        }
         let mut engine = Self {
             audio: bridge.audio,
             mixer,
@@ -587,6 +632,8 @@ impl SongAudioEngine {
             note_slabs,
             channel_meters: vec![MeterSnapshot::default(); count],
             quiet: vec![0; count],
+            pristine: vec![true; count],
+            keyed_from,
             #[cfg(multi_core)]
             rack_active: Vec::new(),
             #[cfg(multi_core)]
@@ -1000,7 +1047,16 @@ impl SongAudioEngine {
                     self.held_keys[index],
                     &self.instruments[index],
                 );
+                // A pristine rack advancing its silence is not awake work, however young its quiet count.
+                let advancing = !active
+                    && self.pristine[index]
+                    && !self.keyed_from[index]
+                    && self.audio.channel_can_advance_silent(index)
+                    && self.instruments[index]
+                        .iter()
+                        .all(|(_, module)| module.can_advance_silent());
                 if (active || self.quiet[index] < hold)
+                    && !advancing
                     && !rack_skips(self.out[index], self.mixer.keyed(index))
                 {
                     awake += 1;
@@ -1032,6 +1088,8 @@ impl SongAudioEngine {
                 active,
                 skips,
                 out_silent,
+                pristine,
+                keyed_from,
             ) = (
                 &self.mixer,
                 &mut self.buffers,
@@ -1044,6 +1102,8 @@ impl SongAudioEngine {
                 &mut self.rack_active,
                 &mut self.rack_skips,
                 &mut self.out_silent,
+                &mut self.pristine,
+                &self.keyed_from,
             );
             active.clear();
             active.extend((0..buffers.len()).map(|index| {
@@ -1065,6 +1125,27 @@ impl SongAudioEngine {
                     let index = *index;
                     let in_peak = peak(&buffers[index].left, &buffers[index].right);
                     let mut silent = in_peak == 0.0;
+                    if pristine[index] && (active[index] || in_peak != 0.0) {
+                        pristine[index] = false;
+                    }
+                    if pristine[index]
+                        && !keyed_from[index]
+                        && !skips[index]
+                        && rack_can_advance_silent(&processors[index], &instruments[index])
+                    {
+                        if quiet[index] < hold {
+                            advance_rack(
+                                &mut processors[index],
+                                &mut instruments[index],
+                                frames,
+                                context,
+                            );
+                            quiet[index] += frames as u64;
+                        }
+                        out_silent[index] = true;
+                        tap_keys(mixer, processors, buffers, index);
+                        continue;
+                    }
                     if !rack_rests(active[index], in_peak, quiet[index], hold) && !skips[index] {
                         let buffer = &mut buffers[index];
                         if process_rack(
@@ -1103,14 +1184,43 @@ impl SongAudioEngine {
                         .zip(active.par_iter().map(|on| *on))
                         .zip(skips.par_iter().map(|skip| *skip))
                         .zip(out_silent.par_iter_mut())
+                        .zip(pristine.par_iter_mut())
+                        .zip(keyed_from.par_iter().map(|keyed| *keyed))
                         .enumerate()
                         .filter(|(index, _)| stages[*index] == stage)
                         .try_for_each(
                             |(
                                 _,
-                                ((((((audio, instruments), buffer), quiet), active), skip), silent),
+                                (
+                                    (
+                                        (
+                                            (
+                                                ((((audio, instruments), buffer), quiet), active),
+                                                skip,
+                                            ),
+                                            silent,
+                                        ),
+                                        pristine,
+                                    ),
+                                    keyed_from,
+                                ),
                             )| {
                                 let in_peak = peak(&buffer.left, &buffer.right);
+                                if *pristine && (active || in_peak != 0.0) {
+                                    *pristine = false;
+                                }
+                                if *pristine
+                                    && !keyed_from
+                                    && !skip
+                                    && rack_can_advance_silent(audio, instruments)
+                                {
+                                    if *quiet < hold {
+                                        advance_rack(audio, instruments, frames, context);
+                                        *quiet += frames as u64;
+                                    }
+                                    *silent = true;
+                                    return Ok(());
+                                }
                                 if rack_rests(active, in_peak, *quiet, hold) || skip {
                                     *silent = in_peak == 0.0;
                                     return Ok(());
@@ -1147,7 +1257,7 @@ impl SongAudioEngine {
         }
         // As `Mixer::mix`, each channel's rack output keying the channels it keys before its strip.
         let audio = self.audio.channels_mut();
-        let (instruments, buffers, held, sustained, held_keys, quiet, out_silent) = (
+        let (instruments, buffers, held, sustained, held_keys, quiet, out_silent, pristine) = (
             &mut self.instruments,
             &mut self.buffers,
             &self.held,
@@ -1155,6 +1265,7 @@ impl SongAudioEngine {
             &self.held_keys,
             &mut self.quiet,
             &mut self.out_silent,
+            &mut self.pristine,
         );
         for &index in self.mixer.order() {
             // A channel that has been silent long enough sleeps through the segment: its
@@ -1170,6 +1281,26 @@ impl SongAudioEngine {
                 &instruments[index],
             );
             let mut silent = in_peak == 0.0;
+            if pristine[index] && (active || in_peak != 0.0) {
+                pristine[index] = false;
+            }
+            // A pristine channel at exact silence rests from the first segment: its rack advances its
+            // silent state (phases, ramps, counters) without the DSP until the hold, then stands frozen
+            // as a rested rack always has. Anything held, sounding or arriving clears `pristine` above
+            // and runs the rack as before; a rack that cannot advance its silence runs it too.
+            if pristine[index]
+                && !self.keyed_from[index]
+                && !rack_skips(self.out[index], self.mixer.keyed(index))
+                && rack_can_advance_silent(&audio[index], &instruments[index])
+            {
+                if quiet[index] < hold {
+                    advance_rack(&mut audio[index], &mut instruments[index], frames, context);
+                    quiet[index] += frames as u64;
+                }
+                out_silent[index] = true;
+                tap_keys(&self.mixer, audio, buffers, index);
+                continue;
+            }
             if !rack_rests(active, in_peak, quiet[index], hold)
                 && !rack_skips(self.out[index], self.mixer.keyed(index))
             {

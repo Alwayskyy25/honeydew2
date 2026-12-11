@@ -53,6 +53,18 @@ pub trait Instrument: Send {
     fn active(&self) -> bool {
         true
     }
+    /// Whether [`Self::advance_silent`] replicates a block in which the instrument makes no sound because
+    /// nothing is held or sounding and it has never sounded since its build or reset (the host's rack
+    /// rests a pristine channel on it). The default, false, processes the silence as before.
+    fn can_advance_silent(&self) -> bool {
+        false
+    }
+    /// `frames` in which the instrument makes no sound, its state left exactly as [`Self::process`] on a
+    /// silent block would leave it (free-running phases and counters included). Only where
+    /// [`Self::can_advance_silent`].
+    fn advance_silent(&mut self, _frames: usize, _context: ProcessContext) {
+        debug_assert!(false, "advance_silent on an instrument that cannot");
+    }
     /// Whether the voices freeze while Enable is off (not rendered, not advanced) and resume when it is back on:
     /// Slicer, 3x Osc and SoundFont Player. The default, false, resets the instrument at once on the On→Off edge:
     /// MiniSynth, GMSynth, DW Sampler, Transistor Bass and SuperSaw.
@@ -260,6 +272,24 @@ impl InstrumentModule {
     /// voices hold — a freezing one resumes them when it is back on, as it does after a sleep.
     pub fn active(&self) -> bool {
         self.common.runs(self.enabled) && self.instrument.active()
+    }
+
+    /// Whether [`Self::advance_silent`] replicates a silent block at this module: bypassed it stands
+    /// still anyway; running, its instrument must replicate its own silent state.
+    pub fn can_advance_silent(&self) -> bool {
+        !self.common.runs(self.enabled) || self.instrument.can_advance_silent()
+    }
+
+    /// A silent block advanced without rendering, as [`Self::process`] on exact silence would leave the
+    /// module: a block has run (a change glides from now), the meter is silent, and the common params'
+    /// smoothing holds, as it holds through a silent part. Only where [`Self::can_advance_silent`].
+    pub fn advance_silent(&mut self, frames: usize, context: ProcessContext) {
+        debug_assert!(self.can_advance_silent());
+        self.meter = MeterSnapshot::default();
+        self.common.fresh = false;
+        if self.common.runs(self.enabled) {
+            self.instrument.advance_silent(frames, context);
+        }
     }
 }
 

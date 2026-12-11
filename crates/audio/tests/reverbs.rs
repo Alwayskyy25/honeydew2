@@ -2,6 +2,7 @@
 #[allow(dead_code)]
 #[path = "../src/biquad.rs"]
 mod biquad;
+#[allow(dead_code)]
 #[path = "../src/reverbs.rs"]
 mod reverbs;
 

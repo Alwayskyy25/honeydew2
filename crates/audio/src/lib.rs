@@ -236,6 +236,29 @@ impl CommonModule {
         enabled && self.mix != 0.0
     }
 
+    /// `frames` of exact silence through [`Self::frame`]: only the smoothing moves, exactly as the frames
+    /// would move it. Settled values stay settled, so a settled module is O(1).
+    pub fn advance_silent(&mut self, frames: usize) {
+        self.fresh = false;
+        for _ in 0..frames {
+            if self.gain == self.target_gain
+                && self.current_mix == self.mix
+                && self.current_pan == self.wet_pan
+                && flush(self.current_pan) == self.current_pan
+            {
+                break;
+            }
+            if self.gain != self.target_gain {
+                self.gain += (self.target_gain - self.gain) * 0.01;
+                if (self.gain - self.target_gain).abs() < 0.001 {
+                    self.gain = self.target_gain;
+                }
+            }
+            self.current_mix += (self.mix - self.current_mix) * 0.001;
+            self.current_pan = flush(self.current_pan + (self.wet_pan - self.current_pan) * 0.001);
+        }
+    }
+
     /// One frame, while [`Self::runs`]: `wet` × Post Gain, mixed into `dry` by Mix and Wet Pan.
     pub fn frame(&mut self, (dry_l, dry_r): (f32, f32), (wet_l, wet_r): (f32, f32)) -> (f32, f32) {
         self.fresh = false;
@@ -310,15 +333,15 @@ pub struct AudioEffect {
     silent: usize,
     /// Frames a panel still shows it for ([`Self::watch`]).
     watch: usize,
+    /// It has heard only exact silence since its build or reset, so its state is the silent evolution of
+    /// its initial state and a silent block can advance that state without the DSP
+    /// ([`Self::advance_silent`]). Any nonzero input or output clears it.
+    pristine_zero: bool,
 }
 
 /// Silence for an effect's sleep: no sample above this (−140 dBFS).
 const IDLE_SILENCE: f32 = 1e-7;
 const IDLE_SECONDS: f32 = 4.0;
-
-fn block_silent(buf: &[f32]) -> bool {
-    buf.iter().all(|&s| s.abs() <= IDLE_SILENCE)
-}
 
 impl AudioEffect {
     pub fn new(id: u16, sample_rate: f32) -> Result<Self, EffectError> {
@@ -567,6 +590,7 @@ impl AudioEffect {
             external: None,
             silent: 0,
             watch: usize::MAX,
+            pristine_zero: true,
         };
         effect.refresh_coefficients();
         effect.reset();
@@ -603,6 +627,7 @@ impl AudioEffect {
             }),
             silent: 0,
             watch: usize::MAX,
+            pristine_zero: false,
         })
     }
 
@@ -819,6 +844,7 @@ impl AudioEffect {
 
     pub fn reset(&mut self) {
         self.silent = 0;
+        self.pristine_zero = self.external.is_none();
         if let Some(external) = &mut self.external {
             external.effect.reset();
         }
@@ -870,9 +896,21 @@ impl AudioEffect {
             self.meter = external.process(&mut self.common, runs, left, right, key, context);
             return Ok(());
         }
-        let quiet = block_silent(left)
-            && block_silent(right)
-            && key.is_none_or(|(kl, kr)| block_silent(kl) && block_silent(kr));
+        let (exact_zero, quiet) = {
+            let mut exact = true;
+            let mut quiet = true;
+            let buffers = [
+                Some(&*left),
+                Some(&*right),
+                key.map(|(l, _)| l),
+                key.map(|(_, r)| r),
+            ];
+            for sample in buffers.into_iter().flatten().flatten() {
+                exact &= *sample == 0.0;
+                quiet &= sample.abs() <= IDLE_SILENCE;
+            }
+            (exact, quiet)
+        };
         let watched = self.watch > 0;
         self.watch = self.watch.saturating_sub(frames);
         self.probe.watched = watched;
@@ -883,6 +921,16 @@ impl AudioEffect {
             }
             self.meter = MeterSnapshot::default();
             return Ok(());
+        }
+        // Exact silence into an effect that has only ever heard silence: advance its state exactly as the
+        // DSP would (phases, ramps, counters), without processing the zeros. The output is the silence
+        // that came in, bit for bit.
+        if exact_zero && self.can_advance_silent() {
+            self.advance_silent(frames, context);
+            return Ok(());
+        }
+        if !exact_zero {
+            self.pristine_zero = false;
         }
         // A bypassed processor stands still: MultiFX's free LFO, too, advanced by each prepared block. Tape Stop still
         // takes the tempo, which a synced stop pressed as it comes back times its ramp by.
@@ -910,6 +958,9 @@ impl AudioEffect {
         if runs {
             peak.gain_reduction_db = self.processor.gain_reduction_db();
         }
+        if peak.peak_left > 0.0 || peak.peak_right > 0.0 {
+            self.pristine_zero = false;
+        }
         let silent = quiet && peak.peak_left <= IDLE_SILENCE && peak.peak_right <= IDLE_SILENCE;
         self.silent = if silent {
             self.silent.saturating_add(frames)
@@ -918,6 +969,42 @@ impl AudioEffect {
         };
         self.meter = peak;
         Ok(())
+    }
+
+    /// Whether a block of exact-zero input (and key) can advance this effect's state without the DSP,
+    /// leaving it exactly as processing the zeros would: it has heard only silence since its build or
+    /// reset, its processor's silent evolution is replicated by [`Processor::advance_silent`], and its
+    /// analysis probe's is too. The host's rack may rest on this ([`Self::advance_silent`]).
+    pub fn can_advance_silent(&self) -> bool {
+        self.external.is_none()
+            && self.pristine_zero
+            && self.processor.can_advance_silent()
+            && self.probe.can_advance_silent(self.watch > 0)
+    }
+
+    /// `frames` of exact-zero input (and key) advanced without the DSP, as [`Self::process_keyed`] on
+    /// zeros would leave the effect: the prepared block, the processor's and common params' silent state,
+    /// the analysis, the meter and the silent count. Only where [`Self::can_advance_silent`]; the output
+    /// block is the silence that came in and is not touched.
+    pub fn advance_silent(&mut self, frames: usize, context: ProcessContext) {
+        debug_assert!(self.can_advance_silent());
+        self.common.fresh = false;
+        let runs = self.common.runs(self.params[0] >= 0.5);
+        let watched = self.watch > 0;
+        self.watch = self.watch.saturating_sub(frames);
+        self.probe.watched = watched;
+        if runs {
+            self.processor.prepare_block(context, frames);
+            self.processor.advance_silent(frames);
+            self.common.advance_silent(frames);
+        }
+        self.probe.advance_silent(frames, watched, &self.processor);
+        let mut meter = MeterSnapshot::default();
+        if runs {
+            meter.gain_reduction_db = self.processor.gain_reduction_db();
+        }
+        self.meter = meter;
+        self.silent = self.silent.saturating_add(frames);
     }
 
     /// The silent frames after which it sleeps: 4 s, or Tape Stop's and Half Time's ring, which they may play from long
@@ -1220,10 +1307,57 @@ impl Processor {
 
     fn gain_reduction_db(&self) -> f32 {
         match self {
-            Self::Compressor(state) => state.gain_reduction_db,
+            Self::Compressor(state) => state.gain_reduction_db(),
             Self::DeEsser(state) => state.reduction_db(),
             Self::Denoise(state) => state.reduction_db(),
             _ => 0.0,
+        }
+    }
+
+    /// Whether [`Self::advance_silent`] replicates exact-zero input into a state that has heard only
+    /// silence. The replicated kinds are the ones whose silent evolution is phases, ramps and counters
+    /// over zeroed lines; a kind that generates from silence (a biased Distortion), holds a ring it may
+    /// play back (Tape Stop, Half Time), detects pitch, or moves a target (Modulator) is not, and neither
+    /// are the kinds not yet replicated (Tremolo, Phaser, Flanger, Wow & Flutter, Trance Delay, Tape
+    /// Delay, the limiters, Pitcher, Comb, Spreader, Waveshaper, the Lemon and dynamic kinds): they
+    /// process their zeros as before.
+    fn can_advance_silent(&self) -> bool {
+        match self {
+            Self::Eq(_)
+            | Self::Filter(_)
+            | Self::Leveller(_)
+            | Self::Compressor(_)
+            | Self::AutoDuck(_)
+            | Self::Chorus(_)
+            | Self::Stereoizer(_)
+            | Self::Spacer(_)
+            | Self::Gate(_)
+            | Self::Reverb(_)
+            | Self::MultiFx(_)
+            | Self::Monitor => true,
+            Self::Distortion(state) => state.bias == 0.0,
+            _ => false,
+        }
+    }
+
+    /// `frames` of exact-zero input (and key) into a state that has heard only silence, as
+    /// `process_frame` per frame would leave it. Only where [`Self::can_advance_silent`], after
+    /// `prepare_block` as for a sounding block.
+    fn advance_silent(&mut self, frames: usize) {
+        match self {
+            // Zeroed histories stay zero; the output is the input.
+            Self::Eq(_) | Self::Filter(_) | Self::Monitor => {}
+            Self::Leveller(state) => state.advance_silent(frames),
+            Self::Compressor(state) => state.advance_silent(frames),
+            Self::Distortion(state) => state.advance_silent(frames),
+            Self::AutoDuck(state) => state.advance_silent(frames),
+            Self::Chorus(state) => state.advance_silent(frames),
+            Self::Stereoizer(state) => state.advance_silent(frames),
+            Self::Spacer(state) => state.advance_silent(frames),
+            Self::Gate(state) => state.advance_silent(frames),
+            Self::Reverb(state) => state.advance_silent(frames),
+            Self::MultiFx(state) => state.advance_silent(frames),
+            _ => debug_assert!(false, "advance_silent on an unreplicated processor"),
         }
     }
 }
@@ -1472,6 +1606,23 @@ impl LevellerState {
             r * self.gain * self.balance_right,
         )
     }
+
+    /// Silent frames: only the smoothing moves, exactly as `process_frame` moves it.
+    fn advance_silent(&mut self, frames: usize) {
+        for _ in 0..frames {
+            if self.gain == self.target_gain
+                && self.balance_left == self.target_left
+                && self.balance_right == self.target_right
+            {
+                break;
+            }
+            self.gain = flush(self.gain + 0.01 * (self.target_gain - self.gain));
+            self.balance_left =
+                flush(self.balance_left + 0.01 * (self.target_left - self.balance_left));
+            self.balance_right =
+                flush(self.balance_right + 0.01 * (self.target_right - self.balance_right));
+        }
+    }
 }
 
 fn leveller_amplitude(value: f32) -> f32 {
@@ -1479,7 +1630,6 @@ fn leveller_amplitude(value: f32) -> f32 {
     10.0_f32.powf(db / 20.0)
 }
 
-#[derive(Default)]
 struct CompressorState {
     held_peak: f32,
     envelope: f32,
@@ -1491,7 +1641,27 @@ struct CompressorState {
     inverse_ratio: f32,
     detector_gain: f32,
     makeup_gain: f32,
-    gain_reduction_db: f32,
+    /// The last frame's gain reduction; its dB form is taken once per block ([`Self::gain_reduction_db`]),
+    /// not per sample.
+    reduction: f32,
+}
+
+impl Default for CompressorState {
+    fn default() -> Self {
+        Self {
+            held_peak: 0.0,
+            envelope: 0.0,
+            hold_remaining: 0,
+            hold_frames: 0,
+            attack_step: 0.0,
+            release_multiplier: 0.0,
+            threshold: 0.0,
+            inverse_ratio: 0.0,
+            detector_gain: 0.0,
+            makeup_gain: 0.0,
+            reduction: 1.0,
+        }
+    }
 }
 
 impl CompressorState {
@@ -1552,16 +1722,27 @@ impl CompressorState {
             (self.threshold + self.inverse_ratio * (self.envelope - self.threshold))
                 / self.envelope.max(f32::MIN_POSITIVE)
         };
-        self.gain_reduction_db = -20.0 * reduction.max(f32::MIN_POSITIVE).log10();
+        self.reduction = reduction;
         let gain = reduction * self.makeup_gain;
         (l * gain, r * gain)
+    }
+
+    /// The last frame's reduction in dB, as the meter reads it once per block.
+    fn gain_reduction_db(&self) -> f32 {
+        -20.0 * self.reduction.max(f32::MIN_POSITIVE).log10()
+    }
+
+    /// Silent frames into a zeroed detector: the hold counts down, the envelope stays 0, no reduction.
+    fn advance_silent(&mut self, frames: usize) {
+        self.hold_remaining = self.hold_remaining.saturating_sub(frames);
+        self.reduction = 1.0;
     }
 
     fn reset(&mut self) {
         self.held_peak = 0.0;
         self.envelope = 0.0;
         self.hold_remaining = 0;
-        self.gain_reduction_db = 0.0;
+        self.reduction = 1.0;
     }
 }
 
@@ -1573,6 +1754,9 @@ fn db_to_amplitude(db: f32) -> f32 {
 struct DistortionState {
     drive_left: f32,
     drive_right: f32,
+    /// `tanh(drive)` per side, mode 1's denominator, cached at refresh (the division itself stays).
+    drive_tanh_left: f32,
+    drive_tanh_right: f32,
     bias: f32,
     output_gain: f32,
     mode: u8,
@@ -1611,6 +1795,8 @@ impl DistortionState {
                 self.drive_right = 10.0_f32.powf(3.0 * drive * drive * right);
             }
         }
+        self.drive_tanh_left = self.drive_left.tanh();
+        self.drive_tanh_right = self.drive_right.tanh();
         self.bias = (2.0 * params[6] - 1.0).powi(5);
         self.output_gain = 10.0_f32.powf(1.2 * params[3] - 1.2);
         self.hold_interval = 1 + (256.0 * params[2].powi(4)).trunc() as usize;
@@ -1619,8 +1805,8 @@ impl DistortionState {
 
     fn process_frame(&mut self, l: f32, r: f32) -> (f32, f32) {
         if self.hold_remaining == 0 {
-            self.held_left = self.shape(l, self.drive_left);
-            self.held_right = self.shape(r, self.drive_right);
+            self.held_left = self.shape(l, self.drive_left, self.drive_tanh_left);
+            self.held_right = self.shape(r, self.drive_right, self.drive_tanh_right);
             self.hold_remaining = self.hold_interval;
         }
         self.hold_remaining -= 1;
@@ -1640,11 +1826,11 @@ impl DistortionState {
         (left, right)
     }
 
-    fn shape(&self, sample: f32, drive: f32) -> f32 {
+    fn shape(&self, sample: f32, drive: f32, drive_tanh: f32) -> f32 {
         let signal = sample + self.bias;
         match self.mode {
             0 => (drive + 1.0) * signal / (1.0 + drive * signal.abs()),
-            1 => (drive * signal).tanh() / drive.tanh(),
+            1 => (drive * signal).tanh() / drive_tanh,
             2 => {
                 if signal >= 0.0 {
                     1.0 + (signal - 1.0) * 10.0_f32.powf(-drive * signal)
@@ -1653,6 +1839,18 @@ impl DistortionState {
                 }
             }
             _ => (drive * signal).clamp(-1.0, 1.0),
+        }
+    }
+
+    /// Silent frames at zero bias: the held samples stay 0; only the hold counter cycles, as
+    /// `process_frame` cycles it.
+    fn advance_silent(&mut self, frames: usize) {
+        debug_assert_eq!(self.bias, 0.0);
+        for _ in 0..frames {
+            if self.hold_remaining == 0 {
+                self.hold_remaining = self.hold_interval;
+            }
+            self.hold_remaining -= 1;
         }
     }
 
@@ -1840,6 +2038,27 @@ impl AutoDuckState {
             self.phase -= 1.0;
         }
         (l * self.gain, r * self.gain)
+    }
+
+    /// Silent frames: the gain smoothing and phase move exactly as `process_frame` moves them (the output
+    /// is the silence, whatever the gain).
+    fn advance_silent(&mut self, frames: usize) {
+        for _ in 0..frames {
+            let target = if self.modern {
+                1.0 - self.modern_curve() * self.params[1].sqrt()
+            } else {
+                1.0 - self.legacy_curve() * self.params[1].powi(2)
+            };
+            self.gain = if self.gain >= 0.0 {
+                self.gain + (target - self.gain) * 0.01
+            } else {
+                target
+            };
+            self.phase += self.phase_step;
+            if self.phase >= 1.0 {
+                self.phase -= 1.0;
+            }
+        }
     }
 
     fn legacy_curve(&self) -> f32 {
@@ -2043,6 +2262,18 @@ impl ChorusState {
             l + (tap_left + tap_right * cross) * self.mix,
             r + (tap_right + tap_left * cross) * self.mix,
         )
+    }
+
+    /// Silent frames: only the LFO phases and the write cursor move, exactly as `process_frame` moves
+    /// them. The line stays 0.
+    fn advance_silent(&mut self, frames: usize) {
+        for _ in 0..frames {
+            self.phase[0] = (self.phase[0] + self.phase_step[0]).fract();
+            self.phase[1] = (self.phase[1] + self.phase_step[1]).fract();
+        }
+        if !self.buffer.is_empty() {
+            self.write_index = (self.write_index + frames) % self.buffer.len();
+        }
     }
 
     fn read_forward(&self, offset: f32) -> f32 {
@@ -2250,6 +2481,29 @@ impl StereoizerState {
         )
     }
 
+    /// Silent frames: only the pan smoothing and the write cursors move, exactly as `process_frame` moves
+    /// them. The lines and focus state stay 0.
+    fn advance_silent(&mut self, frames: usize) {
+        for _ in 0..frames {
+            if self.pan_current == self.pan_target {
+                break;
+            }
+            for channel in 0..2 {
+                self.pan_current[channel] +=
+                    0.01 * (self.pan_target[channel] - self.pan_current[channel]);
+                if (self.pan_current[channel] - self.pan_target[channel]).abs() < 0.001 {
+                    self.pan_current[channel] = self.pan_target[channel];
+                }
+            }
+        }
+        if !self.shared.is_empty() {
+            self.shared_write = (self.shared_write + frames) % self.shared.len();
+        }
+        if !self.left_history.is_empty() {
+            self.side_write = (self.side_write + frames) % self.left_history.len();
+        }
+    }
+
     fn reset(&mut self) {
         self.shared.fill(0.0);
         self.left_history.fill(0.0);
@@ -2389,6 +2643,25 @@ impl SpacerState {
         }
     }
 
+    /// Silent frames: only the control smoothing and the path cursors move, exactly as `process_frame`
+    /// moves them. The paths stay 0.
+    fn advance_silent(&mut self, frames: usize) {
+        for _ in 0..frames {
+            if self.controls == self.targets {
+                break;
+            }
+            for i in 0..4 {
+                self.controls[i] += 0.001 * (self.targets[i] - self.controls[i]);
+            }
+        }
+        if !self.paths[0].is_empty() {
+            self.positions[0] = (self.positions[0] + frames) % self.paths[0].len();
+        }
+        if !self.paths[2].is_empty() {
+            self.positions[1] = (self.positions[1] + frames) % self.paths[2].len();
+        }
+    }
+
     fn reset(&mut self) {
         for path in &mut self.paths {
             path.fill(0.0);
@@ -2522,6 +2795,28 @@ impl GateState {
             self.history[0][self.write_index] * self.gain,
             self.history[1][self.write_index] * self.gain,
         )
+    }
+
+    /// Silent frames into a zeroed detector: the level stays −60 dB (never above the threshold, which is
+    /// at least −60), the gate stays shut, and only the write cursor, hold and gain smoothing move,
+    /// exactly as `keyed` on zeros moves them.
+    fn advance_silent(&mut self, frames: usize) {
+        if self.write_index + frames >= 256 {
+            self.level_db = [-60.0; 2];
+        }
+        self.write_index = (self.write_index + frames) & 255;
+        if -60.0 < self.threshold_db - self.asymmetry_db {
+            self.hold_remaining = self.hold_remaining.saturating_sub(frames);
+            self.open = false;
+        }
+        let envelope = if self.inverted { 1.0 } else { 0.0 };
+        let target = self.floor + (1.0 - self.floor) * envelope;
+        for _ in 0..frames {
+            if self.gain == target {
+                break;
+            }
+            self.gain += 0.1 * (target - self.gain);
+        }
     }
 
     fn reset(&mut self) {
@@ -3454,6 +3749,194 @@ mod tests {
             let plain = run(None);
             assert_eq!(run(Some(&tone)), plain, "{id}");
             assert_ne!(run(Some(&silence)), plain, "{id}");
+        }
+    }
+
+    /// Advancing a pristine effect over exact silence leaves it bit-identical to processing the zeros:
+    /// the same meter and analysis through the silence, and the same samples when sound arrives — across
+    /// segment splits and a parameter change (automation) in the middle of the silence.
+    #[test]
+    fn advancing_silence_matches_processing_it() {
+        const CTX: ProcessContext = ProcessContext {
+            sample_rate: 48_000.0,
+            tempo_bpm: 134.01,
+            start_beat: 0.0,
+            playing: true,
+        };
+        // Every kind whose silent state advance replicates, plus a biased Distortion and a Tremolo,
+        // which must refuse.
+        let ids = [
+            3, 4, 6, 7, 8, 9, 10, 11, 12, 15, 20, 24, 26, 27, 29, 32, 34, 35,
+        ];
+        for id in ids {
+            for watched in [false, true] {
+                let build = || {
+                    let mut effect = AudioEffect::new(id, 48_000.0).unwrap();
+                    // Off-default params, the same on both copies; index 0 stays enabled.
+                    for index in 1..effect.params.len() {
+                        let value = 0.13 + 0.07 * ((index * 37) % 11) as f32;
+                        effect.set_parameter(index, value.min(0.97)).unwrap();
+                    }
+                    if id == 6 {
+                        effect.set_parameter(6, 0.5).unwrap(); // zero bias
+                    }
+                    if watched {
+                        effect.watch(30.0);
+                    }
+                    effect
+                };
+                let mut advanced = build();
+                let mut processed = build();
+                processed.pristine_zero = false; // the reference really runs the DSP on the zeros
+                assert!(advanced.can_advance_silent(), "id {id} watched {watched}");
+                let segments = [512usize, 128, 1000, 37, 4096, 512, 8192, 333];
+                for (round, &frames) in segments.iter().enumerate() {
+                    if round == 3 {
+                        // Automation lands mid-silence on both.
+                        for effect in [&mut advanced, &mut processed] {
+                            if effect.params.len() > 2 {
+                                effect.set_parameter(2, 0.31).unwrap();
+                            }
+                            if id == 4 {
+                                effect.set_parameter(1, 0.13).unwrap();
+                            }
+                        }
+                    }
+                    let context = ProcessContext {
+                        start_beat: round as f64 * 0.25,
+                        ..CTX
+                    };
+                    advanced.advance_silent(frames, context);
+                    let mut left = vec![0.0; frames];
+                    let mut right = vec![0.0; frames];
+                    processed.process(&mut left, &mut right, context).unwrap();
+                    assert!(
+                        left.iter().chain(&right).all(|s| *s == 0.0),
+                        "id {id} round {round}: silence in, silence out"
+                    );
+                    assert_eq!(
+                        (
+                            advanced.meter().peak_left.to_bits(),
+                            advanced.meter().gain_reduction_db.to_bits()
+                        ),
+                        (
+                            processed.meter().peak_left.to_bits(),
+                            processed.meter().gain_reduction_db.to_bits()
+                        ),
+                        "id {id} round {round} meter"
+                    );
+                    assert_eq!(
+                        advanced
+                            .analysis()
+                            .iter()
+                            .map(|s| s.to_bits())
+                            .collect::<Vec<_>>(),
+                        processed
+                            .analysis()
+                            .iter()
+                            .map(|s| s.to_bits())
+                            .collect::<Vec<_>>(),
+                        "id {id} watched {watched} round {round} analysis"
+                    );
+                }
+                // Sound arrives: identical samples, bit for bit.
+                let signal = |seed: u32| {
+                    let mut state = seed;
+                    (0..8192)
+                        .map(|_| {
+                            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            (state >> 9) as f32 / 8_388_608.0 - 1.0
+                        })
+                        .collect::<Vec<f32>>()
+                };
+                for round in 0..4 {
+                    let mut a_left = signal(7 + round);
+                    let mut a_right = signal(99 + round);
+                    let mut p_left = a_left.clone();
+                    let mut p_right = a_right.clone();
+                    advanced.process(&mut a_left, &mut a_right, CTX).unwrap();
+                    processed.process(&mut p_left, &mut p_right, CTX).unwrap();
+                    for (side, a, p) in [("left", &a_left, &p_left), ("right", &a_right, &p_right)]
+                    {
+                        let diff = a
+                            .iter()
+                            .zip(p)
+                            .position(|(a, p)| a.to_bits() != p.to_bits());
+                        assert_eq!(
+                            diff,
+                            None,
+                            "id {id} watched {watched} wake round {round} {side}: first diff at {diff:?} ({:?} vs {:?})",
+                            diff.map(|i| a[i]),
+                            diff.map(|i| p[i])
+                        );
+                    }
+                }
+            }
+        }
+        // A biased Distortion generates DC from silence and a Tremolo is not replicated: both refuse.
+        let mut distortion = AudioEffect::new(6, 48_000.0).unwrap();
+        distortion.set_parameter(6, 0.9).unwrap();
+        assert!(!distortion.can_advance_silent());
+        assert!(!AudioEffect::new(46, 48_000.0).unwrap().can_advance_silent());
+    }
+
+    /// Every MultiFX kind advancing silence (including a kind switch mid-silence, whose old slot ramps
+    /// down and clears) matches processing the zeros, then sounds the same.
+    #[test]
+    fn multifx_advancing_silence_matches_processing_it() {
+        const CTX: ProcessContext = ProcessContext {
+            sample_rate: 48_000.0,
+            tempo_bpm: 134.01,
+            start_beat: 0.0,
+            playing: true,
+        };
+        for kind in [0.0f32, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9, 1.0] {
+            let build = || {
+                let mut effect = AudioEffect::new(4, 48_000.0).unwrap();
+                effect.set_parameter(1, kind).unwrap();
+                effect.set_parameter(2, 0.73).unwrap();
+                effect.set_parameter(3, 0.21).unwrap();
+                effect.set_parameter(5, 0.66).unwrap();
+                effect
+            };
+            let mut advanced = build();
+            let mut processed = build();
+            processed.pristine_zero = false;
+            assert!(advanced.can_advance_silent(), "kind {kind}");
+            for (round, &frames) in [512usize, 4096, 128, 8192, 37, 16384].iter().enumerate() {
+                if round == 2 {
+                    for effect in [&mut advanced, &mut processed] {
+                        effect.set_parameter(1, (kind + 0.37) % 1.0).unwrap();
+                    }
+                }
+                let context = ProcessContext {
+                    start_beat: round as f64 * 0.5,
+                    ..CTX
+                };
+                advanced.advance_silent(frames, context);
+                let mut left = vec![0.0; frames];
+                let mut right = vec![0.0; frames];
+                processed.process(&mut left, &mut right, context).unwrap();
+                assert!(left.iter().chain(&right).all(|s| *s == 0.0), "kind {kind}");
+            }
+            let mut state = 12345u32;
+            let signal: Vec<f32> = (0..16384)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (state >> 9) as f32 / 8_388_608.0 - 1.0
+                })
+                .collect();
+            let (mut a_left, mut a_right) = (signal.clone(), signal.clone());
+            let (mut p_left, mut p_right) = (signal.clone(), signal);
+            advanced.process(&mut a_left, &mut a_right, CTX).unwrap();
+            processed.process(&mut p_left, &mut p_right, CTX).unwrap();
+            for (side, a, p) in [("left", &a_left, &p_left), ("right", &a_right, &p_right)] {
+                let diff = a
+                    .iter()
+                    .zip(p)
+                    .position(|(a, p)| a.to_bits() != p.to_bits());
+                assert_eq!(diff, None, "kind {kind} {side} first diff {diff:?}");
+            }
         }
     }
 }

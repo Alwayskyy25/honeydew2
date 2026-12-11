@@ -1187,3 +1187,49 @@ fn mono_switched_on_while_sounding_and_its_key_release_are_on_at_any_nonzero_val
     check("Mono switched on", &switched_on);
     check("Mono release", &released);
 }
+
+/// Advancing a silent SuperSaw (nothing held, delay zeroed) leaves it bit-identical to processing the
+/// silence: the free LFO phase, arp and song counters move the same, so the first note sounds the same.
+#[test]
+fn advancing_silence_matches_processing_it() {
+    let playing = ProcessContext {
+        playing: true,
+        ..STOPPED
+    };
+    for params in [
+        vec![],
+        vec![(40, 0.8), (44, 0.9), (45, 0.2)], // a fast, deep LFO
+        vec![(47, 0.7), (48, 0.5), (49, 0.6)], // the arp on, nothing held
+        vec![(41, 0.9), (42, 0.3), (44, 0.9)], // a tempo-synced LFO
+    ] {
+        let mut advanced = synth(&params);
+        let mut processed = synth(&params);
+        assert!(advanced.can_advance_silent());
+        for (round, &frames) in [512usize, 128, 1000, 37, 8192, 333].iter().enumerate() {
+            let context = ProcessContext {
+                start_beat: round as f64 * 0.5,
+                ..playing
+            };
+            advanced.advance_silent(frames, context);
+            let (left, right) = render_in(&mut processed, frames, context);
+            assert!(left.iter().chain(&right).all(|s| *s == 0.0));
+        }
+        advanced.note_on(60, 1.0, 0.5);
+        processed.note_on(60, 1.0, 0.5);
+        assert!(!advanced.can_advance_silent());
+        for _ in 0..8 {
+            let (a_left, a_right) = render_in(&mut advanced, 4096, playing);
+            let (p_left, p_right) = render_in(&mut processed, 4096, playing);
+            assert_eq!(
+                a_left.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+                p_left.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+                "params {params:?}"
+            );
+            assert_eq!(
+                a_right.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+                p_right.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+                "params {params:?}"
+            );
+        }
+    }
+}

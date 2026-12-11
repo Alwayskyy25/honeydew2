@@ -47,6 +47,12 @@ impl Delay {
         self.samples.fill(0.0);
         self.cursor = 0;
     }
+
+    /// The cursor after `frames` pushes of silence. It must land exactly where pushing would leave it:
+    /// a read's interpolation weight rounds with the cursor's magnitude.
+    fn advance(&mut self, frames: usize) {
+        self.cursor = (self.cursor + frames) % self.samples.len();
+    }
 }
 
 struct AllPass {
@@ -104,6 +110,12 @@ pub struct ReverbState {
     early_level: f32,
     dry_level: f32,
     pan: f32,
+    /// Per-sample constants of the rate and room, cached at `refresh`: the diffuser lengths, the early
+    /// taps, the late lengths and the pan weights `process_frame` used to recompute every sample.
+    ap_frames: [f32; 4],
+    early_frames: [f32; 4],
+    late_frames: [f32; 4],
+    pan_weights: (f32, f32),
 }
 
 impl ReverbState {
@@ -142,6 +154,10 @@ impl ReverbState {
             early_level: 0.25,
             dry_level: 1.0,
             pan: 0.5,
+            ap_frames: [0.0; 4],
+            early_frames: [0.0; 4],
+            late_frames: [0.0; 4],
+            pan_weights: (1.0, 1.0),
         };
         state.refresh(params, sample_rate);
         state
@@ -242,6 +258,10 @@ impl ReverbState {
             let gain = 10.0_f32.powf(-3.0 * (length * self.room_scale) / self.decay_seconds);
             (gain, gain.powf(1.0 / bass_mult))
         });
+        self.ap_frames = [0.0047, 0.0079, 0.0059, 0.0113].map(|s| s * sample_rate);
+        self.early_frames = [0.0083, 0.0221, 0.0117, 0.0193].map(|s| s * sample_rate);
+        self.late_frames = LATE.map(|length| length * self.room_scale * sample_rate);
+        self.pan_weights = ((2.0 - 2.0 * self.pan).min(1.0), (2.0 * self.pan).min(1.0));
         self.prepare_block(120.0);
     }
 
@@ -281,21 +301,17 @@ impl ReverbState {
         if self.id == 12 {
             feed = [feed[0] * p[10], feed[1] * p[10]];
         }
-        let ap_lengths = [0.0047, 0.0079, 0.0059, 0.0113];
         for (ch, feed_channel) in feed.iter_mut().enumerate() {
             for stage in 0..2 {
                 let i = 2 * ch + stage;
-                *feed_channel = self.diffuse[i].process(
-                    *feed_channel,
-                    ap_lengths[i] * self.sample_rate,
-                    self.diffusion,
-                );
+                *feed_channel =
+                    self.diffuse[i].process(*feed_channel, self.ap_frames[i], self.diffusion);
             }
         }
-        let early_l = 0.7 * self.early[0].read(0.0083 * self.sample_rate)
-            + 0.3 * self.early[1].read(0.0221 * self.sample_rate);
-        let early_r = 0.7 * self.early[1].read(0.0117 * self.sample_rate)
-            + 0.3 * self.early[0].read(0.0193 * self.sample_rate);
+        let early_l = 0.7 * self.early[0].read(self.early_frames[0])
+            + 0.3 * self.early[1].read(self.early_frames[1]);
+        let early_r = 0.7 * self.early[1].read(self.early_frames[2])
+            + 0.3 * self.early[0].read(self.early_frames[3]);
         self.early[0].push(feed[0]);
         self.early[1].push(feed[1]);
         let mut tail = [0.0; 4];
@@ -308,8 +324,7 @@ impl ReverbState {
             } else {
                 self.modulation_depth * (TAU * phase).sin()
             };
-            let seconds = LATE[i] * self.room_scale;
-            tail[i] = self.late[i].read(seconds * self.sample_rate + movement);
+            tail[i] = self.late[i].read(self.late_frames[i] + movement);
             self.damp[i] = flush(self.damp[i] + self.damping * (tail[i] - self.damp[i]));
             self.bass[i] = flush(self.bass[i] + self.crossover * (self.damp[i] - self.bass[i]));
             let (gain, bass_gain) = self.gains[i];
@@ -342,12 +357,32 @@ impl ReverbState {
             let side = width * 0.5 * (wet_l - wet_r);
             (wet_l, wet_r) = (mid + side, mid - side);
         }
-        let left_weight = (2.0 - 2.0 * self.pan).min(1.0);
-        let right_weight = (2.0 * self.pan).min(1.0);
+        let (left_weight, right_weight) = self.pan_weights;
         (
             self.dry_level * input_l + wet_l * left_weight,
             self.dry_level * input_r + wet_r * right_weight,
         )
+    }
+
+    /// `frames` of exact-zero input into a state that has heard only silence: the modulation phase and
+    /// the lines' cursors move exactly as `process_frame` per frame moves them; the lines stay 0.
+    pub(crate) fn advance_silent(&mut self, frames: usize) {
+        let step = self.modulation_rate / self.sample_rate;
+        for _ in 0..frames {
+            self.phase = (self.phase + step).fract();
+        }
+        for delay in &mut self.predelay {
+            delay.advance(frames);
+        }
+        for stage in &mut self.diffuse {
+            stage.delay.advance(frames);
+        }
+        for delay in &mut self.early {
+            delay.advance(frames);
+        }
+        for delay in &mut self.late {
+            delay.advance(frames);
+        }
     }
 
     pub fn reset(&mut self) {

@@ -213,6 +213,55 @@ impl Probe {
         }
     }
 
+    /// Whether [`Self::advance_silent`] replicates `frames` of exact-zero input and output for this probe,
+    /// watched or not. The caller guarantees the probe has heard only silence since its reset.
+    pub(crate) fn can_advance_silent(&self, watched: bool) -> bool {
+        // Unwatched, only the Analyzer's loudness runs, and its silent advance is exact. Watched, the kinds
+        // whose zero-input state evolution is a counter or a smoothing toward a known value advance exactly;
+        // the histories and traces (Limiter, Multiband, Spreader, Wow & Flutter, Pitcher) do not, yet.
+        !watched
+            || matches!(
+                self.kind,
+                Kind::None | Kind::Gate | Kind::Spacer(_) | Kind::Tuner(_) | Kind::Analyzer(_)
+            )
+    }
+
+    /// `frames` of exact-zero input and output, as [`Self::frame`] per frame plus [`Self::block`] would leave
+    /// the probe, without the per-frame work. Only where [`Self::can_advance_silent`].
+    pub(crate) fn advance_silent(&mut self, frames: usize, watched: bool, processor: &Processor) {
+        if !watched {
+            if let Kind::Analyzer(analyzer) = &mut self.kind {
+                analyzer.advance_silent(&mut self.slab, frames, false);
+            }
+            return;
+        }
+        match (&mut self.kind, processor) {
+            (Kind::Spacer(pair), _) => {
+                for (k, correlation) in pair.iter_mut().enumerate() {
+                    if correlation.advance_silent(frames) > 0 {
+                        self.slab[k] = 0.0;
+                    }
+                }
+            }
+            (Kind::Analyzer(analyzer), _) => {
+                analyzer.advance_silent(&mut self.slab, frames, true);
+            }
+            (Kind::Tuner(detector), _) => {
+                let readings = detector.advance_silent(frames);
+                if readings > 0 {
+                    self.slab[0] = (self.slab[0] + readings as f32) % UPDATES;
+                    self.slab[1] = 0.0;
+                }
+            }
+            _ => {}
+        }
+        // The block-end values, as `block` writes them (the Gate's levels; the rest read state the silent
+        // advance already left exact, and their processors do not advance silently yet).
+        if let (Kind::Gate, Processor::Gate(gate)) = (&self.kind, processor) {
+            self.slab.copy_from_slice(&gate.level_db);
+        }
+    }
+
     /// The end of a block: the values the effect holds in its state.
     pub(crate) fn block(&mut self, processor: &Processor) {
         if !self.watched {
@@ -332,6 +381,13 @@ impl Correlation {
         *self = Self::default();
         Some(c)
     }
+
+    /// `frames` of exact silence (the sums stay 0): how many blocks completed, each reading 0.
+    pub(crate) fn advance_silent(&mut self, frames: usize) -> usize {
+        let total = self.count + frames;
+        self.count = total % BLOCK;
+        total / BLOCK
+    }
 }
 
 /// A vectorscope's slab: the balance, then the [`PETAL_BINS`] bin values.
@@ -390,6 +446,19 @@ impl Petal {
         }
         let falling = self.falling;
         *self = Self::new(falling);
+    }
+
+    /// `frames` of exact silence: each completed block smooths the slab toward 0, as `frame` would.
+    pub(crate) fn advance_silent(&mut self, slab: &mut [f32], frames: usize) {
+        let total = self.count + frames;
+        for _ in 0..total / BLOCK {
+            slab[0] = flush(0.6 * slab[0] + 0.4 * 0.0);
+            for shown in slab[1..].iter_mut() {
+                let weight = if 0.0 > *shown { 0.5 } else { self.falling };
+                *shown = flush(weight * *shown + (1.0 - weight) * 0.0);
+            }
+        }
+        self.count = total % BLOCK;
     }
 }
 
@@ -487,6 +556,52 @@ impl Detector {
         }
         self.frames = 0;
         Some(self.detect())
+    }
+
+    /// `frames` of exact silence (the ring stays 0, every reading 0): how many readings completed, with the
+    /// counters left as `frame` per frame would leave them.
+    pub(crate) fn advance_silent(&mut self, frames: usize) -> usize {
+        let mut readings = 0;
+        let mut remaining = frames;
+        while remaining > 0 {
+            if self.filled {
+                let need = Self::HOP - self.frames;
+                if remaining < need {
+                    self.frames += remaining;
+                    self.advance_ring(remaining);
+                    remaining = 0;
+                } else {
+                    self.advance_ring(need);
+                    remaining -= need;
+                    self.frames = 0;
+                    readings += 1;
+                }
+            } else {
+                // Input frames until the write that wraps the ring and fills it.
+                let writes_needed = self.ring.len() - self.written;
+                let to_fill =
+                    (self.decimation - self.phase) + (writes_needed - 1) * self.decimation;
+                let chunk = remaining.min(to_fill);
+                self.advance_ring(chunk);
+                self.frames += chunk;
+                remaining -= chunk;
+                if self.filled && self.frames >= Self::HOP {
+                    self.frames = 0;
+                    readings += 1;
+                }
+            }
+        }
+        readings
+    }
+
+    /// The decimation and ring counters over `frames` silent samples.
+    fn advance_ring(&mut self, frames: usize) {
+        let writes = (self.phase + frames) / self.decimation;
+        self.phase = (self.phase + frames) % self.decimation;
+        if writes > 0 && self.written + writes >= self.ring.len() {
+            self.filled = true;
+        }
+        self.written = (self.written + writes) % self.ring.len();
     }
 
     fn detect(&mut self) -> f32 {
@@ -1116,6 +1231,40 @@ mod tests {
         let (later, hz) = super::tuner(tuner.analysis()).unwrap();
         assert!(later > updates);
         assert_eq!(hz, 0.0);
+    }
+
+    #[test]
+    fn the_tuner_reads_a4_and_a_known_cents_deviation() {
+        // A4 = 440 Hz: the reading lands on MIDI 69 (A) within a hertz.
+        let mut tuner = effect(24, &[]);
+        run(&mut tuner, 24_000, true, sine(440.0, 0.5));
+        let hz = super::tuner(tuner.analysis()).unwrap().1;
+        assert!(near(hz, 440.0, 1.0), "{hz}");
+        let midi = (12.0 * (f64::from(hz) / 440.0).log2() + 69.0).round();
+        assert_eq!(midi, 69.0, "{hz}");
+        // A tone sharpened by exactly +25 cents reads back +25 cents (±6).
+        let sharp = 440.0 * 2f32.powf(25.0 / 1200.0);
+        let mut tuner = effect(24, &[]);
+        run(&mut tuner, 24_000, true, sine(sharp, 0.5));
+        let hz = super::tuner(tuner.analysis()).unwrap().1;
+        let cents = 1200.0 * (f64::from(hz) / 440.0).log2();
+        assert!(near(cents as f32, 25.0, 6.0), "{hz} -> {cents} cents");
+    }
+
+    #[test]
+    fn the_analyzer_integrated_lufs_matches_the_bs1770_reference() {
+        // Reference, computed from BS.1770 directly: a 1 kHz sine of amplitude 0.5 on both
+        // channels has per-channel mean square 0.5²/2 = 0.125; K-weighting gains ≈ +0.70 dB at
+        // 1 kHz, so the channel sum is 2 · 0.125 · 10^(0.70/10) = 0.2937 and the integrated
+        // loudness is −0.691 + 10·log10(0.2937) ≈ −6.01 LUFS. Tolerance ±0.3 LU (the 0.1 LU
+        // histogram bins and the K-weighting gain's own rounding sit well inside it).
+        let mut analyzer = effect(26, &[]);
+        run(&mut analyzer, 4 * 48_000, true, sine(1000.0, 0.5));
+        let integrated = super::analyzer(analyzer.analysis())
+            .unwrap()
+            .integrated
+            .expect("integrated");
+        assert!(near(integrated, -6.01, 0.3), "{integrated}");
     }
 
     #[test]

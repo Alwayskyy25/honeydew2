@@ -589,6 +589,11 @@ pub(crate) struct Bank {
     vowel: Vowel,
     /// By kind; DIST's is unused (it has no ramp or tail).
     slots: [Slot; KINDS],
+    /// The last `prepare_block` configuration: settings, tempo, LFO value and modulated X (as bits), and
+    /// which kinds were configured. A repeat with the same key configures nothing again (the LFO phase
+    /// still advances above); the Delay kind alone reconfigures while the transport runs, for its
+    /// beat-synced LFO phase.
+    prepared: Option<(Settings, u32, u32, u32, u16)>,
 }
 
 impl Bank {
@@ -610,6 +615,7 @@ impl Bank {
             ring: Ring::default(),
             vowel: Vowel::default(),
             slots: [Slot::default(); KINDS],
+            prepared: None,
         }
     }
 
@@ -658,6 +664,30 @@ impl Bank {
         let lfo = amount * lfo_wave(shape, phase, step);
         let x = (x_raw + lfo).clamp(0.0, 1.0);
         let on = |kind: usize| selected == Some(kind) || self.slots[kind].running;
+        let mask = (0..KINDS).fold(0u16, |mask, kind| mask | u16::from(on(kind)) << kind);
+        let key = (
+            *settings,
+            tempo_bpm.to_bits(),
+            lfo.to_bits(),
+            x.to_bits(),
+            mask,
+        );
+        if self.prepared == Some(key) {
+            // Nothing to configure again, but the Delay's LFO phase still syncs to the beat.
+            if on(DELAY) && start_beat >= 0.0 {
+                self.delay.configure(MultiFxDelaySettings {
+                    x: x_raw,
+                    y,
+                    rate_beats,
+                    lfo_amount: amount,
+                    lfo_shape: shape,
+                    tempo_bpm,
+                    start_beat,
+                });
+            }
+            return;
+        }
+        self.prepared = Some(key);
         if on(DELAY) {
             self.delay.configure(MultiFxDelaySettings {
                 x: x_raw,
@@ -719,6 +749,7 @@ impl Bank {
         let on = |kind| selected == Some(kind);
         let rate = self.sample_rate;
         let (quarter, second) = ((0.25 * rate) as usize, rate as usize);
+        let was_running = self.slots.map(|slot| slot.running);
         let slots = &mut self.slots;
         // DIST has no ramp or tail. Delay waits for 1.5 s of silent echoes, Reverb for 0.25 s; Flanger, Phaser, Ring
         // and Vox skip after 0.25 s without input, LP, HP and Panner after 1 s.
@@ -741,7 +772,157 @@ impl Bank {
         sample = slots[REVERB].visit(&mut self.reverb, on(REVERB), sample, usize::MAX, quarter);
         sample = slots[PANNER].visit(&mut self.panner, on(PANNER), sample, second, 0);
         sample = slots[RING].visit(&mut self.ring, on(RING), sample, quarter, 0);
-        slots[VOX].visit(&mut self.vowel, on(VOX), sample, quarter, 0)
+        let sample = slots[VOX].visit(&mut self.vowel, on(VOX), sample, quarter, 0);
+        // A slot that cleared its processor this frame took its coefficients with it: the next prepare
+        // configures again even at the same settings.
+        if (0..KINDS).any(|kind| was_running[kind] && !on(kind) && !self.slots[kind].running) {
+            self.prepared = None;
+        }
+        sample
+    }
+
+    /// `frames` of exact-zero input into a bank that has heard only silence, as `process_frame` per frame
+    /// would leave it (the caller prepares the block first, as for a sounding one): each selected or
+    /// running slot's counters and wet ramp, and the processors' own silent state (speeds, pans, phases),
+    /// without the per-frame DSP on zeros. A slot past its skip threshold snaps its wet level and its
+    /// processor stands still, exactly as `Slot::visit` leaves it.
+    pub(crate) fn advance_silent(&mut self, frames: usize, selected: Option<usize>) {
+        if self.tempo_bpm < 1.0 || frames == 0 {
+            return;
+        }
+        let rate = self.sample_rate;
+        let (quarter, second) = ((0.25 * rate) as usize, rate as usize);
+        if selected == Some(DIST) && self.crusher.hold > 0 {
+            self.crusher.count = (self.crusher.count + frames) % self.crusher.hold;
+        }
+        // (kind, skip, tail) as `process_frame` visits them.
+        let visits = [
+            (FLANGER, quarter, 0),
+            (PHASER, quarter, 0),
+            (LPF, second, 0),
+            (HPF, second, 0),
+            (DELAY, usize::MAX, (1.5 * rate) as usize),
+            (REVERB, usize::MAX, quarter),
+            (PANNER, second, 0),
+            (RING, quarter, 0),
+            (VOX, quarter, 0),
+        ];
+        for (kind, skip, tail) in visits {
+            self.advance_slot(kind, selected == Some(kind), frames, skip, tail);
+        }
+    }
+
+    /// One slot's silent advance ([`Self::advance_silent`]).
+    fn advance_slot(
+        &mut self,
+        kind: usize,
+        selected: bool,
+        frames: usize,
+        skip: usize,
+        tail: usize,
+    ) {
+        if !selected && !self.slots[kind].running {
+            return;
+        }
+        self.slots[kind].running = true;
+        let target = f32::from(selected);
+        let run = frames.min(skip.saturating_sub(self.slots[kind].idle));
+        self.slots[kind].idle = self.slots[kind].idle.saturating_add(frames);
+        // The wet ramp over the frames the processor runs, then the skip snap. The Delay's and Reverb's
+        // ramps are their own advance's (they never skip, so they never snap).
+        if !matches!(kind, DELAY | REVERB) {
+            let wet = self.wet_mut(kind);
+            for _ in 0..run {
+                *wet += (target - *wet) * 0.005;
+                if *wet == target {
+                    break;
+                }
+            }
+            if run < frames {
+                *self.wet_mut(kind) = target;
+            }
+        }
+        self.advance_processor(kind, run, target);
+        self.slots[kind].quiet = self.slots[kind].quiet.saturating_add(frames);
+        if !selected && *self.wet_mut(kind) < SILENT && self.slots[kind].quiet >= tail {
+            self.clear_processor(kind);
+            self.slots[kind] = Slot::default();
+            self.prepared = None;
+        }
+    }
+
+    /// Kind `kind`'s wet level.
+    fn wet_mut(&mut self, kind: usize) -> &mut f32 {
+        match kind {
+            FLANGER => &mut self.flanger.wet,
+            PHASER => &mut self.phaser.wet,
+            LPF => &mut self.low_pass.wet,
+            HPF => &mut self.high_pass.wet,
+            DELAY => &mut self.delay.wet,
+            REVERB => &mut self.reverb.wet,
+            PANNER => &mut self.panner.wet,
+            RING => &mut self.ring.wet,
+            _ => &mut self.vowel.wet,
+        }
+    }
+
+    /// Kind `kind`'s own silent state over the `run` frames its processor runs on zeros (its wet ramp is
+    /// [`Self::advance_slot`]'s).
+    fn advance_processor(&mut self, kind: usize, run: usize, target: f32) {
+        match kind {
+            FLANGER => {
+                for _ in 0..run {
+                    self.flanger.speed = (self.flanger.speed
+                        + 0.001 * (self.flanger.target_speed - self.flanger.speed))
+                        .clamp(1.0 / self.flanger.span, 0.9);
+                }
+                let length = self.flanger.samples.len();
+                self.flanger.cursor = (self.flanger.cursor + run) % length;
+            }
+            PHASER => {
+                for _ in 0..run {
+                    self.phaser.output_gain += (1.0 - self.phaser.output_gain) * 0.005;
+                }
+            }
+            PANNER => {
+                for _ in 0..run {
+                    self.panner.pan += (self.panner.target_pan - self.panner.pan) * 0.005;
+                    self.panner.distance +=
+                        (self.panner.target_distance - self.panner.distance) * 0.005;
+                }
+                let length = self.panner.samples[0].len();
+                self.panner.cursor = (self.panner.cursor + run) % length;
+            }
+            RING => {
+                for _ in 0..run {
+                    self.ring.output_gain += (1.0 - self.ring.output_gain) * 0.005;
+                    self.ring.phase = (self.ring.phase + self.ring.step).fract();
+                }
+            }
+            VOX => {
+                for _ in 0..run {
+                    self.vowel.output_gain += (1.0 - self.vowel.output_gain) * 0.005;
+                }
+            }
+            DELAY => self.delay.advance_silent(run, target),
+            REVERB => self.reverb.advance_silent(run, target > 0.5),
+            _ => {}
+        }
+    }
+
+    /// Kind `kind`'s processor cleared, as its slot's tail ending clears it.
+    fn clear_processor(&mut self, kind: usize) {
+        match kind {
+            FLANGER => self.flanger.reset(),
+            PHASER => self.phaser = Phaser::default(),
+            LPF => self.low_pass = Filter::default(),
+            HPF => self.high_pass = Filter::default(),
+            DELAY => self.delay.reset(),
+            REVERB => self.reverb.reset(),
+            PANNER => self.panner.reset(),
+            RING => self.ring = Ring::default(),
+            _ => self.vowel = Vowel::default(),
+        }
     }
 
     /// Clears every processor. The LFO phases stay: resets never clear them.
@@ -757,6 +938,7 @@ impl Bank {
         self.ring = Ring::default();
         self.vowel = Vowel::default();
         self.slots = [Slot::default(); KINDS];
+        self.prepared = None;
     }
 }
 
@@ -820,6 +1002,14 @@ impl MultiFxState {
         }
         let [left, right] = self.bank.process_frame([left, right], Some(self.kind));
         Ok((left, right))
+    }
+
+    /// `frames` of exact-zero input into a state that has heard only silence, as `process_frame` per frame
+    /// would leave it; the caller prepares the block first, as for a sounding one.
+    pub(crate) fn advance_silent(&mut self, frames: usize) {
+        if self.enabled {
+            self.bank.advance_silent(frames, Some(self.kind));
+        }
     }
 
     /// Clears every processor. The LFO phases stay: resets never clear them.
