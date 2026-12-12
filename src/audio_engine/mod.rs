@@ -297,6 +297,13 @@ pub struct SongAudioEngine {
     /// The tempo the prepared events, param timelines, loop and audio clip spans are timed at: the transport counts
     /// frames at this tempo, and a live tempo only changes how fast they go by ([`Self::speed`]).
     built_bpm: f32,
+    /// The song's Half Time modules, (channel, instance id): an enabled one slows the whole
+    /// transport at its Speed ([`Self::half_rate`]), playhead included, and its processor stands
+    /// still (`AudioEffect::set_transport_driven`), so the song slows once, not twice.
+    half_time: Vec<(usize, i32)>,
+    /// The slowest enabled Half Time's Speed, 1.0 with none enabled: `tempo_bpm` is the base
+    /// tempo (the song's, a drag's, the tempo automation's) times this.
+    half_rate: f64,
     /// The transport position, in frames at `built_bpm`.
     frame: u64,
     /// The position past `frame`, in [0, 1) of a frame, while the live tempo is not `built_bpm`.
@@ -414,6 +421,18 @@ impl SongAudioEngine {
                     },
                 )
                 .map_err(|error| EngineError::Song(SongAudioError::Playback(error)))?;
+        }
+        // Half Time drives the transport ([`Self::half_time`]): its processor stands still.
+        let mut half_time = Vec::new();
+        for (channel, channel_song) in song.channels.iter().enumerate() {
+            for module in &channel_song.rack.modules {
+                if module.type_id == honeydew_audio::half_time::HALF_TIME
+                    && let Some(effect) = bridge.audio.effect_mut(channel, module.instance_id)
+                {
+                    effect.set_transport_driven();
+                    half_time.push((channel, module.instance_id));
+                }
+            }
         }
         let (mixes, routing) = routing::build(song);
         let midi_sends = midi_sends::build(song);
@@ -661,6 +680,9 @@ impl SongAudioEngine {
             sample_rate,
             tempo_bpm,
             built_bpm: tempo_bpm,
+            half_time,
+            // The build's `restore_params` sets it from the modules' saved Enable and Speed.
+            half_rate: 1.0,
             frame: 0,
             phase: 0.0,
             loop_frames: None,
@@ -811,6 +833,11 @@ impl SongAudioEngine {
         };
         if self.audio.set_target(target, value).is_err() {
             return false;
+        }
+        // A Half Time's Enable or Speed: the transport takes its rate from the next frame, at the
+        // same beat, so toggling it while playing slows or releases the playhead where it stands.
+        if matches!(index, 0 | 4) && self.half_time.contains(&(channel, instance_id)) {
+            self.refresh_half_rate();
         }
         if instance_id != 0 {
             return true;
@@ -1558,17 +1585,11 @@ impl AudioRenderer for SongAudioEngine {
     /// ([`Self::merge`]). Note Echo's delays are beats either way. O(1) but for the instruments and the live notes in
     /// flight; allocates nothing.
     fn set_tempo(&mut self, bpm: f32) {
-        if !bpm.is_finite() || bpm <= 0.0 || bpm == self.tempo_bpm {
+        if !bpm.is_finite() || bpm <= 0.0 {
             return;
         }
-        let from = std::mem::replace(&mut self.tempo_bpm, bpm);
-        self.count_in = self
-            .count_in
-            .map(|count_in| self.retime_count_in(count_in, from));
-        for (_, module) in self.instruments.iter_mut().flatten() {
-            module.instrument.set_tempo_bpm(bpm);
-        }
-        self.set_live_tempo(bpm);
+        // `bpm` is the base tempo; an enabled Half Time scales it ([`Self::half_rate`]).
+        self.apply_tempo((f64::from(bpm) * self.half_rate) as f32);
     }
 
     /// The Arc it replaces (or ends) is never the last: the link keeps every previewed sample until the engine has let
@@ -2068,6 +2089,38 @@ mod parallel_tests {
 }
 
 impl SongAudioEngine {
+    /// The transport runs at the effective `bpm` from the next frame, at the same beat.
+    fn apply_tempo(&mut self, bpm: f32) {
+        if !bpm.is_finite() || bpm <= 0.0 || bpm == self.tempo_bpm {
+            return;
+        }
+        let from = std::mem::replace(&mut self.tempo_bpm, bpm);
+        self.count_in = self
+            .count_in
+            .map(|count_in| self.retime_count_in(count_in, from));
+        for (_, module) in self.instruments.iter_mut().flatten() {
+            module.instrument.set_tempo_bpm(bpm);
+        }
+        self.set_live_tempo(bpm);
+    }
+
+    /// The Half Time rate from the modules' live Enable and Speed: the slowest enabled one's
+    /// Speed, 1.0 with none enabled. A change retimes the transport where it stands.
+    fn refresh_half_rate(&mut self) {
+        use honeydew_audio::half_time::{SPEED, speed};
+        let rate = (self.half_time.iter())
+            .filter_map(|&(channel, id)| self.audio.effect(channel, id))
+            .filter(|effect| effect.parameter(0).is_some_and(|enable| enable >= 0.5))
+            .map(|effect| speed(effect.parameter(SPEED).unwrap_or(0.5)))
+            .fold(1.0, f64::min);
+        if rate == self.half_rate {
+            return;
+        }
+        let base = f64::from(self.tempo_bpm) / self.half_rate;
+        self.half_rate = rate;
+        self.apply_tempo((base * rate) as f32);
+    }
+
     /// An export's engine ([`crate::render`]) plays on past the song end into its tail: no song-end wrap.
     pub fn play_past_song_end(&mut self) {
         self.song_beats = None;
@@ -2112,42 +2165,76 @@ impl SongAudioEngine {
     }
 
     /// Output frames until the transport, playing on from where it is, reaches tick `tick`: at the live tempo, then at
-    /// each tempo the master's tempo automation sets on the way (Honeydew change, #126: an export's range plays as long
-    /// as playback does). Infinite for a tick past any frame.
-    // ponytail: a Modulator on the tempo is not counted; walk its curve too if one ever drives it.
+    /// each tempo the master's tempo automation sets on the way, scaled by the Half Time rate the modules' Enable and
+    /// Speed automation sets (Honeydew change, #126: an export's range plays as long as playback does). Infinite for a
+    /// tick past any frame.
+    // ponytail: a Modulator on the tempo or a Half Time is not counted; walk its curve too if one ever drives it.
     pub fn frames_to_tick(&self, tick: u64) -> f64 {
+        use honeydew_audio::half_time::{SPEED, speed};
         let beat = tick as f64 / f64::from(PPQ);
         let Ok(end) = beat_frame(beat, self.sample_rate, self.built_bpm) else {
             return f64::INFINITY;
         };
         let built = f64::from(self.built_bpm);
-        let (mut at, mut bpm, mut frames) = (
-            self.frame as f64 + self.phase,
-            f64::from(self.tempo_bpm),
-            0.0,
-        );
-        let tempos = (self.actions[self.action_index..].iter()).filter_map(|event| match event {
-            ScheduledAction {
-                frame,
-                channel: 0,
-                action:
-                    Action::Param {
-                        instance_id: 0,
-                        index: TEMPO_PARAM,
-                        value,
-                    },
-            } => Some((*frame, f64::from(automated_tempo(*value) as f32))),
-            _ => None,
-        });
-        for (frame, tempo) in tempos.take_while(|&(frame, _)| frame < end) {
-            let frame = frame as f64;
+        // The base tempo and the Half Time modules' (Enable, Speed) as they stand, then as the
+        // automation on the way sets them.
+        let mut base = f64::from(self.tempo_bpm) / self.half_rate;
+        let mut half: Vec<(bool, f32)> = (self.half_time.iter())
+            .map(|&(channel, id)| {
+                let effect = self.audio.effect(channel, id);
+                let param = |index: usize| effect.and_then(|e| e.parameter(index));
+                (
+                    param(0).is_some_and(|enable| enable >= 0.5),
+                    param(SPEED).unwrap_or(0.5),
+                )
+            })
+            .collect();
+        let rate = |half: &[(bool, f32)]| {
+            half.iter()
+                .filter(|(enabled, _)| *enabled)
+                .map(|(_, value)| speed(*value))
+                .fold(1.0, f64::min)
+        };
+        let (mut at, mut frames) = (self.frame as f64 + self.phase, 0.0);
+        for event in &self.actions[self.action_index..] {
+            if event.frame >= end {
+                break;
+            }
+            let Action::Param {
+                instance_id,
+                index,
+                value,
+            } = event.action
+            else {
+                continue;
+            };
+            let tempo = event.channel == 0 && instance_id == 0 && index == TEMPO_PARAM;
+            let half_at = (matches!(index, 0 | 4))
+                .then(|| {
+                    self.half_time
+                        .iter()
+                        .position(|&key| key == (event.channel, instance_id))
+                })
+                .flatten();
+            if !tempo && half_at.is_none() {
+                continue;
+            }
+            let frame = event.frame as f64;
             if frame > at {
-                frames += (frame - at) * built / bpm;
+                frames += (frame - at) * built / (base * rate(&half));
                 at = frame;
             }
-            bpm = tempo;
+            if tempo {
+                base = f64::from(automated_tempo(value) as f32);
+            } else if let Some(at_half) = half_at {
+                if index == 0 {
+                    half[at_half].0 = value >= 0.5;
+                } else {
+                    half[at_half].1 = value;
+                }
+            }
         }
-        frames + (end as f64 - at).max(0.0) * built / bpm
+        frames + (end as f64 - at).max(0.0) * built / (base * rate(&half))
     }
 
     /// Moves the transport on by `frames` output frames.
@@ -3076,6 +3163,51 @@ mod tests {
         assert_eq!(engine.cover_replays, 0);
         engine.seek(u64::from(PPQ));
         assert_eq!(engine.cover_replays, 1);
+    }
+
+    /// Half Time drives the transport: enabling it while playing slows the playhead at its Speed
+    /// from where it stands, changing Speed retimes it, disabling releases it to the song tempo,
+    /// and an export's range (`frames_to_tick`) plays as long as playback does.
+    #[test]
+    fn half_time_slows_the_transport_at_its_speed_and_releases_it() {
+        use honeydew_audio::half_time::{HALF_TIME, SPEED};
+        let mut song = Song {
+            tempo_bpm: 120.0,
+            ..Song::default()
+        };
+        song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+        song.channels[1].lanes[0].add_clip(0, 32.0);
+        let id = song.channels[0].rack.add(HALF_TIME);
+        // Saved disabled, at Speed 1/2: the transport runs at the song tempo.
+        song.channels[0].rack.get_mut(id).unwrap().params[0] = 0.0;
+        let mut engine = SongAudioEngine::new(&song, 48_000.0).unwrap();
+        assert_eq!(engine.tempo_bpm, 120.0);
+        // Enabled from the start, 4 beats take twice as long: an export's range at 1/2.
+        let mut enabled = song.clone();
+        enabled.channels[0].rack.get_mut(id).unwrap().params[0] = 1.0;
+        let export = SongAudioEngine::new(&enabled, 48_000.0).unwrap();
+        assert_eq!(export.tempo_bpm, 60.0);
+        assert_eq!(export.frames_to_tick(u64::from(4 * PPQ)), 192_000.0);
+
+        engine.play();
+        let mut output = vec![0.0; 48_000 * 2];
+        engine.render(&mut output, 2);
+        assert_eq!(engine.frame, 48_000, "one second at 120 BPM");
+        // Enable while playing: the position stands, then one second moves half as far.
+        engine.set_param(0, id, 0, 1.0);
+        assert_eq!((engine.frame, engine.tempo_bpm), (48_000, 60.0));
+        engine.render(&mut output, 2);
+        assert_eq!(engine.frame, 72_000);
+        // Speed 1/4: a quarter as far again.
+        engine.set_param(0, id, SPEED as i32, 1.0);
+        assert_eq!((engine.frame, engine.tempo_bpm), (72_000, 30.0));
+        engine.render(&mut output, 2);
+        assert_eq!(engine.frame, 84_000);
+        // Disable: back to the song tempo from the same beat, no jump.
+        engine.set_param(0, id, 0, 0.0);
+        assert_eq!((engine.frame, engine.tempo_bpm), (84_000, 120.0));
+        engine.render(&mut output, 2);
+        assert_eq!(engine.frame, 132_000);
     }
 
     /// Chase notes (PR #199): every loop wrap starts the note spanning the loop start, but only the first replays the

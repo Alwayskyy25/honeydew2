@@ -337,6 +337,9 @@ pub struct AudioEffect {
     /// its initial state and a silent block can advance that state without the DSP
     /// ([`Self::advance_silent`]). Any nonzero input or output clears it.
     pristine_zero: bool,
+    /// The host's transport itself runs at this module's rate (Half Time in a song): the processor
+    /// stands still and dry passes, so the song slows once, not twice.
+    transport_driven: bool,
 }
 
 /// Silence for an effect's sleep: no sample above this (−140 dBFS).
@@ -591,6 +594,7 @@ impl AudioEffect {
             silent: 0,
             watch: usize::MAX,
             pristine_zero: true,
+            transport_driven: false,
         };
         effect.refresh_coefficients();
         effect.reset();
@@ -628,6 +632,7 @@ impl AudioEffect {
             silent: 0,
             watch: usize::MAX,
             pristine_zero: false,
+            transport_driven: false,
         })
     }
 
@@ -638,6 +643,12 @@ impl AudioEffect {
 
     pub fn type_id(&self) -> u16 {
         self.id
+    }
+
+    /// The host's transport runs at this module's rate: its processor stands still and dry passes
+    /// unchanged (Half Time slowing the whole song, playhead included, instead of only its channel).
+    pub fn set_transport_driven(&mut self) {
+        self.transport_driven = true;
     }
 
     /// No Spreader latency, no per-channel sum of enabled effects: nothing reads them.
@@ -891,7 +902,7 @@ impl AudioEffect {
         }
         // A block has run: from now on a change glides, bypassed or not.
         self.common.fresh = false;
-        let runs = self.common.runs(self.params[0] >= 0.5);
+        let runs = self.common.runs(self.params[0] >= 0.5) && !self.transport_driven;
         if let Some(external) = &mut self.external {
             self.meter = external.process(&mut self.common, runs, left, right, key, context);
             return Ok(());
@@ -989,7 +1000,7 @@ impl AudioEffect {
     pub fn advance_silent(&mut self, frames: usize, context: ProcessContext) {
         debug_assert!(self.can_advance_silent());
         self.common.fresh = false;
-        let runs = self.common.runs(self.params[0] >= 0.5);
+        let runs = self.common.runs(self.params[0] >= 0.5) && !self.transport_driven;
         let watched = self.watch > 0;
         self.watch = self.watch.saturating_sub(frames);
         self.probe.watched = watched;

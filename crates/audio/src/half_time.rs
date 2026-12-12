@@ -52,6 +52,11 @@ pub const LENGTHS: [(f64, &str); 8] = [
 /// The playback rates, with their names.
 pub const SPEEDS: [(f64, &str); 3] = [(2.0 / 3.0, "2/3"), (0.5, "1/2"), (0.25, "1/4")];
 
+/// The playback rate Speed's normalised value `v` picks.
+pub fn speed(v: f32) -> f64 {
+    SPEEDS[speed_index(v)].0
+}
+
 /// A new module's params: 1 bar, Mix 100 %, Speed 1/2, Smooth 10 ms (and the old Length at 1 bar).
 pub const DEFAULTS: [f32; PARAMS] = [1.0, 2.0 / 3.0, 1.0, 4.0 / 7.0, 0.5, 0.2];
 
