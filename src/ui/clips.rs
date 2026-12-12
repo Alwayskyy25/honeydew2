@@ -2420,9 +2420,17 @@ fn paint_clip(
         let span = Rect::from_x_y_ranges(x(run.start)..=x(run.end), seen.y_range());
         let painter = body.with_clip_rect(seen.intersect(span));
         let dim = look.dims(run.start);
-        notes_cached(&painter, clip, steps, area, axis, &stops, dim, m, cache);
+        let ink = |velocity: u8| {
+            let t = if dim {
+                0.0
+            } else {
+                f32::from(velocity) / 255.0
+            };
+            sample(&stops, t).to_color32()
+        };
+        notes(&painter, clip, steps, area, axis, ink, m);
         let ink = sample(&stops, if dim { 0.0 } else { CURVE_TINT }).to_color32();
-        automation_cached(&painter, clip, area, axis, ink, m, cache);
+        automation(&painter, clip, area, axis, ink, m);
         if let Some(wave) = wave {
             waveform(&painter, clip, wave, area, axis, ink, m, cache);
         }
@@ -2626,18 +2634,14 @@ fn audio_wave(
     (wave.per_beat > 0.0 && wave.per_beat.is_finite()).then_some((source, wave))
 }
 
-/// Everything one chunk of a waveform miniature reads, as a cache key: two chunks with the same key
-/// are the same mesh, vertex for vertex. The sample is its three `Arc`s by identity
-/// ([`Arc::ptr_eq`]): the sample cache hands out clones of one [`Waveform`] while the sample
-/// stands, and a replaced or re-decoded sample (a new file, an editor save, `forget`) is a new
-/// `Arc`, so it misses. `wave` carries tempo, Speed, stretch (a Scale drag's preview included) and
-/// REV in `per_beat`/`reversed`; the loop bounds the sound a pass draws; `beat_w`, `px` and
-/// `height` the column width and the rows; `ink` the tint; `chunk` which [`WaveCache::CHUNK_COLUMNS`]
-/// columns of the pass. Nothing else reaches the mesh — in particular not the scroll, the clip's
-/// place or the painter's clip rect: the mesh is built in the pass's own coordinates (columns from
-/// the pass's start, rows from the miniature's top) and shifted into place when drawn, so a
-/// continuous scroll, a vertical scroll and a clip drag are hits, where a key holding the axis
-/// origin missed every frame of a follow.
+/// Everything [`wave_meshes`] reads, as a cache key: two miniatures with the same key are the same
+/// meshes, vertex for vertex. The sample is its three `Arc`s by identity ([`Arc::ptr_eq`]): the
+/// sample cache hands out clones of one [`Waveform`] while the sample stands, and a replaced or
+/// re-decoded sample (a new file, an editor save, `forget`) is a new `Arc`, so it misses. `wave`
+/// carries tempo, Speed, stretch (a Scale drag's preview included) and REV in `per_beat`/`reversed`;
+/// the clip carries its start, offset, loop and end; `axis` the scroll and zoom; `seen` the painter's
+/// clip rect the passes are culled to (the grid, and a dimmed run's span); `area_y`, `px` and `ink`
+/// the rows, the device pixel and the tint. Nothing else reaches the meshes.
 #[derive(Clone)]
 struct WaveKey {
     data: Arc<SampleData>,
@@ -2646,30 +2650,28 @@ struct WaveKey {
     frames: usize,
     per_beat: u64,
     reversed: bool,
-    loop_ticks: u64,
-    beat_w: u32,
-    height: u32,
-    /// The miniature top's phase within a device pixel: the rows' pixel rounding depends on it,
-    /// so a vertical scroll rebuilds (as it did uncached), while the horizontal follow — the
-    /// play case — keeps it and hits.
-    top: u32,
+    start_tick: u32,
+    offset: u64,
+    loop_ticks: Option<u64>,
+    end: u64,
+    area_y: (u32, u32),
+    axis: (u32, u32),
     px: u32,
     ink: Color32,
-    chunk: u32,
+    seen: [u32; 4],
 }
 
 impl WaveKey {
     #[allow(clippy::too_many_arguments)]
     fn of(
+        clip: &Clip,
         source: &Waveform,
         wave: Wave,
-        loop_ticks: f64,
-        beat_w: f32,
-        height: f32,
-        top: f32,
+        area: Rect,
+        axis: TimeAxis,
         ink: Color32,
         px: f32,
-        chunk: u32,
+        seen: Rect,
     ) -> Self {
         Self {
             data: source.data.clone(),
@@ -2678,13 +2680,20 @@ impl WaveKey {
             frames: wave.frames,
             per_beat: wave.per_beat.to_bits(),
             reversed: wave.reversed,
-            loop_ticks: loop_ticks.to_bits(),
-            beat_w: beat_w.to_bits(),
-            height: height.to_bits(),
-            top: top.to_bits(),
+            start_tick: clip.start_tick,
+            offset: clip.offset_beats.to_bits(),
+            loop_ticks: clip.loop_ticks().map(f64::to_bits),
+            end: end_tick(clip).to_bits(),
+            area_y: (area.top().to_bits(), area.height().to_bits()),
+            axis: (axis.origin.to_bits(), axis.beat_w.to_bits()),
             px: px.to_bits(),
             ink,
-            chunk,
+            seen: [
+                seen.left().to_bits(),
+                seen.top().to_bits(),
+                seen.right().to_bits(),
+                seen.bottom().to_bits(),
+            ],
         }
     }
 
@@ -2695,247 +2704,87 @@ impl WaveKey {
             && self.frames == other.frames
             && self.per_beat == other.per_beat
             && self.reversed == other.reversed
+            && self.start_tick == other.start_tick
+            && self.offset == other.offset
             && self.loop_ticks == other.loop_ticks
-            && self.beat_w == other.beat_w
-            && self.height == other.height
-            && self.top == other.top
+            && self.end == other.end
+            && self.area_y == other.area_y
+            && self.axis == other.axis
             && self.px == other.px
             && self.ink == other.ink
-            && self.chunk == other.chunk
+            && self.seen == other.seen
     }
 }
 
-/// Everything a group of loop passes of a notes or automation miniature reads, as a cache key. The
-/// events are a 128-bit fingerprint of the ones the miniature draws (and of how many events the
-/// clip holds, which its density gate reads): hashing them is a fold over the clip's events, where
-/// drawing them was a scan of every play in view, a shape a note and the allocations between. The
-/// loop, offset and visible length place the passes; `group` is the group's first pass's tick
-/// relative to the clip's first pass; `beat_w`, `px`, `t` and `height` the geometry; `steps` a
-/// step-sequencer drum lane's note width; `ink` a hash of the tint stops and dimming (notes) or of
-/// the tint (automation). Not the scroll or the clip's place: the rects are built relative to the
-/// group's start and the miniature's top and shifted into place when drawn, as [`WaveKey`]'s
-/// meshes are.
-#[derive(Clone, PartialEq)]
-struct MiniKey {
-    automation: bool,
-    fingerprint: [u64; 2],
-    loop_ticks: u64,
-    offset: u64,
-    visible: u64,
-    group: u64,
-    beat_w: u32,
-    height: u32,
-    /// The miniature top's phase within a device pixel, as [`WaveKey::top`].
-    top: u32,
-    px: u32,
-    t: u32,
-    steps: bool,
-    ink: [u64; 2],
-}
-
-/// The fingerprint [`MiniKey`] holds: the clip's event count and, in order, the fields of the
-/// events its miniature draws — a note's or hit's position, length, key and velocity, an
-/// automation point's position and value. Two folds with different multipliers, so a changed
-/// miniature keeping its key needs a 128-bit collision.
-fn events_fingerprint(clip: &Clip, automation: bool) -> [u64; 2] {
-    let mut hash = [0xcbf2_9ce4_8422_2325_u64, 0x8422_2325_cbf2_9ce4_u64];
-    let mut fold = |word: u64| {
-        hash[0] = (hash[0] ^ word).wrapping_mul(0x0000_0100_0000_01b3);
-        hash[1] = (hash[1] ^ word.rotate_left(23)).wrapping_mul(0xff51_afd7_ed55_8ccd);
-    };
-    fold(clip.events.len() as u64);
-    for event in &clip.events {
-        match *event {
-            Event::Note {
-                pos,
-                len_beats,
-                key,
-                velocity,
-                ..
-            } if !automation => {
-                fold(u64::from(pos));
-                fold(len_beats.to_bits());
-                fold(u64::from(key) | u64::from(velocity) << 8 | 1 << 16);
-            }
-            Event::Drum {
-                pos,
-                len_beats,
-                pad,
-                velocity,
-                ..
-            } if !automation => {
-                fold(u64::from(pos));
-                fold(len_beats.to_bits());
-                fold(u64::from(pad) | u64::from(velocity) << 8 | 2 << 16);
-            }
-            Event::Automation { pos, value, .. } if automation => {
-                fold(u64::from(pos));
-                fold(u64::from(value.to_bits()));
-                fold(3);
-            }
-            _ => {}
-        }
-    }
-    hash[0] ^= hash[0] >> 33;
-    hash[1] ^= hash[1] >> 29;
-    hash
-}
-
-/// A hash of a miniature's tint, for [`MiniKey::ink`]: the stops and dimming a notes miniature
-/// samples, or the one colour an automation miniature fills with.
-fn ink_hash(words: impl IntoIterator<Item = u64>) -> [u64; 2] {
-    let mut hash = [0xcbf2_9ce4_8422_2325_u64, 0x8422_2325_cbf2_9ce4_u64];
-    for word in words {
-        hash[0] = (hash[0] ^ word).wrapping_mul(0x0000_0100_0000_01b3);
-        hash[1] = (hash[1] ^ word.rotate_left(23)).wrapping_mul(0xff51_afd7_ed55_8ccd);
-    }
-    hash
-}
-
-/// One retained waveform chunk: its mesh in pass coordinates under the key it was built for, the
-/// last place it was drawn shifted to (so a still playlist hands the painter the same
-/// `Arc<Mesh>` again instead of cloning the vertices a frame), and the frame generation that last
-/// drew it.
+/// One retained miniature: its meshes (one a loop pass) under the key they were built for, and the
+/// frame generation that last drew it.
 struct WaveEntry {
     key: WaveKey,
-    mesh: Arc<Mesh>,
-    placed: Option<((u32, u32), Arc<Mesh>)>,
+    meshes: Vec<Mesh>,
     frame: u64,
 }
 
-/// One retained group of a notes or automation miniature: its rects relative to the group's start
-/// and the miniature's top, and the frame generation that last drew it.
-struct MiniEntry {
-    key: MiniKey,
-    rects: Arc<[MiniRect]>,
-    frame: u64,
-}
-
-/// The playlist's retained clip miniatures, in the retained spirit of FL Studio Mobile's controls
-/// keeping their draw buffers: a miniature is scanned and built once, then the same mesh or rects
-/// are shifted into place again while its key stands — through playback over a still or
-/// continuously scrolling playlist, panel opens, note adds and meter repaints, none of which
-/// change a key. A zoom, a tempo/Speed/stretch/REV change, a new sample, an edited note or a new
-/// tint changes the key and rebuilds exactly that miniature, as the uncached drawing did.
+/// The playlist's retained waveform miniatures, in the retained spirit of FL Studio Mobile's controls
+/// keeping their draw buffers: a miniature is scanned and meshed once, then the same meshes are
+/// handed to the painter again while its [`WaveKey`] stands — through playback over a still playlist,
+/// panel opens, note adds and meter repaints, none of which change the key. Scrolling, zooming,
+/// dragging, a tempo/Speed/stretch/REV change, a new sample or a new tint change the key and rebuild
+/// exactly that miniature, as the uncached drawing did; a miss costs the old scan plus one mesh clone
+/// (egui's `Mesh` is owned, so a hit pays that clone instead of the scan).
 ///
-/// A waveform pass is cached a chunk of columns at a time and a notes or automation miniature a
-/// group of passes at a time, so a long clip zoomed in builds only what the view reaches, and
-/// scrolling builds a chunk or group only when the view crosses into it. Entries live while they
-/// are drawn: [`Self::begin_frame`] drops what the frame before did not draw, so a scroll's trail
-/// and a hidden playlist's miniatures do not pile up. Both totals are capped hard at insert
-/// ([`Self::MAX_VERTICES`], [`Self::MAX_RECTS`], oldest first, what this frame already drew
-/// last), as FLM's atlas evicts: the cap is a cap, not a target the next frame restores. Holding
-/// a wave key's `Arc`s keeps a drawn sample's summaries alive with its miniature, no longer than
-/// the entry lives.
+/// Entries live while they are drawn: [`Self::begin_frame`] drops what the last frame did not draw,
+/// so a scroll's trail of stale keys and a hidden playlist's miniatures do not pile up, and the total
+/// is capped ([`Self::MAX_VERTICES`], oldest first) as FLM's atlas evicts. Holding the key's `Arc`s
+/// keeps a drawn sample's summaries alive with its miniature, no longer than the entry lives.
 #[derive(Default)]
 pub(crate) struct WaveCache {
-    wave: Vec<WaveEntry>,
-    mini: Vec<MiniEntry>,
+    entries: Vec<WaveEntry>,
     frame: u64,
     hits: u64,
     misses: u64,
 }
 
 impl WaveCache {
-    /// The most waveform vertices retained at once, counting a chunk's pass-coordinate mesh and
-    /// its placed copy: a full screen of stereo miniatures is a few hundred thousand; this bounds
-    /// the cache near 13 MB of vertices whatever the song holds.
+    /// The most vertices retained at once: a full screen of stereo miniatures is a few hundred
+    /// thousand; this bounds the cache near 10 MB of vertices whatever the song holds.
     const MAX_VERTICES: usize = 1 << 19;
-    /// The most miniature rects retained at once.
-    const MAX_RECTS: usize = 1 << 16;
-    /// Columns a waveform chunk holds: a screen of columns is one or two chunks a clip, and a
-    /// continuous scroll crosses into a new chunk every this many device pixels.
-    const CHUNK_COLUMNS: usize = 256;
 
-    /// A new playlist frame: what the frame before did not draw goes.
+    /// A new playlist frame: what the frame before did not draw goes, and the cap is enforced.
     fn begin_frame(&mut self) {
         self.frame += 1;
         let frame = self.frame;
-        self.wave.retain(|e| e.frame + 1 >= frame);
-        self.mini.retain(|e| e.frame + 1 >= frame);
+        self.entries.retain(|e| e.frame + 1 >= frame);
+        let mut total: usize = self
+            .entries
+            .iter()
+            .flat_map(|e| &e.meshes)
+            .map(|m| m.vertices.len())
+            .sum();
+        while total > Self::MAX_VERTICES && !self.entries.is_empty() {
+            let oldest = (0..self.entries.len())
+                .min_by_key(|&i| self.entries[i].frame)
+                .unwrap_or(0);
+            let gone = self.entries.remove(oldest);
+            total -= gone.meshes.iter().map(|m| m.vertices.len()).sum::<usize>();
+        }
     }
 
-    /// The chunk `key` names, shifted by `offset` (whole device pixels, so its columns stay on
-    /// the pixel grid), retained from before or built now by `build` in pass coordinates and
-    /// kept. A hit at the offset it was last drawn at clones no vertices: the painter is handed
-    /// the same `Arc<Mesh>`; a hit at a new offset (a scroll) pays one clone-and-shift of the
-    /// chunk, where the uncached drawing paid the column scan as well.
-    fn wave_mesh(
-        &mut self,
-        key: &WaveKey,
-        offset: Vec2,
-        build: impl FnOnce() -> Mesh,
-    ) -> Arc<Mesh> {
-        let at = (offset.x.to_bits(), offset.y.to_bits());
-        if let Some(i) = self.wave.iter().position(|e| e.key.same(key)) {
+    /// The meshes for `key`, retained from before or built now by `build` and kept.
+    fn meshes(&mut self, key: &WaveKey, build: impl FnOnce() -> Vec<Mesh>) -> Vec<Mesh> {
+        if let Some(at) = self.entries.iter().position(|e| e.key.same(key)) {
             self.hits += 1;
-            let entry = &mut self.wave[i];
-            entry.frame = self.frame;
-            if let Some((placed_at, mesh)) = &entry.placed
-                && *placed_at == at
-            {
-                return mesh.clone();
-            }
-            let mesh = Arc::new(shifted(&entry.mesh, offset));
-            entry.placed = Some((at, mesh.clone()));
-            return mesh;
+            self.entries[at].frame = self.frame;
+            return self.entries[at].meshes.clone();
         }
         self.misses += 1;
-        let mesh = Arc::new(build());
-        let placed = Arc::new(shifted(&mesh, offset));
-        let vertices = mesh.vertices.len() * 2;
-        if vertices <= Self::MAX_VERTICES {
-            let mut total: usize = self.wave.iter().map(|e| e.mesh.vertices.len() * 2).sum();
-            while total + vertices > Self::MAX_VERTICES && !self.wave.is_empty() {
-                let oldest = (0..self.wave.len())
-                    .min_by_key(|&i| (self.wave[i].frame == self.frame, self.wave[i].frame, i))
-                    .unwrap_or(0);
-                total -= self.wave.remove(oldest).mesh.vertices.len() * 2;
-            }
-            self.wave.push(WaveEntry {
-                key: key.clone(),
-                mesh,
-                placed: Some((at, placed.clone())),
-                frame: self.frame,
-            });
-        }
-        placed
+        let meshes = build();
+        self.entries.push(WaveEntry {
+            key: key.clone(),
+            meshes: meshes.clone(),
+            frame: self.frame,
+        });
+        meshes
     }
-
-    /// The miniature group `key` names, retained from before or built now by `build` and kept.
-    fn mini(&mut self, key: &MiniKey, build: impl FnOnce() -> Vec<MiniRect>) -> Arc<[MiniRect]> {
-        if let Some(i) = self.mini.iter().position(|e| e.key == *key) {
-            self.hits += 1;
-            self.mini[i].frame = self.frame;
-            return self.mini[i].rects.clone();
-        }
-        self.misses += 1;
-        let rects: Arc<[MiniRect]> = build().into();
-        if rects.len() <= Self::MAX_RECTS {
-            let mut total: usize = self.mini.iter().map(|e| e.rects.len()).sum();
-            while total + rects.len() > Self::MAX_RECTS && !self.mini.is_empty() {
-                let oldest = (0..self.mini.len())
-                    .min_by_key(|&i| (self.mini[i].frame == self.frame, self.mini[i].frame, i))
-                    .unwrap_or(0);
-                total -= self.mini.remove(oldest).rects.len();
-            }
-            self.mini.push(MiniEntry {
-                key: key.clone(),
-                rects: rects.clone(),
-                frame: self.frame,
-            });
-        }
-        rects
-    }
-}
-
-/// `mesh` shifted by `offset`: the placed copy a retained chunk is drawn as.
-fn shifted(mesh: &Mesh, offset: Vec2) -> Mesh {
-    let mut mesh = mesh.clone();
-    for vertex in &mut mesh.vertices {
-        vertex.pos += offset;
-    }
-    mesh
 }
 
 /// An audio clip's waveform in `area` in `ink`, by the audio editor's laws (a column a device pixel from min/max peaks,
@@ -2943,10 +2792,7 @@ fn shifted(mesh: &Mesh, offset: Vec2) -> Mesh {
 /// mirrored, Speed and a SYNC stretch in the scale): each loop pass from its start, up to the sample's end or the
 /// loop's, as the notes repeat. A loop narrower than a pixel draws nothing.
 /// A column reads the sample's summary where it covers whole blocks ([`columns`]), so it costs at most 2·256 frames;
-/// the retained [`WaveCache`] pays that scan only for a chunk whose key changed. The columns are the pass's own
-/// (from its start, a device pixel each), shifted by whole pixels into place: under a continuous scroll the waveform
-/// moves with its clip a pixel at a time, as the clip box does, instead of the content sliding through a screen-fixed
-/// column grid and being rescanned every frame.
+/// the retained [`WaveCache`] pays that scan only when the miniature's key changed.
 #[allow(clippy::too_many_arguments)]
 fn waveform(
     painter: &Painter,
@@ -2959,326 +2805,57 @@ fn waveform(
     cache: &mut WaveCache,
 ) {
     let px = 1.0 / m.ppp();
+    let seen = painter.clip_rect();
+    let key = WaveKey::of(clip, source, wave, area, axis, ink, px, seen);
+    let meshes = cache.meshes(&key, || {
+        wave_meshes(clip, source, wave, area, axis, ink, px, seen)
+    });
+    for mesh in meshes {
+        painter.add(mesh);
+    }
+}
+
+/// [`waveform`]'s meshes, built: one a loop pass that reaches `seen`. A pure function of its
+/// arguments, which is what makes [`WaveKey`] a complete key for it.
+#[allow(clippy::too_many_arguments)]
+fn wave_meshes(
+    clip: &Clip,
+    source: &Waveform,
+    wave: Wave,
+    area: Rect,
+    axis: TimeAxis,
+    ink: Color32,
+    px: f32,
+    seen: Rect,
+) -> Vec<Mesh> {
     let ppq = f64::from(PPQ);
     let beats_per_px = f64::from(px / axis.beat_w);
     let Some(lp) = clip.loop_ticks().filter(|&lp| lp >= beats_per_px * ppq) else {
-        return;
+        return Vec::new();
     };
     // Pass k's content starts at base + k·loop; pass 0 is the one the clip starts in (at its offset).
     let start = f64::from(clip.start_tick);
     let base = start - (clip.offset_beats * ppq).rem_euclid(lp);
-    let seen = painter.clip_rect();
     let from = axis.tick(seen.left()).max(start);
     let to = axis.tick(seen.right()).min(end_tick(clip));
-    let sound = wave.end().min(lp / ppq);
-    let pass_columns = (sound / beats_per_px).ceil() as usize;
-    if pass_columns == 0 || to <= from {
-        return;
-    }
-    let phase = area.top() - m.floor_px(area.top());
-    let rows = wave_rows(
-        Rect::from_x_y_ranges(0.0..=0.0, phase..=phase + area.height()),
-        source.summary.len() > 1,
-    );
+    let sound = (wave.end() * ppq).min(lp);
+    let rows = wave_rows(area, source.summary.len() > 1);
     let passes =
         ((from - base) / lp).floor().max(0.0) as u64..((to - base) / lp).ceil().max(0.0) as u64;
+    let mut meshes = Vec::new();
     for k in passes {
         let at = base + k as f64 * lp;
-        let lo = ((from.max(at) - at) / ppq).max(0.0);
-        let hi = (to.min(at + sound * ppq) - at) / ppq;
-        if hi <= lo {
+        let (a, b) = (at.max(from), (at + sound).min(to));
+        if b <= a {
             continue;
         }
-        let first = ((lo / beats_per_px).floor() as usize).min(pass_columns);
-        let last = ((hi / beats_per_px).ceil() as usize).min(pass_columns);
-        if last <= first {
-            continue;
-        }
-        let offset = vec2(m.floor_px(axis.x(at)), m.floor_px(area.top()));
-        for chunk in first / WaveCache::CHUNK_COLUMNS..=(last - 1) / WaveCache::CHUNK_COLUMNS {
-            let key = WaveKey::of(
-                source,
-                wave,
-                lp,
-                axis.beat_w,
-                area.height(),
-                phase,
-                ink,
-                px,
-                chunk as u32,
-            );
-            let mesh = cache.wave_mesh(&key, offset, || {
-                let first = chunk * WaveCache::CHUNK_COLUMNS;
-                let width = (pass_columns - first).min(WaveCache::CHUNK_COLUMNS);
-                let span = (
-                    (first as f64 * beats_per_px, beats_per_px),
-                    (first as f32 * px, width),
-                );
-                wave_mesh(source, wave, &rows, span, px, ink)
-            });
-            painter.add(mesh);
-        }
+        let x0 = (axis.x(a) / px).floor() * px;
+        let width = ((axis.x(b) - x0) / px).ceil() as usize;
+        let left = (axis.tick(x0) - at) / ppq;
+        let span = ((left, beats_per_px), (x0, width));
+        meshes.push(wave_mesh(source, wave, &rows, span, px, ink));
     }
-}
-
-/// The loop passes of `clip` the painter's clip rect reaches, grouped for the miniature cache:
-/// the first pass's start tick, the loop, the groups in view and the passes a group holds (fewer
-/// the more events a pass plays, so a group's build stays bounded). `None` without a loop or
-/// with nothing in view.
-fn miniature_groups(
-    clip: &Clip,
-    seen: Rect,
-    axis: TimeAxis,
-) -> Option<(f64, f64, std::ops::Range<u64>, u64)> {
-    let lp = clip.loop_ticks()?;
-    let ppq = f64::from(PPQ);
-    let start = f64::from(clip.start_tick);
-    let base = start - (clip.offset_beats * ppq).rem_euclid(lp);
-    let from = axis.tick(seen.left()).max(start);
-    let to = axis.tick(seen.right()).min(end_tick(clip));
-    if to <= from {
-        return None;
-    }
-    let first = ((from - base) / lp).floor().max(0.0) as u64;
-    let last = ((to - base) / lp).ceil().max(first as f64 + 1.0) as u64;
-    let per_group = (4096 / clip.events.len().max(1)).clamp(1, 16) as u64;
-    Some((
-        base,
-        lp,
-        first / per_group..(last - 1) / per_group + 1,
-        per_group,
-    ))
-}
-
-/// The geometry a miniature's rects are built in: `height` and `beat_w` the miniature's, tick
-/// `base` at x `origin_x`, the miniature's top at `area_top`. A retained group builds with its
-/// group's start as `base` and both origins 0, and is shifted into place when drawn; the live
-/// take and the tests build in place, as the uncached drawing did.
-#[derive(Clone, Copy)]
-struct MiniGeom {
-    height: f32,
-    beat_w: f32,
-    base: f64,
-    origin_x: f32,
-    area_top: f32,
-}
-
-impl MiniGeom {
-    /// Song tick `tick`'s exact x in the build's coordinates.
-    fn x(self, tick: f64) -> f32 {
-        self.origin_x + ((tick - self.base) / f64::from(PPQ)) as f32 * self.beat_w
-    }
-}
-
-/// Which song ticks a miniature build covers: the painter's clip rect's edges as ticks (the build
-/// looks back a longest note from the left one), or an explicit range (a retained group).
-#[derive(Clone, Copy)]
-enum MiniWindow {
-    Seen { left: f64, right: f64, x_right: f32 },
-    Ticks { from: f64, to: f64 },
-}
-
-/// One miniature rect before it is placed: `x` and `right` exact (untruncated) in the build's
-/// coordinates, so placing it — truncating `offset.x + x` to a device pixel — lands where the
-/// uncached drawing landed at any scroll phase, where truncating in the build and again at the
-/// offset lost a pixel. `end` is the pass end a note's bar is cut at; `floor_right` an automation
-/// box's right edge truncating with its left, as the uncached fill's did. `y` is already
-/// truncated, in the build's coordinates (the miniature top's phase is in the key).
-#[derive(Clone, Copy)]
-struct MiniRect {
-    x: f32,
-    right: f32,
-    /// A note bar's width before its pass-end cut, so placing it adds the same width the
-    /// uncached drawing added to the truncated left edge.
-    width: f32,
-    end: f32,
-    y: f32,
-    height: f32,
-    floor_right: bool,
-    ink: Color32,
-}
-
-/// Paints `rect` shifted by `offset`, only where it reaches `seen` when given: a dimmed run
-/// paints its span of a retained group, not the whole group under the clip.
-fn paint_mini_rect(
-    painter: &Painter,
-    rect: MiniRect,
-    offset: Vec2,
-    seen: Option<Rect>,
-    m: &Metrics,
-) {
-    let (left, right) = (offset.x + rect.x, offset.x + rect.right);
-    if let Some(seen) = seen
-        && (right <= seen.left() + 0.001 || left >= seen.right() - 0.001)
-    {
-        return;
-    }
-    let x = m.floor_px(left);
-    let right = if rect.floor_right {
-        m.floor_px(right)
-    } else {
-        (x + rect.width).min(m.floor_px(offset.x + rect.end))
-    };
-    if rect.floor_right && right <= x {
-        return;
-    }
-    let y = offset.y + rect.y;
-    painter.rect_filled(
-        Rect::from_x_y_ranges(x..=right, y..=y + rect.height),
-        0.0,
-        rect.ink,
-    );
-}
-
-/// A notes miniature in `area` in the tint `stops` (dimmed at stop 0), through the retained
-/// cache: the groups in view, each shifted by whole device pixels into place.
-#[allow(clippy::too_many_arguments)]
-fn notes_cached(
-    painter: &Painter,
-    clip: &Clip,
-    steps: bool,
-    area: Rect,
-    axis: TimeAxis,
-    stops: &[Rgba; 3],
-    dim: bool,
-    m: &Metrics,
-    cache: &mut WaveCache,
-) {
-    let Some((base, lp, groups, per_group)) = miniature_groups(clip, painter.clip_rect(), axis)
-    else {
-        return;
-    };
-    let fingerprint = events_fingerprint(clip, false);
-    let ink = ink_hash(
-        stops
-            .iter()
-            .flat_map(|c| [c.r, c.g, c.b, c.a].map(|v| u64::from(v.to_bits())))
-            .chain([u64::from(dim)]),
-    );
-    for group in groups {
-        let rel = (group * per_group) as f64 * lp;
-        let group_tick = base + rel;
-        let key = MiniKey {
-            automation: false,
-            fingerprint,
-            loop_ticks: lp.to_bits(),
-            offset: clip.offset_beats.to_bits(),
-            visible: clip.visible_ticks().to_bits(),
-            group: rel.to_bits(),
-            beat_w: axis.beat_w.to_bits(),
-            height: area.height().to_bits(),
-            top: (area.top() - m.floor_px(area.top())).to_bits(),
-            px: (1.0 / m.ppp()).to_bits(),
-            t: m.t().to_bits(),
-            steps,
-            ink,
-        };
-        let rects = cache.mini(&key, || {
-            // The build looks back a longest note from the group's start, so a note reaching
-            // into the group dedupes the notes under it as the whole miniature's build would.
-            let (px, t) = (1.0 / m.ppp(), m.t());
-            let longest_len = (clip.events.iter())
-                .filter_map(|e| match *e {
-                    Event::Note { len_beats, .. } | Event::Drum { len_beats, .. } => {
-                        Some(len_beats)
-                    }
-                    _ => None,
-                })
-                .fold(0.0_f64, f64::max);
-            let widest = if steps {
-                (2.0 * t).max(0.25 * axis.beat_w)
-            } else {
-                (longest_len as f32 * axis.beat_w).max(2.0 * px)
-            };
-            let longest = widest.min((lp / f64::from(PPQ)) as f32 * axis.beat_w);
-            let start = f64::from(clip.start_tick);
-            let from = (group_tick - f64::from(longest / axis.beat_w) * f64::from(PPQ)).max(start);
-            let to = (group_tick + per_group as f64 * lp).min(end_tick(clip).ceil());
-            let geom = MiniGeom {
-                height: area.height(),
-                beat_w: axis.beat_w,
-                base: group_tick,
-                origin_x: 0.0,
-                area_top: area.top() - m.floor_px(area.top()),
-            };
-            let ink = |velocity: u8| {
-                let t = if dim {
-                    0.0
-                } else {
-                    f32::from(velocity) / 255.0
-                };
-                sample(stops, t).to_color32()
-            };
-            notes_rects(clip, steps, geom, MiniWindow::Ticks { from, to }, ink, m)
-        });
-        let offset = vec2(axis.x(group_tick), m.floor_px(area.top()));
-        let seen = painter.clip_rect();
-        for &rect in rects.iter() {
-            paint_mini_rect(painter, rect, offset, Some(seen), m);
-        }
-    }
-}
-
-/// An automation miniature in `area` in `ink`, through the retained cache, as [`notes_cached`].
-#[allow(clippy::too_many_arguments)]
-fn automation_cached(
-    painter: &Painter,
-    clip: &Clip,
-    area: Rect,
-    axis: TimeAxis,
-    ink: Color32,
-    m: &Metrics,
-    cache: &mut WaveCache,
-) {
-    let Some((base, lp, groups, per_group)) = miniature_groups(clip, painter.clip_rect(), axis)
-    else {
-        return;
-    };
-    let fingerprint = events_fingerprint(clip, true);
-    for group in groups {
-        let rel = (group * per_group) as f64 * lp;
-        let group_tick = base + rel;
-        let key = MiniKey {
-            automation: true,
-            fingerprint,
-            loop_ticks: lp.to_bits(),
-            offset: clip.offset_beats.to_bits(),
-            visible: clip.visible_ticks().to_bits(),
-            group: rel.to_bits(),
-            beat_w: axis.beat_w.to_bits(),
-            height: area.height().to_bits(),
-            top: (area.top() - m.floor_px(area.top())).to_bits(),
-            px: (1.0 / m.ppp()).to_bits(),
-            t: m.t().to_bits(),
-            steps: false,
-            ink: ink_hash([u64::from(ink.r())
-                | u64::from(ink.g()) << 8
-                | u64::from(ink.b()) << 16
-                | u64::from(ink.a()) << 24]),
-        };
-        let rects = cache.mini(&key, || {
-            let start = f64::from(clip.start_tick);
-            let group_end = group_tick + per_group as f64 * lp;
-            let from = group_tick.max(start);
-            let to = group_end.min(end_tick(clip));
-            // A point at the next group's first tick is that group's to draw; the last group's
-            // points past the clip's end draw as they did uncached, clipped by the clip box.
-            let break_at = (group_end < end_tick(clip)).then_some(group_end);
-            let geom = MiniGeom {
-                height: area.height(),
-                beat_w: axis.beat_w,
-                base: group_tick,
-                origin_x: 0.0,
-                area_top: area.top() - m.floor_px(area.top()),
-            };
-            automation_rects(clip, geom, MiniWindow::Ticks { from, to }, break_at, ink, m)
-        });
-        let offset = vec2(axis.x(group_tick), m.floor_px(area.top()));
-        let seen = painter.clip_rect();
-        for &rect in rects.iter() {
-            paint_mini_rect(painter, rect, offset, Some(seen), m);
-        }
-    }
+    meshes
 }
 
 /// The waveform's columns: `width` device-pixel columns (`px` wide) from `x0`, the first at content beat `left` and
@@ -3350,19 +2927,20 @@ pub(crate) fn sample(stops: &[Rgba; 3], t: f32) -> Rgba {
     }
 }
 
-/// The notes (or drum hits, keyed by pad) the clip plays in `window`, every loop pass, as bars t
-/// tall in `geom`: with lo and hi the content's lowest and highest key and p = the miniature's
-/// height / (hi − lo + 2), a key's bar is at y = bottom − t − (key − lo + 1)·p, from the note's
-/// start, max(its length, 2 px) wide (in a step-sequencer drum lane, `steps`, max(2t, a quarter
-/// beat)) and cut at its repeat's end, in the `ink` of its velocity.
-fn notes_rects(
+/// The notes (or drum hits, keyed by pad) the clip plays where the painter's clip rect reaches, every loop pass, as
+/// bars t tall in `area`: with lo and hi the content's lowest and highest key and p = the area's height
+/// / (hi − lo + 2), a key's bar is at y = bottom − t − (key − lo + 1)·p, from the note's start, max(its length, 2 px)
+/// wide (in a step-sequencer drum lane, `steps`, max(2t, a quarter beat)) and cut at its repeat's end, in the `ink` of
+/// its velocity.
+fn notes(
+    painter: &Painter,
     clip: &Clip,
     steps: bool,
-    geom: MiniGeom,
-    window: MiniWindow,
+    area: Rect,
+    axis: TimeAxis,
     ink: impl Fn(u8) -> Color32,
     m: &Metrics,
-) -> Vec<MiniRect> {
+) {
     let note = |event: &Event| match *event {
         Event::Note {
             len_beats,
@@ -3380,8 +2958,8 @@ fn notes_rects(
     };
     let (px, t) = (1.0 / m.ppp(), m.t());
     let width = |len: f64| match steps {
-        true => (2.0 * t).max(0.25 * geom.beat_w),
-        false => (len as f32 * geom.beat_w).max(2.0 * px),
+        true => (2.0 * t).max(0.25 * axis.beat_w),
+        false => (len as f32 * axis.beat_w).max(2.0 * px),
     };
     // Keys from the whole content, so that nothing shifts while the playlist scrolls, and the widest note, in one pass.
     // The widest note's width is the width of the longest note (`width` grows with the length), so the pass
@@ -3391,101 +2969,57 @@ fn notes_rects(
             (lo.min(key), hi.max(key), l.max(len))
         });
     let Some(lp) = clip.loop_ticks().filter(|_| lo <= hi) else {
-        return Vec::new();
+        return;
     };
     let widest = width(longest_len);
+    let seen = painter.clip_rect();
+    // A note that starts before the view reaches into it by its width, at most a loop pass: it is cut at its pass's end.
+    // A held note of a take outgrows the view as it records, and stays drawn while any of it shows (issue #26).
+    let longest = widest.min((lp / f64::from(PPQ)) as f32 * axis.beat_w);
     let start = f64::from(clip.start_tick);
-    let (from, to) = match window {
-        MiniWindow::Seen { left, right, .. } => {
-            // A note that starts before the view reaches into it by its width, at most a loop pass: it is cut at its
-            // pass's end. A held note of a take outgrows the view as it records, and stays drawn while any of it
-            // shows (issue #26).
-            let longest = widest.min((lp / f64::from(PPQ)) as f32 * geom.beat_w);
-            let from = (left - f64::from(longest / geom.beat_w) * f64::from(PPQ)).max(start);
-            (from, right.min(end_tick(clip)).ceil())
-        }
-        MiniWindow::Ticks { from, to } => (from, to),
-    };
-    let p = geom.height / (f32::from(hi - lo) + 2.0);
+    let from = axis.tick(seen.left() - longest).max(start);
+    let to = axis.tick(seen.right()).min(end_tick(clip)).ceil();
+    let p = area.height() / (f32::from(hi - lo) + 2.0);
     let base = start - (clip.offset_beats * f64::from(PPQ)).rem_euclid(lp);
-    let px_ticks = f64::from(px / geom.beat_w) * f64::from(PPQ);
+    let px_ticks = f64::from(px / axis.beat_w) * f64::from(PPQ);
     // Per key, how far right its drawn notes reach. The plays come in time order, so a note that ends there too lies
     // within one already drawn: a dense clip zoomed out draws a few rects a row, not every note.
     let mut drawn = vec![f32::NEG_INFINITY; usize::from(hi - lo) + 1];
-    let mut rects = Vec::new();
     for (tick, event) in clip.plays_to_draw(from as u64, to.max(from) as u64, px_ticks) {
         let Some((len, key, velocity)) = note(event) else {
             continue;
         };
         let tick = tick as f64;
         let end = base + (((tick - base) / lp).floor() + 1.0) * lp;
-        let x = geom.x(tick);
-        let right = (x + width(len)).min(geom.x(end));
+        let x = m.floor_px(axis.x(tick));
+        let right = (x + width(len)).min(m.floor_px(axis.x(end)));
         let reach = &mut drawn[usize::from(key - lo)];
         if right <= *reach {
             continue;
         }
         *reach = right;
-        let y = m
-            .floor_px(geom.area_top + geom.height - t - (f32::from(key) - f32::from(lo) + 1.0) * p);
-        rects.push(MiniRect {
-            x,
-            right,
-            width: width(len),
-            end: geom.x(end),
-            y,
-            height: t,
-            floor_right: false,
-            ink: ink(velocity),
-        });
+        let y = m.floor_px(area.bottom() - t - (f32::from(key) - f32::from(lo) + 1.0) * p);
+        painter.rect_filled(
+            Rect::from_x_y_ranges(x..=right, y..=y + t),
+            0.0,
+            ink(velocity),
+        );
     }
-    rects
 }
 
-/// [`notes_rects`] painted in place, for a take being recorded (its clip changes every frame)
-/// and the tests: the window is the painter's clip rect.
-fn notes(
+/// An automation clip's points where the painter's clip rect reaches, every loop pass, as a stepped area in `area` in
+/// `ink`: from each point (every stored event: the control points and the steps between them) to the next, the last
+/// one a pixel wide, a box from y = bottom − 1 px − value·height down to the bottom; before a pass's first point the
+/// previous point (the pass before's last) holds from the pass start. A pass narrower than a pixel per
+/// [`MAX_PLAYS_A_PIXEL`] points draws nothing, as for the notes.
+fn automation(
     painter: &Painter,
     clip: &Clip,
-    steps: bool,
     area: Rect,
     axis: TimeAxis,
-    ink: impl Fn(u8) -> Color32,
-    m: &Metrics,
-) {
-    let seen = painter.clip_rect();
-    let geom = MiniGeom {
-        height: area.height(),
-        beat_w: axis.beat_w,
-        base: 0.0,
-        origin_x: axis.origin,
-        area_top: area.top(),
-    };
-    let window = MiniWindow::Seen {
-        left: axis.tick(seen.left()),
-        right: axis.tick(seen.right()),
-        x_right: seen.right(),
-    };
-    for rect in notes_rects(clip, steps, geom, window, ink, m) {
-        paint_mini_rect(painter, rect, Vec2::ZERO, None, m);
-    }
-}
-
-/// An automation clip's points in `window`, every loop pass, as a stepped area in `geom` in
-/// `ink`: from each point (every stored event: the control points and the steps between them) to
-/// the next, the last one a pixel wide, a box from y = bottom − 1 px − value·height down to the
-/// bottom; before a pass's first point the previous point (the pass before's last) holds from the
-/// pass start. A pass narrower than a pixel per [`MAX_PLAYS_A_PIXEL`] points draws nothing, as
-/// for the notes. `break_at` stops the points at a tick (a retained group's end: the next group
-/// draws from there).
-fn automation_rects(
-    clip: &Clip,
-    geom: MiniGeom,
-    window: MiniWindow,
-    break_at: Option<f64>,
     ink: Color32,
     m: &Metrics,
-) -> Vec<MiniRect> {
+) {
     let pts: Vec<(f64, f32)> = (clip.events.iter())
         .filter_map(|e| match *e {
             Event::Automation { pos, value, .. } => Some((f64::from(pos), value)),
@@ -3493,39 +3027,28 @@ fn automation_rects(
         })
         .collect();
     let (Some(lp), Some(&(_, last))) = (clip.loop_ticks(), pts.last()) else {
-        return Vec::new();
+        return;
     };
     let px = 1.0 / m.ppp();
-    let px_ticks = f64::from(px / geom.beat_w) * f64::from(PPQ);
+    let px_ticks = f64::from(px / axis.beat_w) * f64::from(PPQ);
     if lp < px_ticks * (pts.len() as f64 / MAX_PLAYS_A_PIXEL).max(1.0) {
-        return Vec::new();
+        return;
     }
     // Pass k's content starts at base + k·loop; pass 0 is the one the clip starts in (at its offset).
     let start = f64::from(clip.start_tick);
     let base = start - (clip.offset_beats * f64::from(PPQ)).rem_euclid(lp);
-    let (from, to, x_right) = match window {
-        MiniWindow::Seen {
-            left,
-            right,
-            x_right,
-        } => (left.max(start), right.min(end_tick(clip)), x_right),
-        MiniWindow::Ticks { from, to } => (from, to, f32::INFINITY),
-    };
-    let bottom = geom.area_top + geom.height;
-    let mut rects = Vec::new();
-    let mut fill = |x0: f32, x1: f32, v: f32| {
-        let top = bottom - px - m.floor_px(v.clamp(0.0, 1.0) * geom.height);
+    let seen = painter.clip_rect();
+    let from = axis.tick(seen.left()).max(start);
+    let to = axis.tick(seen.right()).min(end_tick(clip));
+    let x = |tick: f64| m.floor_px(axis.x(tick));
+    let fill = |x0: f32, x1: f32, v: f32| {
+        let top = area.bottom() - px - m.floor_px(v.clamp(0.0, 1.0) * area.height());
         if x1 > x0 {
-            rects.push(MiniRect {
-                x: x0,
-                right: x1,
-                width: x1 - x0,
-                end: x1,
-                y: top,
-                height: bottom - top,
-                floor_right: true,
+            painter.rect_filled(
+                Rect::from_x_y_ranges(x0..=x1, top..=area.bottom()),
+                0.0,
                 ink,
-            });
+            );
         }
     };
     let passes =
@@ -3535,47 +3058,15 @@ fn automation_rects(
         // The points from the last one at or before the view's left edge.
         let before = pts.partition_point(|p| at + p.0 <= from);
         if before == 0 {
-            fill(geom.x(at), geom.x(at + pts[0].0), last);
+            fill(x(at), x(at + pts[0].0), last);
         }
         for (j, &(pos, v)) in pts.iter().enumerate().skip(before.saturating_sub(1)) {
-            if break_at.is_some_and(|end| at + pos >= end) {
+            let x0 = x(at + pos);
+            if x0 > seen.right() {
                 break;
             }
-            let x0 = geom.x(at + pos);
-            if m.floor_px(x0) > x_right {
-                break;
-            }
-            fill(x0, pts.get(j + 1).map_or(x0 + px, |p| geom.x(at + p.0)), v);
+            fill(x0, pts.get(j + 1).map_or(x0 + px, |p| x(at + p.0)), v);
         }
-    }
-    rects
-}
-
-/// [`automation_rects`] painted in place, for the tests: the window is the painter's clip rect.
-#[cfg(test)]
-fn automation(
-    painter: &Painter,
-    clip: &Clip,
-    area: Rect,
-    axis: TimeAxis,
-    ink: Color32,
-    m: &Metrics,
-) {
-    let seen = painter.clip_rect();
-    let geom = MiniGeom {
-        height: area.height(),
-        beat_w: axis.beat_w,
-        base: 0.0,
-        origin_x: axis.origin,
-        area_top: area.top(),
-    };
-    let window = MiniWindow::Seen {
-        left: axis.tick(seen.left()),
-        right: axis.tick(seen.right()),
-        x_right: seen.right(),
-    };
-    for rect in automation_rects(clip, geom, window, None, ink, m) {
-        paint_mini_rect(painter, rect, Vec2::ZERO, None, m);
     }
 }
 
@@ -6409,178 +5900,33 @@ mod tests {
         });
         let mesh = wave_mesh(&source, wave, &rows, span, 0.5, Color32::WHITE);
         bench("mesh_clone", || mesh.clone().vertices.len());
-        // A retained hit at the offset it was last drawn at: the key check and an Arc clone.
+        // A retained hit: the key check and the clone the painter is handed.
+        let mut lane = Lane::new(LaneKind::Audio);
+        lane.add_clip(0, 16.0);
+        let area = Rect::from_x_y_ranges(100.0..=700.0, 0.0..=48.0);
+        let axis = TimeAxis {
+            origin: 100.0,
+            beat_w: 32.0,
+        };
         let key = WaveKey::of(
+            &lane.clips[0],
             &source,
             wave,
-            16.0 * f64::from(PPQ),
-            32.0,
-            48.0,
-            0.0,
+            area,
+            axis,
             Color32::WHITE,
             0.5,
-            0,
+            Rect::EVERYTHING,
         );
         let mut cache = WaveCache::default();
-        cache.wave_mesh(&key, vec2(100.0, 0.0), || mesh.clone());
+        cache.meshes(&key, || vec![mesh.clone()]);
         bench("cache_hit", || {
             cache
-                .wave_mesh(&key, vec2(100.0, 0.0), || panic!("a hit builds nothing"))
-                .vertices
-                .len()
+                .meshes(&key, || panic!("a hit builds nothing"))
+                .iter()
+                .map(|m| m.vertices.len())
+                .sum()
         });
-        // A retained hit at a new offset each frame (a continuous scroll): one clone-and-shift.
-        let mut at = 100.0;
-        bench("cache_hit_scrolling", || {
-            at -= 0.5;
-            cache
-                .wave_mesh(&key, vec2(at, 0.0), || panic!("a hit builds nothing"))
-                .vertices
-                .len()
-        });
-    }
-
-    /// Cache/GPU round bench (ignored): a playlist miniature painted for 240 frames, still and under
-    /// a continuous scroll of 0.37 pt a frame, through a retained cache as the playlist keeps it.
-    /// Prints mean µs a frame, the cache's hits/misses and the shapes/vertices a frame hands egui.
-    #[test]
-    #[ignore = "bench: run with --ignored --nocapture"]
-    fn bench_miniature_cache_scroll() {
-        use std::time::Instant;
-        let theme = theme_by_id(0);
-        let grid = Rect::from_x_y_ranges(0.0..=600.0, 100.0..=163.0);
-        let frames = 240;
-        let run = |name: &str,
-                   lane: &Lane,
-                   wave: Option<(&Waveform, Wave)>,
-                   scroll: f32,
-                   cache: &mut WaveCache| {
-            let (mut shapes, mut vertices) = (0usize, 0usize);
-            let at = Instant::now();
-            for i in 0..frames {
-                cache.begin_frame();
-                let axis = TimeAxis {
-                    origin: 100.0 - scroll * i as f32,
-                    beat_w: 32.0,
-                };
-                let (painted, _) = paint_cached(
-                    lane,
-                    wave,
-                    Look::default(),
-                    &theme,
-                    grid,
-                    axis,
-                    &m1(),
-                    cache,
-                );
-                shapes = painted.len();
-                vertices = painted
-                    .iter()
-                    .map(|s| match s {
-                        egui::Shape::Mesh(mesh) => mesh.vertices.len(),
-                        _ => 4,
-                    })
-                    .sum();
-            }
-            println!(
-                "BENCH {name}: {:.1} us/frame hits={} misses={} shapes={shapes} vertices~{vertices}",
-                at.elapsed().as_secs_f64() * 1e6 / frames as f64,
-                cache.hits,
-                cache.misses,
-            );
-        };
-        // One stereo audio clip, an 8 s sample looped over 64 beats.
-        let sample_frames = 44_100 * 8;
-        let chan = |seed: u32| -> Arc<[f32]> {
-            let mut s = seed;
-            (0..sample_frames)
-                .map(|_| {
-                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    (s >> 9) as f32 / (1 << 23) as f32 - 1.0
-                })
-                .collect::<Vec<_>>()
-                .into()
-        };
-        let source = Waveform::new(Arc::new(SampleData {
-            sample_rate: 44_100,
-            left: chan(1),
-            right: Some(chan(2)),
-            ..Default::default()
-        }));
-        let wave = Wave {
-            frames: sample_frames,
-            per_beat: 22_050.0,
-            reversed: false,
-        };
-        let mut audio = Lane::new(LaneKind::Audio);
-        let clip = audio.add_clip(0, 16.0);
-        clip.visible_len_beats = 64.0;
-        clip.file.sample = Some(Box::default());
-        run(
-            "wave_still",
-            &audio,
-            Some((&source, wave)),
-            0.0,
-            &mut WaveCache::default(),
-        );
-        run(
-            "wave_scroll",
-            &audio,
-            Some((&source, wave)),
-            0.37,
-            &mut WaveCache::default(),
-        );
-        // A dense notes clip: 2 000 notes in a 4-beat loop shown over 32 beats.
-        let mut notes = Lane::new(LaneKind::Notes);
-        let clip = notes.add_clip(0, 4.0);
-        clip.visible_len_beats = 32.0;
-        clip.events = (0..2000)
-            .map(|i| Event::Note {
-                pos: (i * 37 % 512) as u32,
-                len_beats: 0.25,
-                key: 36 + (i % 48) as u8,
-                velocity: 100,
-                pan: Event::DEFAULT_PAN,
-                slide: false,
-            })
-            .collect();
-        clip.events.sort_by_key(|e| match e {
-            Event::Note { pos, .. } => *pos,
-            _ => 0,
-        });
-        run("notes_still", &notes, None, 0.0, &mut WaveCache::default());
-        run(
-            "notes_scroll",
-            &notes,
-            None,
-            0.37,
-            &mut WaveCache::default(),
-        );
-        // A dense automation clip: 1 000 points in a 4-beat loop shown over 32 beats.
-        let mut automation = Lane::new(LaneKind::Automation);
-        let clip = automation.add_clip(0, 4.0);
-        clip.visible_len_beats = 32.0;
-        clip.events = (0..1000)
-            .map(|i| Event::Automation {
-                pos: (i * 512 / 1000) as u32,
-                value: (i % 100) as f32 / 100.0,
-                control: true,
-            })
-            .collect();
-        run(
-            "automation_still",
-            &automation,
-            None,
-            0.0,
-            &mut WaveCache::default(),
-        );
-        run(
-            "automation_scroll",
-            &automation,
-            None,
-            0.37,
-            &mut WaveCache::default(),
-        );
     }
 
     #[test]
@@ -6628,22 +5974,21 @@ mod tests {
             )
             .0
         };
-        // First paint builds the pass's one chunk (the second pass reuses it), the second paint
-        // is the retained miniature: same quads, no rebuild.
+        // First paint builds, the second is the retained miniature: same quads, one hit, no rebuild.
         let first = paint(&lane, &source, wave, Look::default(), AXIS, &mut cache);
-        assert_eq!((cache.hits, cache.misses), (1, 3));
+        assert_eq!((cache.hits, cache.misses), (0, 1));
         let again = paint(&lane, &source, wave, Look::default(), AXIS, &mut cache);
-        assert_eq!((cache.hits, cache.misses), (5, 3));
+        assert_eq!((cache.hits, cache.misses), (1, 1));
         assert_eq!(quads(&again), quads(&first));
         // A frame that draws it again keeps it; two frames without it drop it.
         cache.begin_frame();
         let _ = paint(&lane, &source, wave, Look::default(), AXIS, &mut cache);
-        assert_eq!((cache.hits, cache.misses), (9, 3));
+        assert_eq!((cache.hits, cache.misses), (2, 1));
         cache.begin_frame();
         cache.begin_frame();
-        assert!(cache.wave.is_empty(), "undrawn entries are dropped");
+        assert!(cache.entries.is_empty(), "undrawn entries are dropped");
         let _ = paint(&lane, &source, wave, Look::default(), AXIS, &mut cache);
-        assert_eq!((cache.hits, cache.misses), (10, 6));
+        assert_eq!((cache.hits, cache.misses), (2, 2));
         // Every change the key names rebuilds, and each rebuild draws what a fresh cache draws.
         let fresh = |lane: &Lane, source: &Waveform, wave: Wave, look: Look, axis: TimeAxis| {
             quads(&paint(
@@ -6655,24 +6000,17 @@ mod tests {
                 &mut WaveCache::default(),
             ))
         };
-        let mut check = |lane: &Lane,
-                         source: &Waveform,
-                         wave: Wave,
-                         look: Look,
-                         axis: TimeAxis,
-                         rebuilds: u64| {
-            let misses = cache.misses;
+        let mut check = |lane: &Lane, source: &Waveform, wave: Wave, look: Look, axis: TimeAxis| {
+            let (hits, misses) = (cache.hits, cache.misses);
             let shapes = paint(lane, source, wave, look, axis, &mut cache);
             assert_eq!(
-                cache.misses,
-                misses + rebuilds,
-                "a changed key misses, a scroll hits"
+                (cache.hits, cache.misses),
+                (hits, misses + 1),
+                "a changed key misses"
             );
             assert_eq!(quads(&shapes), fresh(lane, source, wave, look, axis));
         };
-        // What the key no longer names is a hit, drawn shifted: a scroll (the continuous-scroll
-        // follow moves the origin every frame), the clip moved, its offset into the content and
-        // a longer showing. Each draws what a fresh cache draws there, vertex for vertex.
+        // Scroll and zoom.
         check(
             &lane,
             &source,
@@ -6682,21 +6020,7 @@ mod tests {
                 origin: 99.0,
                 ..AXIS
             },
-            0,
         );
-        // A fractional scroll too: the columns shift by whole pixels with the clip box.
-        check(
-            &lane,
-            &source,
-            wave,
-            Look::default(),
-            TimeAxis {
-                origin: 99.37,
-                ..AXIS
-            },
-            0,
-        );
-        // Zoom rebuilds.
         check(
             &lane,
             &source,
@@ -6706,7 +6030,6 @@ mod tests {
                 beat_w: 64.0,
                 ..AXIS
             },
-            3,
         );
         // Dimmed: another ink.
         check(
@@ -6718,7 +6041,6 @@ mod tests {
                 ..Look::default()
             },
             AXIS,
-            3,
         );
         // Tempo, Speed or stretch: another frames-a-beat. REV: mirrored.
         check(
@@ -6730,7 +6052,6 @@ mod tests {
             },
             Look::default(),
             AXIS,
-            1,
         );
         check(
             &lane,
@@ -6741,192 +6062,19 @@ mod tests {
             },
             Look::default(),
             AXIS,
-            1,
         );
         // The same samples decoded again: a new Arc is a new sample to the key.
-        check(&lane, &data(), wave, Look::default(), AXIS, 1);
-        // The clip moved: a hit, shifted. Its offset and a longer showing rebuild the notes and
-        // automation groups (their keys name them) but not the waveform chunk.
+        check(&lane, &data(), wave, Look::default(), AXIS);
+        // The clip moved, and its offset into the content.
         let mut moved = lane.clone();
         moved.clips[0].start_tick = 128;
-        check(&moved, &source, wave, Look::default(), AXIS, 0);
+        check(&moved, &source, wave, Look::default(), AXIS);
         let mut offset = lane.clone();
         offset.clips[0].offset_beats = 1.0;
-        check(&offset, &source, wave, Look::default(), AXIS, 2);
+        check(&offset, &source, wave, Look::default(), AXIS);
         let mut longer = lane.clone();
         longer.clips[0].visible_len_beats = 6.0;
-        check(&longer, &source, wave, Look::default(), AXIS, 2);
-    }
-
-    #[test]
-    fn the_miniature_caches_cap_hard_at_insert() {
-        // Chunks and groups past the cap evict at insert, not at the next frame's begin: the
-        // retained total never passes the cap, however much one frame draws. (The old wave cache
-        // checked only in begin_frame and held 2.2× its cap under a dense scroll.)
-        let source = Waveform::new(Arc::new(SampleData {
-            sample_rate: 8000,
-            left: vec![0.5; 128].into(),
-            right: None,
-            ..Default::default()
-        }));
-        let wave = Wave {
-            frames: 128,
-            per_beat: 64.0,
-            reversed: false,
-        };
-        let mut cache = WaveCache::default();
-        // One chunk of 4 096 columns is 16 384 vertices, 32 768 counted with its placed copy:
-        // sixteen of them are the cap, so the seventeenth evicts the oldest.
-        for chunk in 0..40 {
-            let key = WaveKey::of(
-                &source,
-                wave,
-                512.0,
-                32.0,
-                48.0,
-                0.0,
-                Color32::WHITE,
-                1.0,
-                chunk,
-            );
-            cache.wave_mesh(&key, vec2(0.0, 0.0), || {
-                let mut mesh = Mesh::default();
-                mesh.vertices.resize(
-                    16_384,
-                    egui::epaint::Vertex {
-                        pos: Pos2::ZERO,
-                        uv: Pos2::ZERO,
-                        color: Color32::WHITE,
-                    },
-                );
-                mesh
-            });
-            let total: usize = cache.wave.iter().map(|e| e.mesh.vertices.len() * 2).sum();
-            assert!(total <= WaveCache::MAX_VERTICES, "{total} over the cap");
-        }
-        assert_eq!(cache.wave.len(), 16);
-        // A chunk larger than the cap is drawn but not retained.
-        let key = WaveKey::of(
-            &source,
-            wave,
-            512.0,
-            32.0,
-            48.0,
-            0.0,
-            Color32::WHITE,
-            1.0,
-            99,
-        );
-        cache.wave_mesh(&key, vec2(0.0, 0.0), || {
-            let mut mesh = Mesh::default();
-            mesh.vertices.resize(
-                WaveCache::MAX_VERTICES,
-                egui::epaint::Vertex {
-                    pos: Pos2::ZERO,
-                    uv: Pos2::ZERO,
-                    color: Color32::WHITE,
-                },
-            );
-            mesh
-        });
-        assert_eq!(cache.wave.len(), 16, "the oversize chunk was not kept");
-        // Rects likewise.
-        let lane = notes_lane(4.0);
-        for group in 0..40 {
-            let key = MiniKey {
-                automation: false,
-                fingerprint: events_fingerprint(&lane.clips[0], false),
-                loop_ticks: 512.0_f64.to_bits(),
-                offset: 0.0_f64.to_bits(),
-                visible: 512.0_f64.to_bits(),
-                group: (group as f64 * 512.0).to_bits(),
-                beat_w: 32.0_f32.to_bits(),
-                height: 25.6_f32.to_bits(),
-                top: 0.0_f32.to_bits(),
-                px: 1.0_f32.to_bits(),
-                t: 2.0_f32.to_bits(),
-                steps: false,
-                ink: [0, 0],
-            };
-            cache.mini(&key, || {
-                vec![
-                    MiniRect {
-                        x: 0.0,
-                        right: 1.0,
-                        width: 1.0,
-                        end: 1.0,
-                        y: 0.0,
-                        height: 1.0,
-                        floor_right: false,
-                        ink: Color32::WHITE,
-                    };
-                    4096
-                ]
-            });
-            let total: usize = cache.mini.iter().map(|e| e.rects.len()).sum();
-            assert!(total <= WaveCache::MAX_RECTS, "{total} over the cap");
-        }
-        assert_eq!(cache.mini.len(), 16);
-    }
-
-    #[test]
-    fn notes_and_automation_miniatures_are_retained_through_a_scroll() {
-        // A notes clip and an automation clip shown over 8 beats, painted through a retained
-        // cache as the playlist keeps it: the second frame and a scrolled frame are hits drawing
-        // what a fresh cache draws, and editing a note or a point rebuilds.
-        let theme = theme_by_id(0);
-        let grid = Rect::from_x_y_ranges(0.0..=600.0, 100.0..=163.0);
-        let paint = |lane: &Lane, axis: TimeAxis, cache: &mut WaveCache| {
-            cache.begin_frame();
-            paint_cached(
-                lane,
-                None,
-                Look::default(),
-                &theme,
-                grid,
-                axis,
-                &m1(),
-                cache,
-            )
-            .0
-        };
-        let rects = |shapes: &[egui::Shape]| -> Vec<(Rect, Color32)> {
-            shapes
-                .iter()
-                .filter_map(|s| match s {
-                    egui::Shape::Rect(r) => Some((r.rect, r.fill)),
-                    _ => None,
-                })
-                .collect()
-        };
-        for lane in [notes_lane(8.0), automation_lane("Level", "")] {
-            let mut cache = WaveCache::default();
-            let first = paint(&lane, AXIS, &mut cache);
-            assert!(cache.misses > 0, "the first frame builds");
-            let misses = cache.misses;
-            let again = paint(&lane, AXIS, &mut cache);
-            assert_eq!(cache.misses, misses, "a still frame is a hit");
-            assert_eq!(rects(&again), rects(&first));
-            // A continuous scroll's fractional origin: still a hit, shifted by whole pixels,
-            // and the same rects a fresh cache draws at that origin.
-            let scrolled_axis = TimeAxis {
-                origin: AXIS.origin - 0.37,
-                ..AXIS
-            };
-            let scrolled = paint(&lane, scrolled_axis, &mut cache);
-            assert_eq!(cache.misses, misses, "a scroll is a hit");
-            let fresh = paint(&lane, scrolled_axis, &mut WaveCache::default());
-            assert_eq!(rects(&scrolled), rects(&fresh));
-            // Editing the content rebuilds.
-            let mut edited = lane.clone();
-            match &mut edited.clips[0].events[0] {
-                Event::Note { key, .. } => *key += 1,
-                Event::Automation { value, .. } => *value = 0.25,
-                _ => panic!("the miniature's first event"),
-            }
-            let _ = paint(&edited, AXIS, &mut cache);
-            assert!(cache.misses > misses, "an edit rebuilds");
-        }
+        check(&longer, &source, wave, Look::default(), AXIS);
     }
 
     #[test]

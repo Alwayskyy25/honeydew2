@@ -626,18 +626,10 @@ impl MainScreen {
         );
         let row_h = self.row_h(m);
         let axis = self.axis(grid.left(), m);
-        // The ruler row is a `background` panel over the full width; the time ruler starts at the grid
-        // and fills its own part ([`timeline::ruler`]), so only the strip left of the grid is filled
-        // here — the marks part was filled twice, a full-width overdraw every frame. A translucent
-        // background (no theme makes one: its alpha is dropped) keeps the old double fill.
+        // The ruler row is a `background` panel over the full width; the time ruler starts at the grid.
         let marks = ruler_area.with_min_x(grid.left());
-        let strip = if c.background.a >= 1.0 {
-            ruler_area.with_max_x(grid.left())
-        } else {
-            ruler_area
-        };
         ui.painter()
-            .rect_filled(strip, 0.0, c.background.to_color32());
+            .rect_filled(ruler_area, 0.0, c.background.to_color32());
         timeline::ruler(
             ui.painter(),
             marks,
@@ -2509,24 +2501,8 @@ fn paint_track_rows(
         };
         let from = lane.left().max(axis.x(0.0));
         painter.rect_filled(lane.with_min_x(from), 0.0, fill.to_color32());
-        if c.background.a < 1.0 {
-            // A translucent background (no theme makes one) is not its own cover: the lines keep
-            // to each row, as they were drawn before they were merged into one rect a line.
-            for &(x, w) in &lines {
-                let line = Rect::from_x_y_ranges(x..=x + w, lane.y_range());
-                grid_painter.rect_filled(line, 0.0, bg);
-            }
-        }
-    }
-    if c.background.a >= 1.0 {
-        // One rect a line over the whole grid, not one a line a row: the line is opaque
-        // `background`, so where it crosses a row's 1-px gap, the empty area under the rows or
-        // the part left of beat 0 it paints `background` over `background`, and over a lane it
-        // paints the segment that row's own line painted — the same pixels, lines × rows fewer
-        // shapes. A dragged row floating over its neighbours keeps its lines the same way: every
-        // row's lines are the same rects in the same colour, whichever row lies on top.
         for &(x, w) in &lines {
-            let line = Rect::from_x_y_ranges(x..=x + w, rect.y_range());
+            let line = Rect::from_x_y_ranges(x..=x + w, lane.y_range());
             grid_painter.rect_filled(line, 0.0, bg);
         }
     }
@@ -3728,13 +3704,11 @@ mod tests {
         let mut rig = Rig::new(song_with_a_clip());
         let f = rig.frame(vec![]);
         let bg = theme_by_id(0).colors.background.to_color32();
-        // One rect a line over the whole grid now, not one a line a row: the same marks, taller.
         let mut lines: Vec<(f32, f32)> = (f.shapes.iter())
             .filter_map(|s| match &s.shape {
                 egui::Shape::Rect(r)
-                    if r.rect.top() == TOP
-                        && r.rect.height() > 63.0
-                        && r.rect.width() <= 4.0
+                    if (r.rect.top() - TOP - 64.0).abs() < 1e-3
+                        && (r.rect.height() - 63.0).abs() < 1e-3
                         && r.fill == bg =>
                 {
                     Some((r.rect.left(), r.rect.width()))
@@ -3781,10 +3755,7 @@ mod tests {
         let mut lines: Vec<(f32, f32)> = (out.shapes.iter())
             .filter_map(|s| match &s.shape {
                 egui::Shape::Rect(r)
-                    if r.rect.top() == 48.0
-                        && r.rect.height() == 332.0
-                        && r.rect.width() <= 4.0
-                        && r.fill == bg =>
+                    if r.rect.top() == 112.0 && r.rect.height() == 63.5 && r.fill == bg =>
                 {
                     Some((r.rect.left(), r.rect.width()))
                 }
@@ -3804,16 +3775,6 @@ mod tests {
             (200.5, 2.0),
         ];
         assert_eq!(lines[..9], want);
-        // The whole painting is the background, a lane a row and a rect a line: before the merge
-        // it was a rect a line a row (here, three times the lines).
-        let shapes = out
-            .shapes
-            .iter()
-            .filter(|s| {
-                !matches!(&s.shape, egui::Shape::Rect(r) if r.fill == Color32::TRANSPARENT && r.stroke.width == 0.0)
-            })
-            .count();
-        assert_eq!(shapes, 1 + tracks.len() + lines.len());
     }
 
     /// The light outlines (a stroke t + 1 px = 3 px wide on its middle) the frame drew.
@@ -6730,11 +6691,10 @@ mod tests {
         assert_eq!(f.grid_left, 48.0 + 2.0);
         let c = theme_colors();
         let rects = rects(&f);
-        // The ruler row is a `background` panel over the full width: the strip left of the grid
-        // filled here, the time ruler's own fill, `background` too, from the grid on — together
-        // the full width, filled once.
+        // The ruler row is a `background` panel over the full width; the time ruler's fill, `background` too, starts
+        // at the grid.
         assert!(rects.contains(&(
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(50.0, TOP)),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1170.0, TOP)),
             c.background.to_color32()
         )));
         assert!(rects.contains(&(

@@ -80,13 +80,14 @@ pub(super) fn bounded(peak: f32) -> f32 {
 
 /// The module's latest meter, which the rack posts in egui temp data before it draws the panel
 /// ([`super::meter_id`]); `None` outside a rack or without a running stream. While there is one, the next
-/// frame comes in 50 ms, paced by the governor: audio can change with no input to repaint for (a held note while stopped), and a meter at
+/// frame comes within 50 ms: audio can change with no input to repaint for (a held note while stopped), and a meter at
 /// rest asks for no frame of its own.
 pub(super) fn live_meter(ui: &Ui, instance_id: i32) -> Option<MeterSnapshot> {
     let at = super::meter_id(ui, instance_id);
     let meter = ui.data(|d| d.get_temp(at));
     if meter.is_some() {
-        crate::ui::request_repaint_after_paced(ui.ctx(), std::time::Duration::from_millis(50));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
     }
     meter
 }
