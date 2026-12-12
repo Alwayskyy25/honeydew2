@@ -117,7 +117,11 @@ pub fn estimated_secs(song: &Song, range: RenderRange) -> f64 {
     let (start, end) = ticks(song, range);
     let mut bare = song.clone();
     for channel in &mut bare.channels {
-        channel.rack.modules.clear();
+        // Half Time stays: it scales the transport, so the estimate plays as long as the render.
+        channel
+            .rack
+            .modules
+            .retain(|module| module.type_id == honeydew_audio::half_time::HALF_TIME);
     }
     let secs = engine(&bare, &SampleCache::default(), RATE, start)
         .map(|engine| engine.frames_to_tick(end as u64) / f64::from(RATE));
