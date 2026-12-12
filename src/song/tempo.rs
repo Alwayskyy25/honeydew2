@@ -33,17 +33,22 @@ pub fn tempo_value(bpm: f64) -> f32 {
 
 impl Song {
     /// The rate the transport runs at for the song's Half Time modules: the slowest Speed of the
-    /// enabled ones (2/3, 1/2 or 1/4), 1.0 with none enabled. An enabled Half Time slows the whole
+    /// enabled ones (the continuous knob, 1/4 to 1.0), 1.0 with none enabled. An enabled Half Time slows the whole
     /// song and its playhead at its Speed instead of only its channel; its own processor stands
     /// still in the engine, so the song slows once. The engine follows the live params (a knob, an
     /// automation lane, a Modulator); this reads the saved ones, for the drawn playhead.
     pub fn half_time_rate(&self) -> f64 {
-        use honeydew_audio::half_time::{HALF_TIME, SPEED, speed};
+        use honeydew_audio::half_time::{HALF_TIME, RATE, SPEED, rate, speed};
         (self.channels.iter())
             .flat_map(|channel| &channel.rack.modules)
             .filter(|module| module.type_id == HALF_TIME)
             .filter(|module| module.params.first().is_some_and(|enable| *enable >= 0.5))
-            .map(|module| speed(module.params.get(SPEED).copied().unwrap_or(0.5)))
+            .map(|module| {
+                module.params.get(RATE).map_or_else(
+                    || speed(module.params.get(SPEED).copied().unwrap_or(0.5)),
+                    |v| rate(*v),
+                )
+            })
             .fold(1.0, f64::min)
     }
 
@@ -141,18 +146,22 @@ mod tests {
 
     #[test]
     fn half_time_rate_is_the_slowest_enabled_speed() {
-        use honeydew_audio::half_time::{HALF_TIME, SPEED};
+        use honeydew_audio::half_time::{HALF_TIME, RATE, rate_value};
         let mut song = Song::default();
         assert_eq!(song.half_time_rate(), 1.0);
         let rack = &mut song.channels[0].rack;
         let slow = rack.add(HALF_TIME);
-        rack.get_mut(slow).unwrap().params[SPEED] = 1.0; // 1/4, enabled by default
+        rack.get_mut(slow).unwrap().params[RATE] = 0.0; // 1/4, enabled by default
         let faster = rack.add(HALF_TIME);
-        rack.get_mut(faster).unwrap().params[SPEED] = 0.0; // 2/3
+        rack.get_mut(faster).unwrap().params[RATE] = rate_value(2.0 / 3.0);
         assert_eq!(song.half_time_rate(), 0.25);
         song.channels[0].rack.get_mut(slow).unwrap().params[0] = 0.0;
-        assert_eq!(song.half_time_rate(), 2.0 / 3.0);
+        assert!((song.half_time_rate() - 2.0 / 3.0).abs() < 1e-6);
         song.channels[0].rack.get_mut(faster).unwrap().params[0] = 0.0;
+        assert_eq!(song.half_time_rate(), 1.0);
+        // The knob fully clockwise is normal speed even while enabled.
+        let module = song.channels[0].rack.get_mut(faster).unwrap();
+        (module.params[0], module.params[RATE]) = (1.0, 1.0);
         assert_eq!(song.half_time_rate(), 1.0);
     }
 

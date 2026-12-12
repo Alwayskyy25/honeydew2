@@ -836,7 +836,18 @@ impl SongAudioEngine {
         }
         // A Half Time's Enable or Speed: the transport takes its rate from the next frame, at the
         // same beat, so toggling it while playing slows or releases the playhead where it stands.
-        if matches!(index, 0 | 4) && self.half_time.contains(&(channel, instance_id)) {
+        // Turning the Speed knob down slowly, or automating it, ramps the rate the same way. An
+        // older song's automation on the stepped Speed (param 4) drives the knob to its rate.
+        if matches!(index, 0 | 4 | 6) && self.half_time.contains(&(channel, instance_id)) {
+            if index == 4 {
+                use honeydew_audio::half_time::{RATE, rate_value, speed};
+                let knob = AutomationTarget {
+                    channel,
+                    instance_id,
+                    parameter_index: RATE as i32,
+                };
+                let _ = self.audio.set_target(knob, rate_value(speed(value)));
+            }
             self.refresh_half_rate();
         }
         if instance_id != 0 {
@@ -2107,11 +2118,15 @@ impl SongAudioEngine {
     /// The Half Time rate from the modules' live Enable and Speed: the slowest enabled one's
     /// Speed, 1.0 with none enabled. A change retimes the transport where it stands.
     fn refresh_half_rate(&mut self) {
-        use honeydew_audio::half_time::{SPEED, speed};
+        use honeydew_audio::half_time::{RATE, SPEED, rate, speed};
         let rate = (self.half_time.iter())
             .filter_map(|&(channel, id)| self.audio.effect(channel, id))
             .filter(|effect| effect.parameter(0).is_some_and(|enable| enable >= 0.5))
-            .map(|effect| speed(effect.parameter(SPEED).unwrap_or(0.5)))
+            .map(|effect| {
+                effect
+                    .parameter(RATE)
+                    .map_or_else(|| speed(effect.parameter(SPEED).unwrap_or(0.5)), rate)
+            })
             .fold(1.0, f64::min);
         if rate == self.half_rate {
             return;
@@ -2170,7 +2185,7 @@ impl SongAudioEngine {
     /// tick past any frame.
     // ponytail: a Modulator on the tempo or a Half Time is not counted; walk its curve too if one ever drives it.
     pub fn frames_to_tick(&self, tick: u64) -> f64 {
-        use honeydew_audio::half_time::{SPEED, speed};
+        use honeydew_audio::half_time::{RATE, SPEED, rate, speed};
         let beat = tick as f64 / f64::from(PPQ);
         let Ok(end) = beat_frame(beat, self.sample_rate, self.built_bpm) else {
             return f64::INFINITY;
@@ -2179,20 +2194,22 @@ impl SongAudioEngine {
         // The base tempo and the Half Time modules' (Enable, Speed) as they stand, then as the
         // automation on the way sets them.
         let mut base = f64::from(self.tempo_bpm) / self.half_rate;
-        let mut half: Vec<(bool, f32)> = (self.half_time.iter())
+        // Each module's (enabled, rate): the continuous knob's rate, an older save's stepped
+        // Speed where the knob is absent.
+        let mut half: Vec<(bool, f64)> = (self.half_time.iter())
             .map(|&(channel, id)| {
                 let effect = self.audio.effect(channel, id);
                 let param = |index: usize| effect.and_then(|e| e.parameter(index));
                 (
                     param(0).is_some_and(|enable| enable >= 0.5),
-                    param(SPEED).unwrap_or(0.5),
+                    param(RATE).map_or_else(|| speed(param(SPEED).unwrap_or(0.5)), rate),
                 )
             })
             .collect();
-        let rate = |half: &[(bool, f32)]| {
+        let slowest = |half: &[(bool, f64)]| {
             half.iter()
                 .filter(|(enabled, _)| *enabled)
-                .map(|(_, value)| speed(*value))
+                .map(|(_, value)| *value)
                 .fold(1.0, f64::min)
         };
         let (mut at, mut frames) = (self.frame as f64 + self.phase, 0.0);
@@ -2209,7 +2226,7 @@ impl SongAudioEngine {
                 continue;
             };
             let tempo = event.channel == 0 && instance_id == 0 && index == TEMPO_PARAM;
-            let half_at = (matches!(index, 0 | 4))
+            let half_at = (matches!(index, 0 | 4 | 6))
                 .then(|| {
                     self.half_time
                         .iter()
@@ -2221,7 +2238,7 @@ impl SongAudioEngine {
             }
             let frame = event.frame as f64;
             if frame > at {
-                frames += (frame - at) * built / (base * rate(&half));
+                frames += (frame - at) * built / (base * slowest(&half));
                 at = frame;
             }
             if tempo {
@@ -2229,12 +2246,15 @@ impl SongAudioEngine {
             } else if let Some(at_half) = half_at {
                 if index == 0 {
                     half[at_half].0 = value >= 0.5;
+                } else if index == 4 {
+                    // An older song's stepped Speed automation.
+                    half[at_half].1 = speed(value);
                 } else {
-                    half[at_half].1 = value;
+                    half[at_half].1 = rate(value);
                 }
             }
         }
-        frames + (end as f64 - at).max(0.0) * built / (base * rate(&half))
+        frames + (end as f64 - at).max(0.0) * built / (base * slowest(&half))
     }
 
     /// Moves the transport on by `frames` output frames.
@@ -3208,6 +3228,92 @@ mod tests {
         assert_eq!((engine.frame, engine.tempo_bpm), (84_000, 120.0));
         engine.render(&mut output, 2);
         assert_eq!(engine.frame, 132_000);
+    }
+
+    /// The Speed knob turned down slowly while playing, and automated from normal to slow:
+    /// the transport rate follows it smoothly, the position never jumps, and an export's
+    /// length (`frames_to_tick`) counts the ramp.
+    #[test]
+    fn half_time_speed_knob_ramps_smoothly_from_normal_to_slow() {
+        use crate::song::{AutomationTarget, Lane, LaneKind};
+        use honeydew_audio::half_time::{HALF_TIME, RATE};
+        let mut song = Song {
+            tempo_bpm: 120.0,
+            ..Song::default()
+        };
+        song.add_channel(ChannelKind::Synth(SynthKind::MiniSynth));
+        song.channels[1].lanes[0].add_clip(0, 64.0);
+        let id = song.channels[0].rack.add(HALF_TIME);
+        // Enabled, knob fully clockwise: normal speed.
+        song.channels[0].rack.get_mut(id).unwrap().params[RATE] = 1.0;
+        let mut engine = SongAudioEngine::new(&song, 48_000.0).unwrap();
+        assert_eq!(engine.tempo_bpm, 120.0);
+        engine.play();
+        let mut output = vec![0.0; 48_000 * 2];
+        // Turn the knob down in steps, a second each: 100 % → ~71 % → 50 % → ~35 % → 25 %.
+        let mut moved = Vec::new();
+        for knob in [1.0, 0.75, 0.5, 0.25, 0.0] {
+            let before = engine.frame;
+            engine.set_param(0, id, RATE as i32, knob);
+            assert_eq!(engine.frame, before, "turning the knob never jumps");
+            engine.render(&mut output, 2);
+            moved.push(engine.frame - before);
+        }
+        assert_eq!(moved[0], 48_000, "normal");
+        assert_eq!(moved[2], 24_000, "half");
+        assert_eq!(moved[4], 12_000, "quarter");
+        assert!(
+            moved.windows(2).all(|pair| pair[0] > pair[1]),
+            "each step slower than the last: {moved:?}"
+        );
+        // Back up to normal from where it stands.
+        let before = engine.frame;
+        engine.set_param(0, id, RATE as i32, 1.0);
+        assert_eq!((engine.frame, engine.tempo_bpm), (before, 120.0));
+
+        // Automation: the knob ramps 100 % → 25 % over the first 4 beats. An export of those
+        // beats takes longer than normal (96,000 frames) and less than all-quarter (384,000),
+        // and playback's tempo falls smoothly along the ramp.
+        let mut automated = song.clone();
+        let mut lane = Lane::new(LaneKind::Automation);
+        lane.target = Some(AutomationTarget {
+            instance_id: id,
+            param: RATE as i32,
+        });
+        let clip = lane.add_clip(0, 8.0);
+        clip.events = vec![
+            Event::Automation {
+                pos: 0,
+                value: 1.0,
+                control: true,
+            },
+            Event::Automation {
+                pos: 4 * PPQ,
+                value: 0.0,
+                control: true,
+            },
+        ];
+        automated.channels[0].lanes.push(lane);
+        let mut engine = SongAudioEngine::new(&automated, 48_000.0).unwrap();
+        let frames = engine.frames_to_tick(u64::from(4 * PPQ));
+        assert!(
+            (96_000.0..384_000.0).contains(&frames),
+            "export counts the ramp: {frames}"
+        );
+        engine.play();
+        let mut tempos = Vec::new();
+        for _ in 0..8 {
+            engine.render(&mut output[..48_000], 2);
+            tempos.push(engine.tempo_bpm);
+        }
+        assert!(
+            tempos.windows(2).all(|pair| pair[0] >= pair[1]),
+            "tempo only falls along the ramp: {tempos:?}"
+        );
+        assert!(
+            tempos[0] < 120.0 && *tempos.last().unwrap() <= 35.0,
+            "{tempos:?}"
+        );
     }
 
     /// Chase notes (PR #199): every loop wrap starts the note spanning the loop start, but only the first replays the

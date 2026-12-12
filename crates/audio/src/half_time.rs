@@ -8,8 +8,12 @@
 //! - Length `round(7v)` of [`LENGTHS`]: 1/16 bar to 8 bars, in bars of four beats. It was param 1 before (`round(3v)`
 //!   of 1/4 bar to 2 bars), which [`upgrade`] reads into it from an older save; the effect ignores param 1 now.
 //! - Mix `v`: `dry + v·(wet − dry)`.
-//! - Speed `round(2v)` of [`SPEEDS`]: 2/3 (a 1.5× slow down), 1/2 or 1/4.
+//! - Speed `round(2v)` of [`SPEEDS`]: 2/3 (a 1.5× slow down), 1/2 or 1/4. The stepped control
+//!   before the continuous one; only [`upgrade`] and an old automation lane read it now.
 //! - Smooth `50v` ms: the crossfade at each cycle's start; 0 cuts.
+//! - Rate ([`RATE`], appended): the continuous speed knob, like a volume knob: `0.25·4^v`, so
+//!   fully clockwise is 1.0 (normal), the middle 1/2, fully anticlockwise 1/4. Turning it down
+//!   slowly, or automating it, ramps the slowdown smoothly instead of stepping.
 //!
 //! **Cycles.** While the transport plays they lie on the song's beat grid, one from each multiple of Length's beats;
 //! stopped, they run on from the last. At frame `n` of a cycle that began at frame `s`, the wet signal is the input at
@@ -33,8 +37,10 @@ pub const MIX: usize = 2;
 pub const LENGTH: usize = 3;
 pub const SPEED: usize = 4;
 pub const SMOOTH: usize = 5;
-/// Enable and the five above.
-pub const PARAMS: usize = 6;
+/// The continuous speed knob ([`rate`]), appended after [`SMOOTH`] so older saves upgrade into it.
+pub const RATE: usize = 6;
+/// Enable and the six above.
+pub const PARAMS: usize = 7;
 
 /// The cycle lengths, in beats, with their names.
 // ponytail: bars of four beats; the effect's context has no time signature, pass it in if 3/4 songs need true bars.
@@ -57,12 +63,28 @@ pub fn speed(v: f32) -> f64 {
     SPEEDS[speed_index(v)].0
 }
 
-/// A new module's params: 1 bar, Mix 100 %, Speed 1/2, Smooth 10 ms (and the old Length at 1 bar).
-pub const DEFAULTS: [f32; PARAMS] = [1.0, 2.0 / 3.0, 1.0, 4.0 / 7.0, 0.5, 0.2];
+/// The playback rate the continuous knob's normalised value `v` plays: `0.25·4^v` — 1/4 fully
+/// anticlockwise, 1/2 in the middle, 1.0 (normal speed) fully clockwise.
+pub fn rate(v: f32) -> f64 {
+    0.25 * 4.0_f64.powf(f64::from(v.clamp(0.0, 1.0)))
+}
+
+/// The knob value that plays playback rate `r`, [`rate`]'s inverse, clamped to the knob's range.
+pub fn rate_value(r: f64) -> f32 {
+    ((r.clamp(0.25, 1.0) / 0.25).ln() / 4.0_f64.ln()) as f32
+}
+
+/// A new module's params: 1 bar, Mix 100 %, Speed 1/2, Smooth 10 ms, Rate 1/2 (and the old Length at 1 bar).
+pub const DEFAULTS: [f32; PARAMS] = [1.0, 2.0 / 3.0, 1.0, 4.0 / 7.0, 0.5, 0.2, 0.5];
 
 /// Brings `params` read from a save that held `saved` of them up to date: a save from before Length moved to
 /// [`LENGTH`] (GitHub #122) has its length in [`OLD_LENGTH`].
 pub fn upgrade(params: &mut [f32], saved: usize) {
+    // A save from before the continuous knob has only the stepped Speed: the knob takes its rate,
+    // so 2/3, 1/2 and 1/4 load playing exactly as they did.
+    if saved <= RATE && params.len() > RATE {
+        params[RATE] = rate_value(speed(params[SPEED]));
+    }
     if saved <= LENGTH && params.len() > LENGTH {
         let old = ((params[OLD_LENGTH].clamp(0.0, 1.0) * 3.0).round() as usize).min(3);
         // 1/4 bar is item 2 of the eight.
@@ -151,7 +173,9 @@ impl HalfTimeState {
         self.mix = params[MIX];
         self.fade_len = (SMOOTH_SECONDS * params[SMOOTH].clamp(0.0, 1.0) * sample_rate) as usize;
         self.fade = self.fade.min(self.fade_len);
-        let rate = SPEEDS[speed_index(params[SPEED])].0;
+        let rate = params
+            .get(RATE)
+            .map_or_else(|| speed(params[SPEED]), |v| rate(*v));
         if rate != self.rate {
             // The same cycle at the new speed, faded in from the old.
             (self.old_start, self.old_rate) = (self.start, self.rate);

@@ -2,7 +2,7 @@
 //! its params and value texts, in the engine's order and laws.
 
 use honeydew_audio::half_time::{
-    self as h, DEFAULTS, LENGTH, LENGTHS, MIX, OLD_LENGTH, PARAMS, SMOOTH, SPEED, SPEEDS,
+    self as h, DEFAULTS, LENGTH, LENGTHS, MIX, OLD_LENGTH, PARAMS, RATE, SMOOTH, SPEED, SPEEDS,
 };
 
 use super::{Display, ModuleSpec, ParamSpec as P};
@@ -32,7 +32,12 @@ static PARAM_SPECS: [P; PARAMS] = {
     p[MIX] = P::cont("Mix", DEFAULTS[MIX], Display::linear(0.0, 100.0, 0, " %"));
     // Honeydew additions (GitHub #122).
     p[LENGTH] = P::menu("Length", DEFAULTS[LENGTH], LENGTH_NAMES);
-    p[SPEED] = P::menu("Speed", DEFAULTS[SPEED], SPEED_NAMES);
+    // The stepped Speed before the continuous knob: no name, so no control or new automation;
+    // an older save's value upgrades into Rate (`flm::read`), an old lane still drives it.
+    p[SPEED] = P::menu("", DEFAULTS[SPEED], SPEED_NAMES);
+    // The speed knob, turned like a volume knob: 25 % fully anticlockwise to 100 % (normal)
+    // fully clockwise, 50 % in the middle.
+    p[RATE] = P::cont("Speed", DEFAULTS[RATE], Display::exp(25.0, 100.0, 0, " %"));
     p[SMOOTH] = P::cont(
         "Smooth",
         DEFAULTS[SMOOTH],
