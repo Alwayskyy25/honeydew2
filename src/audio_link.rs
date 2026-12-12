@@ -95,6 +95,9 @@ pub struct Recovery {
     multi_core: bool,
     settings: Vec<(usize, i32, u32, f32)>,
     channel_ids: Vec<i32>,
+    /// The plugin instances the song's plugin modules play, as of the refresh: the watchdog
+    /// builds off the app thread, whose host they live on (`crate::plugins::engine_plugins`).
+    plugins: crate::plugins::EnginePlugins,
 }
 
 impl AudioSink for AudioOutput<SongAudioEngine> {
@@ -626,12 +629,14 @@ fn reopen_recovery(
     recovery: &Recovery,
 ) -> Result<(), String> {
     AudioOutput::reopen_with_mode_at(output, recovery.mode, recovery.song.sample_rate, |rate| {
-        SongAudioEngine::with_input(
-            &recovery.song,
-            rate as f32,
-            &recovery.samples,
-            recovery.input.as_ref(),
-        )
+        crate::plugins::with_engine_plugins(recovery.plugins.clone(), || {
+            SongAudioEngine::with_input(
+                &recovery.song,
+                rate as f32,
+                &recovery.samples,
+                recovery.input.as_ref(),
+            )
+        })
     })
     .map_err(|err| format!("{err:?}"))?;
     if recovery.multi_core {
@@ -715,6 +720,9 @@ struct BuildJob {
     input: Option<LiveInput>,
     rate: u32,
     moved: bool,
+    /// The plugin instances the song's plugin modules play, snapshotted on the app thread:
+    /// the worker's own host holds none (`crate::plugins::engine_plugins`).
+    plugins: crate::plugins::EnginePlugins,
 }
 
 /// A finished build, back on the UI thread to hand over.
@@ -1299,6 +1307,7 @@ impl AudioLink {
             multi_core: self.multi_core,
             settings: self.settings.clone(),
             channel_ids: self.channel_ids.clone(),
+            plugins: crate::plugins::engine_plugins(),
         };
         if let Some(sink) = &mut self.sink {
             sink.set_recovery(recovery);
@@ -1535,14 +1544,17 @@ impl AudioLink {
                                     input,
                                     rate,
                                     moved,
+                                    plugins,
                                 } = *job;
                                 let edit = edits::edit(&mut last, &song, moved);
-                                let engine = SongAudioEngine::with_input(
-                                    &song,
-                                    rate as f32,
-                                    &samples,
-                                    input.as_ref(),
-                                );
+                                let engine = crate::plugins::with_engine_plugins(plugins, || {
+                                    SongAudioEngine::with_input(
+                                        &song,
+                                        rate as f32,
+                                        &samples,
+                                        input.as_ref(),
+                                    )
+                                });
                                 if done
                                     .send(Built {
                                         song,
@@ -1586,6 +1598,7 @@ impl AudioLink {
             input: self.input.clone(),
             rate: pending.rate,
             moved: self.tempo.is_some(),
+            plugins: crate::plugins::engine_plugins(),
         };
         self.building = Some(Building {
             how: pending.how,
@@ -3436,6 +3449,53 @@ mod tests {
             sent,
             ["ReplaceSong adopting no-resync", "SetParam 1 0 0 0.500",],
             "one coalesced engine, the Stop kept, the param replayed"
+        );
+    }
+
+    /// A Lemon plugin in a big song edited while it plays is in the engine the worker builds:
+    /// the instances live on the app thread (`crate::plugins`), so the build must be handed
+    /// them, or the instrument is silent and the effect passes dry from that edit on.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_big_songs_background_build_keeps_its_lemon_plugins() {
+        let rec = Recorder::default();
+        let mut link = started(&rec);
+        let mut song = Song::default();
+        while song.channels.len() < BACKGROUND_BUILD_CHANNELS {
+            song.insert_channel(1, ChannelKind::Synth(SynthKind::MiniSynth));
+        }
+        // A Lemon instrument on channel 1 (its only instrument) and a Lemon effect on the master.
+        song.channels[1].rack.modules.clear();
+        let trio = crate::plugins::builtin::named("Lemon Trio").uid;
+        let channel_id = song.channels[1].id;
+        let trio = crate::plugins::add(&mut song.channels[1].rack, channel_id, trio, 0).unwrap();
+        let chorus = crate::plugins::builtin::named("Lemon Chorus").uid;
+        let (master_id, master) = (song.channels[0].id, song.channels[0].rack.modules.len());
+        let chorus =
+            crate::plugins::add(&mut song.channels[0].rack, master_id, chorus, master).unwrap();
+        assert!(fresh(&mut link, &song, true, 0));
+        let held = |rec: &Recorder| rec.0.borrow().engine.as_ref().unwrap().plugin_modules();
+        let (instruments, effects) = held(&rec);
+        assert!(instruments.contains(&(1, trio)), "the fresh engine's Trio");
+        assert!(effects.contains(&(0, chorus)), "the fresh engine's Chorus");
+        // An edit while it plays: the worker builds the next engine.
+        rec.take();
+        assert!(link.replace_song_keeping(&song, &song, true, 0, &|_| None, Handover::Edit));
+        for _ in 0..500 {
+            link.poll();
+            if rec.take().iter().any(|c| c.starts_with("ReplaceSong")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (instruments, effects) = held(&rec);
+        assert!(
+            instruments.contains(&(1, trio)),
+            "the background-built engine lost the Lemon Trio: {instruments:?}"
+        );
+        assert!(
+            effects.contains(&(0, chorus)),
+            "the background-built engine lost the Lemon Chorus: {effects:?}"
         );
     }
 

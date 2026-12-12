@@ -1097,14 +1097,52 @@ pub fn is_rendering() -> bool {
     with(|host| host.rendering)
 }
 
+/// The live instances as an engine build off the app thread plays them, by (channel id, instance
+/// id): a snapshot taken on the app thread ([`engine_plugins`]) and handed to the build
+/// ([`with_engine_plugins`]). The host itself is the app thread's, so a build on another thread
+/// (a big song's background build, a watchdog reopen) would otherwise find no instance at all
+/// and leave every plugin module out of its engine: instruments silent, effects dry.
+#[derive(Clone, Default)]
+pub struct EnginePlugins {
+    live: HashMap<(i32, i32), (SharedPlugin, Arc<ParamShared>)>,
+}
+
+/// [`EnginePlugins`] of the instances running now. The app thread's.
+pub fn engine_plugins() -> EnginePlugins {
+    with(|host| EnginePlugins {
+        live: (host.live.iter())
+            .map(|(key, hosted)| (*key, (hosted.plugin.clone(), hosted.params.clone())))
+            .collect(),
+    })
+}
+
+thread_local! {
+    /// The snapshot an engine build on this thread plays ([`with_engine_plugins`]).
+    static BUILD_PLUGINS: RefCell<Option<EnginePlugins>> = const { RefCell::new(None) };
+}
+
+/// While `f` runs on this thread, an engine built in it plays `plugins`' instances
+/// ([`engine_instance`]) instead of this thread's host.
+pub fn with_engine_plugins<T>(plugins: EnginePlugins, f: impl FnOnce() -> T) -> T {
+    let was = BUILD_PLUGINS.replace(Some(plugins));
+    let out = f();
+    BUILD_PLUGINS.replace(was);
+    out
+}
+
 /// The instance an engine build of `module` on `channel` plays: the live one, or a fresh one while [`rendering`].
 fn engine_instance(
     channel: &Channel,
     module: &ModuleInstance,
     rate: u32,
 ) -> Option<(SharedPlugin, Arc<ParamShared>)> {
+    let key = (channel.id, module.instance_id);
+    // A build handed a snapshot ([`with_engine_plugins`]) plays its instances: this thread's
+    // host is not the app thread's and holds none.
+    if let Some(plugins) = BUILD_PLUGINS.with_borrow(|plugins| plugins.clone()) {
+        return plugins.live.get(&key).cloned();
+    }
     with(|host| {
-        let key = (channel.id, module.instance_id);
         if !host.rendering {
             let hosted = host.live.get(&key)?;
             return Some((hosted.plugin.clone(), hosted.params.clone()));
@@ -1226,5 +1264,176 @@ mod card_tests {
         with(|host| {
             host.live.remove(&(channel_id, instance_id));
         });
+    }
+
+    /// Every built-in Lemon plugin, one by one: it instantiates, its editor opens and paints a
+    /// frame, it processes audio (an instrument a note, an effect a tone: at its defaults and
+    /// with every param at each end, so a transparent default still shows), and a knob turned
+    /// through the engine reaches the plugin. The printed line per plugin is the table.
+    #[test]
+    fn every_lemon_plugin_instantiates_opens_processes_and_takes_a_knob() {
+        use honeydew_audio::ProcessContext;
+
+        let context = |beat: f64| ProcessContext {
+            sample_rate: 48_000.0,
+            tempo_bpm: 120.0,
+            start_beat: beat,
+            playing: true,
+        };
+        let tone = |frames: usize| {
+            let l: Vec<f32> = (0..frames).map(|i| (i as f32 * 0.11).sin() * 0.7).collect();
+            let r: Vec<f32> = (0..frames)
+                .map(|i| (i as f32 * 0.073 + 1.0).sin() * 0.7)
+                .collect();
+            (l, r)
+        };
+        for (n, plugin) in builtin::all().iter().enumerate() {
+            let channel_id = 4100 + n as i32;
+            let module = instantiate(channel_id, 7, plugin.uid)
+                .unwrap_or_else(|why| panic!("{}: {why}", plugin.name));
+            let mut channel = Song::default().channels.remove(0);
+            channel.id = channel_id;
+            // Its editor opens and paints.
+            let editor = lemon_editor(channel_id, 7, 1.0)
+                .unwrap_or_else(|| panic!("{}: no editor", plugin.name));
+            os_plugkit::embed::pump(editor as _);
+            let mut size = (0, 0);
+            let painted = os_plugkit::embed::frame(editor as _, 0, |f| {
+                size = (f.width, f.height);
+            });
+            assert!(
+                painted.is_some() && size.0 > 0 && size.1 > 0,
+                "{}: editor painted nothing ({size:?})",
+                plugin.name
+            );
+            // It processes, and a knob reaches it.
+            let (mut peak, mut diff, mut control, mut knob) = (0.0f32, [0.0f32; 3], None, None);
+            let ids = with(|host| host.live[&(channel_id, 7)].ids.clone());
+            let value = |index: usize| {
+                with(|host| {
+                    host.live[&(channel_id, 7)]
+                        .plugin
+                        .lock()
+                        .ok()?
+                        .param_value(ids[index])
+                })
+            };
+            if plugin.instrument() {
+                let mut inst = instrument(&channel, &module, 48_000.0, 4, 512)
+                    .unwrap_or_else(|| panic!("{}: no engine instrument", plugin.name));
+                inst.note_on(60, 1.0, 0.5);
+                for block in 0..16 {
+                    let (mut l, mut r) = (vec![0.0; 512], vec![0.0; 512]);
+                    inst.process(&mut l, &mut r, context(block as f64 * 0.021_333));
+                    assert!(
+                        l.iter().chain(&r).all(|v| v.is_finite()),
+                        "{}: non-finite audio",
+                        plugin.name
+                    );
+                    peak = peak.max(l.iter().chain(&r).fold(0.0, |m, v| m.max(v.abs())));
+                }
+                for index in 0..ids.len() {
+                    let Some(before) = value(index) else { continue };
+                    let target = if before < 0.5 { 0.87 } else { 0.13 };
+                    inst.set_parameter(index + 1, target);
+                    let (mut l, mut r) = (vec![0.0; 512], vec![0.0; 512]);
+                    inst.process(&mut l, &mut r, context(1.0));
+                    // A stepped or toggle param (Tesla's play/record) lands on its step
+                    // toward the target instead of on it.
+                    if value(index).is_some_and(|v| {
+                        v != before
+                            && (v - f64::from(target)).abs() < (before - f64::from(target)).abs()
+                    }) {
+                        knob = Some((index + 1, before, target));
+                        break;
+                    }
+                }
+            } else {
+                let mut fx = effect(&channel, &module, 48_000.0, 4)
+                    .unwrap_or_else(|| panic!("{}: no engine effect", plugin.name));
+                for (round, set) in [(0, None), (1, Some(0.0)), (2, Some(1.0))] {
+                    if let Some(set) = set {
+                        for index in 0..ids.len() {
+                            fx.set_parameter(index + 1, set);
+                        }
+                    }
+                    for block in 0..16 {
+                        let (mut l, mut r) = tone(512);
+                        let (dry_l, dry_r) = (l.clone(), r.clone());
+                        fx.process(&mut l, &mut r, context(block as f64 * 0.021_333));
+                        assert!(
+                            l.iter().chain(&r).all(|v| v.is_finite()),
+                            "{}: non-finite audio",
+                            plugin.name
+                        );
+                        for (wet, dry) in l.iter().zip(&dry_l).chain(r.iter().zip(&dry_r)) {
+                            diff[round] = diff[round].max((wet - dry).abs());
+                            peak = peak.max(wet.abs());
+                        }
+                    }
+                    control = fx.control().or(control);
+                }
+                for index in 0..ids.len() {
+                    let Some(before) = value(index) else { continue };
+                    let target = if before < 0.5 { 0.87 } else { 0.13 };
+                    fx.set_parameter(index + 1, target);
+                    let (mut l, mut r) = tone(512);
+                    fx.process(&mut l, &mut r, context(1.0));
+                    // A stepped or toggle param (Tesla's play/record) lands on its step
+                    // toward the target instead of on it.
+                    if value(index).is_some_and(|v| {
+                        v != before
+                            && (v - f64::from(target)).abs() < (before - f64::from(target)).abs()
+                    }) {
+                        knob = Some((index + 1, before, target));
+                        break;
+                    }
+                }
+            }
+            println!(
+                "LEMON {:28} {:10} editor {}x{} params {} peak {:.4} diff default {:.4} all-0 {:.4} all-1 {:.4} control {:?} knob {:?}",
+                plugin.name,
+                if plugin.instrument() {
+                    "instrument"
+                } else {
+                    "effect"
+                },
+                size.0,
+                size.1,
+                ids.len(),
+                peak,
+                diff[0],
+                diff[1],
+                diff[2],
+                control,
+                knob,
+            );
+            // A plugin with no automatable params (Lemon Drum Sampler: its pads live in its
+            // state) has no knob to reach it.
+            assert!(
+                knob.is_some() || ids.is_empty(),
+                "{}: no knob reached the plugin",
+                plugin.name
+            );
+            if matches!(plugin.name, "Lemon Trio" | "Citrus") {
+                assert!(
+                    peak > 0.01,
+                    "{}: a note is silent (peak {peak})",
+                    plugin.name
+                );
+            }
+            if !plugin.instrument() && plugin.name != "Tesla" {
+                // Tesla is an audio editor: it passes the sound through and works on what it
+                // records, so no diff is its design, not a failure.
+                assert!(
+                    diff.iter().any(|d| *d > 1e-4) || control.is_some(),
+                    "{}: never changes the sound and puts out no control",
+                    plugin.name
+                );
+            }
+            with(|host| {
+                host.live.remove(&(channel_id, 7));
+            });
+        }
     }
 }
