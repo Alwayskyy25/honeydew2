@@ -885,9 +885,11 @@ impl AudioLink {
     }
 
     /// The tempo, BPM, the engine's playhead runs at: a tempo drag's, sent live ([`Self::set_tempo`]), else that of the
-    /// song the last engine was built from. `song`'s when no engine was built.
+    /// song the last engine was built from, scaled by the enabled Half Time modules' Speed in `song` as it stands (a
+    /// knob toggle reaches the engine live, before any rebuild). `song`'s when no engine was built.
     pub fn engine_tempo(&self, song: &Song) -> f64 {
-        (self.tempo).unwrap_or_else(|| self.song.as_ref().unwrap_or(song).tempo_bpm)
+        let base = (self.tempo).unwrap_or_else(|| self.song.as_ref().unwrap_or(song).tempo_bpm);
+        base * song.half_time_rate()
     }
 
     /// A tempo drag: the running engine plays at `bpm` from its next block and its notes go on; nothing is rebuilt. The

@@ -58,3 +58,4 @@ Honeydew 0.5.6 fixes Citrus volume envelopes silencing operators, adds built-in 
 - Perbaikan ringan saat play: animasi dan poll tampilan tidak lagi memaksa frame penuh melawan audio; semuanya dipacing mengikuti beban seperti sebelumnya di panel dan meter.
 - Mesin audio lebih ringan: channel yang belum berbunyi tidak lagi memproses keheningan, jadi play dari awal dan dari tengah lagu tidak lagi berat di 2 detik pertama — bunyi sama persis.
 - Plugin Lemon Studio berfungsi lagi di proyek besar: engine yang dibangun di latar sekarang membawa pluginnya, jadi instrumen dan efek Lemon tidak lagi diam atau lewat kering saat mengedit sambil play.
+- Half Time sekarang melambatkan seluruh lagu dan playhead-nya sesuai Speed module (2/3, 1/2, atau 1/4) selama module hidup, dan balik ke kecepatan biasa begitu dimatikan.
