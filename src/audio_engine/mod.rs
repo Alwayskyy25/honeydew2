@@ -353,6 +353,25 @@ impl SongAudioEngine {
         Self::with_samples(song, sample_rate, &SampleCache::default())
     }
 
+    /// The plugin modules this engine actually holds, as (channel index, instance id): its
+    /// instruments and its external effects. A plugin module left out of the build (its plugin
+    /// not running where the engine was built) is in neither.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn plugin_modules(&self) -> (Vec<(usize, i32)>, Vec<(usize, i32)>) {
+        let instruments = (self.instruments.iter().enumerate())
+            .flat_map(|(channel, modules)| modules.iter().map(move |(id, _)| (channel, *id)))
+            .collect();
+        let effects = (self.meter_keys.iter())
+            .filter(|key| {
+                (self.audio.effect(key.channel, key.instance_id))
+                    .is_some_and(|effect| effect.is_external())
+            })
+            .map(|key| (key.channel, key.instance_id))
+            .collect();
+        (instruments, effects)
+    }
+
     /// The engine for `song`, playing the samples `samples` has loaded for it ([`SampleCache::load`]). It takes `Arc`
     /// clones; nothing is decoded here or on the audio thread.
     pub fn with_samples(
