@@ -1,4 +1,7 @@
-use honeydew_audio::half_time::{HALF_TIME, LENGTH, SMOOTH, SPEED};
+use honeydew_audio::half_time::{
+    DEFAULTS, HALF_TIME, LENGTH, PARAMS, RATE as KNOB, SMOOTH, SPEED, rate, rate_value, speed,
+    upgrade,
+};
 use honeydew_audio::{AudioEffect, ProcessContext};
 use std::f64::consts::TAU;
 
@@ -81,9 +84,9 @@ fn each_cycle_plays_its_first_half_at_half_speed_on_the_beat() {
 /// (#122).
 #[test]
 fn speed_a_quarter_plays_the_cycles_first_quarter_at_a_quarter_rate() {
-    // 2/3 · 1/2 · 1/4.
-    assert_rate(&play(&[(SPEED, 1.0)]), 0.25);
-    assert_rate(&play(&[(SPEED, 0.0)]), 2.0 / 3.0);
+    // The knob fully anticlockwise is 1/4; turned up to 2/3 it plays 2/3.
+    assert_rate(&play(&[(KNOB, 0.0)]), 0.25);
+    assert_rate(&play(&[(KNOB, rate_value(2.0 / 3.0))]), 2.0 / 3.0);
 }
 
 /// Smooth 0 cuts from one cycle to the next, a click; Smooth crossfades it away (#122).
@@ -94,4 +97,32 @@ fn smooth_crossfades_the_click_at_each_cycle_start_away() {
     assert!(cut > 3.0 * input, "{cut} {input}");
     let smooth = steepest(&play(&[(SMOOTH, 1.0)]));
     assert!(smooth <= 1.05 * input, "{smooth} {input}");
+}
+
+/// The continuous knob: 1/4 anticlockwise, 1/2 in the middle, normal (1.0) clockwise, smooth
+/// between; an older save's stepped Speed upgrades into the knob at the same rate.
+#[test]
+fn the_speed_knob_is_continuous_and_an_older_save_upgrades_into_it() {
+    assert_eq!(rate(0.0), 0.25);
+    assert_eq!(rate(0.5), 0.5);
+    assert_eq!(rate(1.0), 1.0);
+    for v in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        assert!((rate_value(rate(v)) - v).abs() < 1e-6, "{v}");
+    }
+    // 2/3, 1/2, 1/4 as the stepped Speed saved them (six params, no knob yet).
+    for stepped in [0.0, 0.5, 1.0] {
+        let mut params = DEFAULTS;
+        params[SPEED] = stepped;
+        upgrade(&mut params, PARAMS - 1);
+        assert!(
+            (rate(params[KNOB]) - speed(stepped)).abs() < 1e-6,
+            "{stepped}: {}",
+            rate(params[KNOB])
+        );
+    }
+    // A save that already holds the knob keeps it.
+    let mut params = DEFAULTS;
+    params[KNOB] = 0.8;
+    upgrade(&mut params, PARAMS);
+    assert_eq!(params[KNOB], 0.8);
 }
